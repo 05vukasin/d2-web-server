@@ -19,8 +19,8 @@ and bandwidth as possible, and to prove every claim with a measurement.
    (`static/`, joined at build time into one document) and in `src/receipt.rs`, nowhere else. The API speaks in codes
    (`"error":"full"`), never in sentences.
 3. **One build at a time.** Never run `cargo` directly. Use `./scripts/dev.sh` (`build`, `test`,
-   `e2e`, `check`, `shot`). It shares one target directory between all worktrees and holds a
-   machine-wide lock, so builds and headless browsers never run in parallel. If it waits, someone
+   `e2e`, `check`, `shot`). It holds a machine-wide lock, so builds and headless browsers never
+   run in parallel, and it keeps each worktree's build output apart. If it waits, someone
    else is building; do not work around it. Several concurrent builds can exhaust the laptop's memory.
 4. **Do not benchmark on your own.** Throughput numbers taken while other work runs on the same
    laptop are meaningless. Report deterministic numbers (bytes, allocations, system calls, lines)

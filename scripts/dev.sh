@@ -2,9 +2,10 @@
 # The one way to build and test this project.
 #
 # Several people (and several coding agents, each in its own git worktree) work on this
-# repository on the same laptop. Compiling is the only memory-hungry step, so:
-#   - every worktree shares ONE cargo target directory, and
-#   - a lock makes sure only ONE build or browser runs at any moment.
+# repository on the same laptop. Compiling is the only memory-hungry step, so a machine-wide
+# lock makes sure only ONE build or browser runs at any moment. Every worktree has its own
+# target directory outside the repository: with a shared one, cargo can decide that a
+# worktree is up to date and leave another worktree's executable in place.
 # Never call `cargo` directly; use the commands below.
 #
 #   ./scripts/dev.sh build            compile (release) and copy the binary to ./.bin/server
@@ -20,7 +21,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SHARED="${MARATHON_SHARED:-$HOME/.cache/d2-web-server}"
-export CARGO_TARGET_DIR="$SHARED/target"
+export CARGO_TARGET_DIR="$SHARED/target-$(printf %s "$ROOT" | sha256sum | cut -c1-12)"
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
 mkdir -p "$SHARED" "$ROOT/.bin"
 cd "$ROOT"
@@ -32,7 +33,7 @@ build() {
   locked bash -c '
     set -euo pipefail
     nice cargo build --release --quiet
-    # The shared target directory is overwritten by whoever builds next, so keep our own copy.
+    # Tests and scripts run the copies in ./.bin, never anything inside the target directory.
     cp "$CARGO_TARGET_DIR/release/d2-web-server" "'"$ROOT"'/.bin/server"
     cp "$CARGO_TARGET_DIR/release/loadgen" "'"$ROOT"'/.bin/loadgen"
   '
@@ -56,5 +57,5 @@ case "${1:-}" in
     printf 'page              %8d bytes\n' "$(.bin/server --page | wc -c)"
     printf 'page, gzip -9     %8d bytes\n' "$(.bin/server --page | gzip -9c | wc -c)"
     ;;
-  *) sed -n '2,18p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 1 ;;
+  *) sed -n '2,19p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac
