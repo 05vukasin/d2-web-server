@@ -511,3 +511,29 @@ same filled server, without a browser; the browser keys were not measured again 
 `front sync` has one more step: page A is loaded with its slot emptied by the proxy and must fall
 back to one `GET /s` (the Referer check moved there); page B is loaded as the server sends it, and
 its first load must be the one request `GET /` with no state question.
+
+### The visitor's own changes without follow-up requests (#41)
+
+The answers to registering, cancelling, editing, signing up and logging in carry the version the
+change made and the visitor's registrations, and the page updates its copy itself
+(docs/STATE-PROTOCOL.md, "The visitor's own changes"). Measured with `sizes` on the same filled
+server, without a browser; the browser keys were not measured again for this change:
+
+| Key | before | after |
+|---|---:|---:|
+| `page_bytes` | 48779 | 50114 |
+| `page_bytes_gz` | 18339 | 18829 |
+| `script_bytes` | 33480 | 34815 |
+| `script_bytes_gz` | 13787 | 14283 |
+
+`./scripts/dev.sh size`: the gzip page at full state 18705 to 19232 B of body (+527), the plain
+page 49664 to 50999 B (+1335).
+
+`front sync`, page B, has eleven more steps, each counting the requests of one of the visitor's
+own actions in the proxy's log (`/__mark`, sent by `test/front_sync.js` just before the action):
+a guest's registration and its cancel, an own registration two versions ahead of the copy, a
+question that the own registration overtakes in each direction (the proxy holds it before or
+after the server answers it, `Proxy.hold`), logging in, a VIP registration through the account,
+an edit to another race, a cancel through the account and logging out. Each also compares the
+rows marked as the visitor's own, the label of the big button and the numbers under MOJE PRIJAVE
+with what the server holds. The logging-in and logging-out steps no longer expect a question.

@@ -186,6 +186,11 @@ def state_copy(srv):
     return decode_state(raw_answer(srv.port, "/s").split(b"\r\n\r\n", 1)[1].decode(), {})
 
 
+def version(srv):
+    """The version of the state now: the number in the header of `GET /s`."""
+    return state_copy(srv)["version"]
+
+
 def api_list(srv):
     """The list of `GET /api/state` in the shape `decode_state` gives: [number, name, race, vip]."""
     return [[e[0], e[1], e[2], e[3] if len(e) == 4 else 0] for e in srv.json("GET", "/api/state")[2]["list"]]
@@ -558,6 +563,8 @@ def run(srv):
     status, h, d = srv.json("POST", "/api/register", {**ANA, "name": "  ana   PETROVIĆ ", "race": "21", "shirt": "M"})
     reg = d.get("registration", {})
     check("registration succeeds (name case and spacing do not matter)", status == 201 and reg.get("num") == 101, (status, d))
+    # #41: the page applies its own registration at this version and asks nothing more.
+    check("register answers with the new version (the one in /s)", d.get("v") == version(srv), (d.get("v"), version(srv)))
     check("runner born 1990 pays the fee", reg.get("fee") is True, reg)
     page_etag1 = page_carries_state(srv, "after one registration").get("etag")
     check("the page ETag changes when the state changes", page_etag1 != page_etag0, (page_etag0, page_etag1))
@@ -664,8 +671,11 @@ def run(srv):
     check("cancel with somebody else's code is refused", (status, d["error"]) == (403, "bad_code"), (status, d))
     status, h, d = srv.json("POST", "/api/mine/cancel", {"num": 101}, headers={"Cookie": both})
     check("cancel with the cookie succeeds", status == 200 and "Max-Age=0" in h.get("set-cookie", ""), (status, h.get("set-cookie")))
+    v_first = d.get("v")
     status, _, d = srv.json("POST", "/api/mine/cancel", {"num": 102, "code": petar_code})
     check("cancel with the code from the receipt succeeds", status == 200, (status, d))
+    check("cancel answers with the new version (the one in /s)",
+          d == {"ok": True, "v": version(srv)} and v_first == d["v"] - 1, (v_first, d, version(srv)))
     s = srv.json("GET", "/api/state")[2]
     check("cancelled places are free again", s["races"][0]["taken"] == 0 and [r[0] for r in s["list"]] == [301], s)
     status, _, body = since(srv.port, v)
@@ -1301,8 +1311,9 @@ def section_accounts(srv, people):
     _, h_before, state_before = srv.request("GET", "/api/state")
     status, h, d = call("POST", "/api/account/register", a)
     session_a = session_of(h)
-    check("account: sign-up succeeds and logs in at once",
-          status == 201 and d == {"account": {"username": "runner_a", "name": people[70]["name"]}} and len(session_a) == 32
+    check("account: sign-up succeeds and logs in at once, with its registrations and the new version",
+          status == 201 and d == {"account": {"username": "runner_a", "name": people[70]["name"]}, "registrations": [],
+                                  "v": version(srv)} and len(session_a) == 32
           and call("GET", "/api/account/me", session=session_a)[0] == 200, (status, d, h.get("set-cookie")))
     attrs = [x.strip() for x in h.get("set-cookie", "").split(";")[1:]]
     check("account: the session cookie is HttpOnly, SameSite=Strict and limited to /api/account",
@@ -1425,8 +1436,9 @@ def section_accounts(srv, people):
     check("account: sessions end with the server", (status, d) == (401, {"error": "no_session"}), (status, d))
     status, h, d = call("POST", "/api/account/login", {"username": "runner_a", "password": pw_a})
     status_me, _, me = call("GET", "/api/account/me", session=session_of(h))
-    check("account: log in works after a restart",
-          status == 200 and status_me == 200 and [r["num"] for r in me.get("registrations", [])] == [reg_a.get("num")],
+    check("account: log in works after a restart, and its answer brings the registrations of me",
+          status == 200 and status_me == 200 and [r["num"] for r in me.get("registrations", [])] == [reg_a.get("num")]
+          and d.get("registrations") == me.get("registrations"),
           (status, d, status_me))
     status, _, d = call("POST", "/api/account/register", person(75, "runner_a", "yet another 75"))
     check("account: the username is still taken after a restart", (status, d) == (409, {"error": "username_taken"}), (status, d))
@@ -1566,8 +1578,8 @@ def section_vip_edit_cancel(srv, people):
     journal = srv.data / "registrations.log"
     size = journal.stat().st_size
     status, d = edit(e1, n1, "21", "XL")
-    check("edit: nothing to change writes nothing",
-          status == 200 and d["registration"]["num"] == n1 and journal.stat().st_size == size, (status, d))
+    check("edit: nothing to change writes nothing, and reports no version",
+          status == 200 and d["registration"]["num"] == n1 and journal.stat().st_size == size and "v" not in d, (status, d))
 
     def receipt_line(receipt, label):
         return next((line for line in receipt.splitlines() if line.startswith(label)), None)
@@ -1618,7 +1630,7 @@ def section_vip_edit_cancel(srv, people):
     freed = vip_in(state(), 1)
     moved = edit(e2, n3, "10")
     check("cancel: by session frees the place",
-          (status, d) == (200, {"ok": True}) and win_num not in freed and len(freed) == 4
+          (status, d) == (200, {"ok": True, "v": version(srv) - 1}) and win_num not in freed and len(freed) == 4
           and moved[0] == 200 and moved[1]["registration"]["vip"] is True and 201 <= moved[1]["registration"]["num"] <= 299,
           (status, d, freed, moved))
     status, _, d = call("POST", "/api/account/reg/cancel", {"num": win_num}, session=sessions[winner])
@@ -1648,7 +1660,7 @@ def section_vip_edit_cancel(srv, people):
     stale = srv.json("GET", "/api/mine", headers={"Cookie": g_cookie})[2]
     status_c, _, d_c = srv.json("POST", "/api/mine/cancel", {"num": g2, "code": g_code})
     check("guest: after an edit the old cookie is stale and the code cancels the new number",
-          status == 200 and g2 != g1 and stale == [] and (status_c, d_c) == (200, {"ok": True})
+          status == 200 and g2 != g1 and stale == [] and (status_c, d_c) == (200, {"ok": True, "v": version(srv)})
           and g2 not in [e[0] for e in state()["list"]], (status, d, stale, status_c, d_c))
 
     # The loser of the race takes a half-marathon place, for the 48-hour checks below.

@@ -77,6 +77,13 @@
     info: document.getElementById('info').textContent,
     coins: all('#tokens .tok').map(b => b.getAttribute('aria-label')),
   });
+  // The visitor's own registrations as the page shows them: the rows marked as theirs, the label
+  // of the big button (PRIJAVA or MOJ QR) and the numbers under MOJE PRIJAVE when logged in.
+  const own = () => ({
+    mine: all('#people li.mine b').map(b => +b.textContent),
+    go: document.getElementById('go').getAttribute('aria-label'),
+    acct: all('#m-a p[data-num]').map(p => +p.dataset.num),
+  });
   // Waits until the page has read every answer it asked for (and what it does after one).
   const quiet = async () => { do await wait(5); while (s.busy); };
   // Moves the simulated clock by ms, running the due timers in order. With `asks`, stops as soon
@@ -101,6 +108,15 @@
   };
   const touch = () => document.body.dispatchEvent(new PointerEvent('pointerdown', {bubbles: true}));
   const field = (id, v) => { document.getElementById(id).value = v; };
+  const el = id => document.getElementById(id);
+  // Picks race i (its coin in the form), the shirt and, with vip, the VIP package, and sends the
+  // form the way the visitor's press of POTVRDI does.
+  const send = (i, shirt, vip) => {
+    el('pick').querySelector(`.tok[data-i="${i}"]`).click();
+    [...el('sizes').children].find(c => c.textContent === shirt).click();
+    if (vip) el('packs').lastChild.click();
+    el('form').dispatchEvent(new Event('submit', {cancelable: true}));
+  };
   const act = {
     poll: () => s.poll && s.poll(),
     sleep: ms => wait(ms),
@@ -123,12 +139,42 @@
     // Log in through the page's own form (acct.js), and log out with its button.
     login: (u, p) => { field('a-u', u); field('a-p', p); document.getElementById('acct').dispatchEvent(new Event('submit', {cancelable: true})); },
     logout: () => document.querySelector('#dlg [data-a="o"]').click(),
+    // The requests of the next action are the proxy's log from here (front.py, Proxy.mark).
+    mark: () => s.real.fetch('/__mark', {method: 'POST'}),
+    // A new registration through the page's form: PRIJAVA (or NOVA PRIJAVA under MOJ QR), then
+    // the fields of a guest (name, JMBG, e-mail; none when logged in), race i and the shirt.
+    form: (i, shirt, vip, name, jmbg, mail) => {
+      el('go').click();
+      if (el('form').hidden) el('again').click();
+      if (name) { field('f-name', name); field('f-jmbg', jmbg); field('f-mail', mail); }
+      send(i, shirt, vip);
+    },
+    // A change of an account's registration: MOJE PRIJAVE, its pencil, then race i and the shirt.
+    edit: (num, i, shirt) => {
+      el('me').click();
+      document.querySelector(`#m-a p[data-num="${num}"] [data-a="e"]`).click();
+      send(i, shirt, false);
+    },
+    // Cancelling with two presses: the first row of this device's own (cookie) or, with num, the
+    // account's registration num under MOJE PRIJAVE.
+    cancel: num => {
+      if (num) el('me').click();
+      const b = num ? document.querySelector(`#m-a p[data-num="${num}"] [data-a="c"]`) : document.querySelector('#people li.mine .cx');
+      b.click(); b.click();
+    },
+    // A question by the timer and, while it is under way, the actions given: the visitor's own
+    // action overtakes a question asked before it (the proxy holds that one, Proxy.hold).
+    during: async (...inner) => {
+      if (s.poll) s.poll();
+      await wait(150);
+      for (const [name, ...args] of inner) await act[name](...args);
+    },
   };
   await wait(2000);
   for (let step = 0; ; step++) {
     if (s.busy) await quiet();
     const pend = [...s.pend.values()].map(x => x.ms);
-    const report = {step, seen: seen(), now: s.now, asks: s.asks.splice(0), plans: s.plans.splice(0), pend, fired: s.fired};
+    const report = {step, seen: seen(), own: own(), now: s.now, asks: s.asks.splice(0), plans: s.plans.splice(0), pend, fired: s.fired};
     const r = await fetch('/__sync', {method: 'POST', body: JSON.stringify(report)}).then(r => r.json());
     if (r.done) break;
     for (const [name, ...args] of r.do) {

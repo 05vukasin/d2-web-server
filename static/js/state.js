@@ -14,6 +14,14 @@ let skew=0;
    block storage). A device that never registered never asks /api/mine, so a first visit is one
    request (#71). */
 let mineHere=false;
+/* held: the registrations this device holds by its cookie, by start number, as the server sent
+   them (QR matrix, receipt reference, fee, shirt): from GET /api/mine once at load, then from the
+   answers to the visitor's own registering and cancelling. lone: the version the copy reached by
+   the visitor's own change alone (own, below); goal: the highest version an own action was
+   answered with (while ver is below it, a question past the cache is under way); cut and got:
+   the numbers the last message took out of the copy and put into it. */
+const held=new Map();
+let lone=-1,goal=-1,cut=[],got=[];
 const hasMine={
   get(){if(mineHere)return true;try{return localStorage.getItem('mine')==='1'}catch{return false}},
   set(v){mineHere=v;try{localStorage.setItem('mine',v?'1':'0')}catch{}}
@@ -22,6 +30,7 @@ const hasMine={
    for "nothing new" (an empty body, or a header alone), null for a format this page does not know.
    test/page_decoder.js runs this very function over every case of test/state_vectors.txt. */
 function apply(t){
+  cut=[];got=[];
   if(!t)return false;
   if(t[0]!=='1')return null;
   const L=t.split('\n'),f=+t[1];let i=1,hit=f&1;
@@ -29,7 +38,7 @@ function apply(t){
      race: t<seconds> is the test clock, any other is skipped. Fields of a race beyond the fourth
      are ignored. */
   if(hit){
-    entries.clear();cfg=[];skew=0;
+    cut=[...entries.keys()];entries.clear();cfg=[];skew=0;
     for(const w of L[i++].split(' '))if(w[0]==='t')skew=+w.slice(1);else if(/^\d/.test(w))cfg.push(w.split(',').map(Number));
   }
   /* The last element of the split is the empty string after the final line feed. */
@@ -37,17 +46,16 @@ function apply(t){
     /* "-NNN" removes; "NNN" + code + name puts. Map.set keeps the place of a number it already
        holds and adds a new one at the end, which is exactly the server's order. */
     const l=L[i],d=+(l[0]==='-'),n=+l.slice(d,d+3);
-    if(d)entries.delete(n);else entries.set(n,{num:n,r:l[3]&3,v:l[3]>>2&1,n:l.slice(4)});
+    if(d){entries.delete(n);cut.push(n)}else{entries.set(n,{num:n,r:l[3]&3,v:l[3]>>2&1,n:l.slice(4)});got.push(n)}
     hit=1;
   }
   ver=+L[0].slice(2);fin=(f&2)>0;
   return hit>0;
 }
-/* Asks for what changed and redraws if something did. Own registrations are fetched only if this
-   device has some (hasMine), and only after a change. `again`: right after the
-   visitor's own action (register, cancel, log in or out). Then the question goes past the browser's
-   cache, which may hold a 5 s old "nothing new", and the page redraws and refetches its own
-   registrations even if nothing public changed. Every answer plans the next question (plan).
+/* Asks for what changed and redraws if something did. `again`: the copy is known to be behind
+   (the visitor's own action was answered with a later version, or the copy lacks one of the
+   visitor's own registrations). Then the question goes past the browser's cache, which may hold
+   a 5 s old "nothing new", and counts as a change. Every answer plans the next question (plan).
    No Referer: the server never reads it, and it is the one request header the page can drop. */
 async function ask(again){
   if(fin)return;
@@ -59,25 +67,67 @@ async function ask(again){
     /* The first answer is the state embedded in the page (#71, docs/PAGE.md) when the slot has
        text, else GET /s. */
     const t=v<0?e&&e.textContent||await get('/s'):await get('/s/'+v);
-    /* Two questions can be under way at once (the timer and a registration). An answer of changes
-       fits only the version it was asked from: if the other one moved the copy meanwhile, drop it. */
-    const ch=ver===v?apply(t):false;
+    /* An answer fits the copy it was asked from. If the copy moved meanwhile (another answer, or
+       the visitor's own change), it is dropped, except when the copy moved by exactly the
+       visitor's own change (lone) and the answer reaches at least that far: that change is then
+       the first one of the answer, and applying it again changes nothing
+       (docs/STATE-PROTOCOL.md, "The visitor's own changes"). */
+    const ok=ver===v||ver===v+1&&lone===ver&&+t.slice(2,t.indexOf('\n'))>=ver,ch=ok&&apply(t);
     if(ch===null){info.textContent='OSVEŽI STRANICU';fin=true;return later()}
+    /* A dropped answer changes nothing. A copy still below the version of the visitor's own
+       action must not wait for the timer for the rest. */
+    if(!ok)return again&&ver<goal?ask(1):plan(1);
     if(!ch&&!again)return plan();
-    const own=hasMine.get()?await fetch('/api/mine').then(r=>r.json()):[];
-    hasMine.set(own.length>0);
-    await fetchAcct();
-    /* Owned through the cookie or through the account; the cookie wins, because only that one
-       can be cancelled from the list (acct marks the others). */
-    const m=new Map(acctRegs.map(x=>[x.num,{...x,acct:1}]));own.forEach(x=>m.set(x.num,x));
-    /* the day as Belgrade sees it: the start moved by the offset, read as if it were UTC */
-    races.forEach((r,i)=>{const c=cfg[i];Object.assign(r,{taken:0,cap:c[0],vcap:c[3]||0,vtaken:0,start:new Date(c[1]*1e3),day:when(new Date((c[1]+c[2]*60)*1e3).toISOString().slice(0,16))})});
-    /* taken counts the regular places of a race, vtaken its VIP places (code bit 2) */
-    people=[...entries.values()].map(p=>{races[p.r][p.v?'vtaken':'taken']++;const x=m.get(p.num);return x?{...p,mine:true,acct:x.acct,fee:x.fee,size:x.shirt,ref:x.ref,qr:x.qr}:p});
-    drawTop();show();setGo();drawMy();if(dlg.open&&!form.hidden)drawPick();
-    plan(1);
+    if(v<0){
+      /* Own registrations are asked once, at load: by the cookie only if this device has some
+         (hasMine), by the account only if it logged in here (fetchAcct). */
+      if(hasMine.get())for(const x of await fetch('/api/mine').then(r=>r.json()))held.set(x.num,x);
+      await fetchAcct();
+    }else{
+      /* A number of the visitor's that left the copy was cancelled (or moved by an edit)
+         elsewhere. After a question past the cache, an own number still missing is gone too.
+         A runner put under the account's own name may be its registration from elsewhere: the
+         account's list is asked again, once. */
+      const lost=n=>!entries.has(n)&&(again||cut.includes(n));
+      for(const n of held.keys())if(lost(n))held.delete(n);
+      acctRegs=acctRegs.filter(x=>!lost(x.num));
+      if(acct&&got.some(n=>entries.get(n)?.n===acct.name&&!acctRegs.some(x=>x.num===n)))await fetchAcct();
+    }
+    hasMine.set(held.size>0);
+    if(!again&&ver>=goal&&stale())return ask(1);
+    redraw();plan(1);
   }catch{info.textContent='NEMA VEZE SA SERVEROM';plan()}
 }
+/* The copy lacks one of the visitor's own registrations: it is behind the server. */
+const stale=()=>[...held.keys(),...acctRegs.map(x=>x.num)].some(n=>!entries.has(n));
+/* Draws everything that depends on the copy and on the visitor's own registrations. */
+function redraw(){
+  /* Owned through the cookie or through the account; the cookie wins, because only that one
+     can be cancelled from the list (acct marks the others). */
+  const m=new Map(acctRegs.map(x=>[x.num,{...x,acct:1}]));held.forEach((x,n)=>m.set(n,x));
+  /* the day as Belgrade sees it: the start moved by the offset, read as if it were UTC */
+  races.forEach((r,i)=>{const c=cfg[i];Object.assign(r,{taken:0,cap:c[0],vcap:c[3]||0,vtaken:0,start:new Date(c[1]*1e3),day:when(new Date((c[1]+c[2]*60)*1e3).toISOString().slice(0,16))})});
+  /* taken counts the regular places of a race, vtaken its VIP places (code bit 2) */
+  people=[...entries.values()].map(p=>{races[p.r][p.v?'vtaken':'taken']++;const x=m.get(p.num);return x?{...p,mine:true,acct:x.acct,fee:x.fee,size:x.shirt,ref:x.ref,qr:x.qr}:p});
+  drawTop();show();setGo();drawMy();if(dlg.open&&!form.hidden)drawPick();
+}
+/* The answer to the visitor's own action (register, cancel, edit, log in or out), whose private
+   part the caller has already put into held or acctRegs. v: the version the server reached with
+   it (none: it changed nothing); f: the change to the copy (none: nothing public). The copy holds
+   version ver (docs/STATE-PROTOCOL.md, "The visitor's own changes"):
+   - v is ver+1: the change is the only one since; apply it and advance, no question.
+   - v is further ahead: other changes came first. A put applied now would stand before them in
+     the list, so ask past the cache now; the answer brings them and this change in their order.
+   - v is ver or less: the copy already holds the change.
+   Afterwards the page asks again BASE later, as after any change. */
+function own(v,f){
+  if(v>goal)goal=v;
+  if(v===ver+1){if(f)f();ver=lone=v}
+  else if(v>ver&&f||stale())return ask(1);
+  redraw();plan(1);
+}
+/* A registration from the server's answer, put into the copy as the line format would put it. */
+const put=p=>entries.set(p.num,{num:p.num,r:at(p),v:+p.vip,n:p.name});
 /* ---------- when to ask (docs/STATE-PROTOCOL.md, "When the page asks") ---------- */
 /* BASE: the wait after a change, the 15 s the page always waited before #40. Every answer with
    nothing new (or an error) doubles it, up to CAP. FRESH: a question younger than this is fresh

@@ -49,7 +49,7 @@ RUNS = 3  # loads per viewport; every key that does not end in _ms must repeat e
 # measured last (docs/CLIENT_COST.md, "Changes"). A change that improves a number
 # tightens its limit in the same pull request, so the improvement cannot be lost by accident.
 BUDGET = {
-    "page_bytes": 48779, "page_bytes_gz": 18339, "script_bytes": 33480, "script_bytes_gz": 13787,
+    "page_bytes": 50114, "page_bytes_gz": 18829, "script_bytes": 34815, "script_bytes_gz": 14283,
     "style_bytes": 10814, "style_bytes_gz": 3414,
     "nodes": 358, "svg_nodes": 75, "anims": 14, "raf_s": 0, "timer_s": 8, "put_s": 8, "put_s_covered": 0,
     "inner_load": 26846, "inner_click": 0, "inner_key": 0, "inner_dialog": 23739,
@@ -153,6 +153,12 @@ class Proxy:
         # headers, to weigh it. fake: if set, the body the next GET /s/<N> is answered with
         # (200, no Cache-Control) instead of the server's answer, once.
         self.raw_asks, self.fake = [], None
+        # mark: where the log stood when the page last fetched /__mark (the requests of one
+        # action are the log after it). hold: if set, the next GET /s/<N> is held for a moment,
+        # {"before": s, "fn": f} before it is forwarded (f, a change of the server, runs after the
+        # wait), or {"after": s} after the server answered it: a question the visitor's own
+        # action overtakes.
+        self.mark, self.hold = 0, None
         self.got = threading.Event()
         proxy = self
 
@@ -184,7 +190,17 @@ class Proxy:
         if h.command == "POST" and path == "/__sync":
             self.answer(h, 200, [("Content-Type", "application/json")], json.dumps(self.on_sync(json.loads(body))).encode())
             return
+        if path == "/__mark":
+            self.mark = len(self.log)
+            self.answer(h, 204, [], b"")
+            return
+        hold = None
         if path.startswith("/s/"):
+            hold, self.hold = self.hold, None
+            if hold and hold.get("before"):
+                time.sleep(hold["before"])
+                if hold.get("fn"):
+                    hold["fn"]()
             self.raw_asks.append(h.raw_requestline + b"".join(f"{k}: {v}\r\n".encode("latin-1")
                                                               for k, v in h.headers.items()) + b"\r\n")
             if self.fake is not None:
@@ -200,6 +216,8 @@ class Proxy:
         data = r.read()
         conn.close()
         self.log.append((h.command, h.path, r.status, data if h.path.startswith("/s") else b""))
+        if hold and hold.get("after"):
+            time.sleep(hold["after"])
         keep = ("Content-Type", "Set-Cookie", "ETag", "Cache-Control", "Content-Disposition")
         headers = [(k, v) for k, v in r.getheaders() if k.title() in [x.title() for x in keep]]  # drops CSP too
         if r.status == 200 and path == "/":
@@ -474,10 +492,22 @@ def sync(proxy, srv):
     # the protocol allows, so the step asks once more after the wait.
     poll = [["poll"], ["sleep", 5500], ["poll"], ["sleep", 1500]]
 
-    def same(r):
-        want = expected()
-        return None if r["seen"] == want else \
-            f'page   {json.dumps(r["seen"], ensure_ascii=False)[:600]}\n       server {json.dumps(want, ensure_ascii=False)[:600]}'
+    def same(r, filtered=False):
+        """The page shows what GET /api/state holds. `filtered`: the list is filtered by a race
+        (after the page's own registration), so which rows are hidden is not compared, and the
+        info line speaks of that race alone (the coins still hold every race's free places)."""
+        want, seen = expected(), r["seen"]
+        if filtered:
+            seen = {**seen, "rows": [x[:3] + [0] for x in seen["rows"]], "info": want["info"]}
+        if seen == want:
+            return None
+        # Only what differs: the rows from the first one that differs, the other keys in full.
+        i = next((i for i, (a, b) in enumerate(zip(seen["rows"], want["rows"])) if a != b),
+                 min(len(seen["rows"]), len(want["rows"])))
+        page = {k: v for k, v in seen.items() if k != "rows" and v != want.get(k)}
+        server = {k: v for k, v in want.items() if k != "rows" and v != seen.get(k)}
+        page["rows"], server["rows"] = seen["rows"][i:i + 4], want["rows"][i:i + 4]
+        return f'page   {json.dumps(page, ensure_ascii=False)[:600]}\n       server {json.dumps(server, ensure_ascii=False)[:600]}'
 
     def stopped(r):
         if r["seen"]["info"] != "OSVEŽI STRANICU":
@@ -601,8 +631,67 @@ def sync(proxy, srv):
     def popup(r):
         return now_ask(r) or pending(r, BASE)
 
-    def own(r):
-        return now_ask(r, "no-cache") or pending(r, BASE)
+    # ---- the visitor's own actions (#41): what each one costs, and that the copy stays right ----
+    def lookup(i, mail=None):
+        """The start numbers of person i, in the order of the server's list."""
+        c = people[i]
+        body = srv.request("POST", "/api/lookup", {"jmbg": c["jmbg"], "email": mail or f'runner{c["jmbg"][-5:]}@example.rs'})[2]
+        return [x["num"] for x in json.loads(body)]
+
+    def requests():
+        """The requests in the proxy's log since the page's last /__mark, sorted, /s/<N> as one."""
+        return sorted(f'{m} {re.sub(r"^/s/[0-9]+$", "/s/<N>", p)}' for m, p, _, _ in proxy.log[proxy.mark:])
+
+    held, logged, note = set(), [False], [None]
+
+    def acted(*wants, gain=None, drop=False, login=None, fresh=0):
+        """After one own action: the requests are one of `wants`; `fresh` questions went past
+        the browser's cache (a list: the number for each of `wants`); the page shows the server's state; the next question is BASE away;
+        and the page shows the visitor's own registrations as the server holds them: the rows
+        marked as its own (the cookie's, `held`, and the account's), PRIJAVA or MOJ QR, and the
+        numbers under MOJE PRIJAVE."""
+        def check(r):
+            proxy.hold = None
+            if gain is not None:
+                held.update(lookup(gain))
+            if drop:
+                held.clear()
+            if login is not None:
+                logged[0] = login
+            acct = lookup(47, "sync47@example.rs") if logged[0] else []
+            session["areg"] = acct[-1] if acct else None
+            got = requests()
+            note[0] = "requests: " + ", ".join(got)
+            if got not in [sorted(w) for w in wants]:
+                return f"the requests were {got}, expected {' or '.join(str(sorted(w)) for w in wants)}"
+            past = len([a for a in r["asks"] if a["cache"] == "no-cache"])
+            due = fresh[[sorted(w) for w in wants].index(got)] if isinstance(fresh, list) else fresh
+            if past != due:
+                return f"{past} questions past the cache, expected {due}"
+            error = same(r, True)
+            if error:
+                return error
+            mine = sorted(held | set(acct))
+            o = r["own"]
+            if sorted(o["mine"]) != mine:
+                return f'the rows marked as own are {sorted(o["mine"])}, the server holds {mine}'
+            if o["go"] != ("Moj QR kod" if mine else "Prijava"):
+                return f'the button is {o["go"]!r} with own registrations {mine}'
+            if o["acct"] != acct:
+                return f'MOJE PRIJAVE lists {o["acct"]}, the account holds {acct}'
+            return pending(r, BASE)
+        return check
+
+    def guest(i, race):
+        """The page's form filled as person i would, for race i (0 = 21 km, 1 = 10 km, 2 = 42 km)."""
+        c = people[i]
+        return ["form", race, "M", False, f'{c["first_name"]} {c["last_name"]}', c["jmbg"],
+                f'runner{c["jmbg"][-5:]}@example.rs']
+
+    def hold(**how):
+        proxy.hold = how
+
+    mark, settle = ["mark"], ["sleep", 300]
 
     def closed(r):
         a = r["asks"]
@@ -645,9 +734,38 @@ def sync(proxy, srv):
         ("online: one question at once", None, [["until", 1], later, ["online"]], woken),
         ("pageshow (back-forward cache): one question at once", None, [later, ["pageshow"]], woken),
         ("opening the popup asks at once, closing it plans BASE", None, [later, ["go"], ["close"], ["sleep", 50]], popup),
-        ("logging in (an own action) asks past the cache", None,
-         [["until", 3], ["login", "sync_47", "password 47"]], own),
-        ("logging out after the wait grew: past the cache, the wait is BASE", None, [["until", 3], ["logout"]], own),
+        # The places these take: 10 km 1 (back after the cancel), 42 km 2, 10 km 2, 21 km 2, so one
+        # regular place stays free and the wait after an own action is BASE, not CAP.
+        ("a guest registers through the form, the copy at the version before: applied, no other request",
+         None, [mark, guest(86, 1), settle], acted(["POST /api/register"], gain=86)),
+        ("the guest cancels it from the list: applied, no other request",
+         None, [mark, ["cancel", None], settle], acted(["POST /api/mine/cancel"], drop=True)),
+        ("another visitor registered just before: the answer is two versions ahead, one question past the cache",
+         lambda: register(87, "42"), [mark, guest(88, 1), settle],
+         acted(["POST /api/register", "GET /s/<N>"], gain=88, fresh=1)),
+        ("a question answered before the own registration arrives after it: dropped, the copy stays right",
+         lambda: (register(89, "42"), hold(after=1.0)), [mark, ["during", guest(90, 1)], settle],
+         # The browser may hold the question past the cache until the first one is answered
+         # (its cache lock): the first one then fits, the second is dropped and asked again from
+         # the newer version, because the copy is still below the own action's version.
+         acted(["GET /s/<N>", "POST /api/register", "GET /s/<N>"],
+               ["GET /s/<N>", "POST /api/register", "GET /s/<N>", "GET /s/<N>"], gain=90, fresh=[1, 2]),
+         ),
+        ("a question answered after the own registration and another one: applied over the own change",
+         # the wait first: the browser must not answer the question from its 5 s cache
+         lambda: hold(before=1.0, fn=lambda: register(92, "21")), [["sleep", 5500], mark, ["during", guest(91, 0)], settle],
+         acted(["GET /s/<N>", "POST /api/register"], gain=91)),
+        ("logging in: the answer brings the account's registrations, no other request", None,
+         [["until", 3], mark, ["login", "sync_47", "password 47"], settle],
+         acted(["POST /api/account/login"], login=True)),
+        ("a VIP registration through the account: no other request", None,
+         [mark, ["form", 0, "M", True], settle], acted(["POST /api/account/reg"])),
+        ("an edit to another race (a new start number): no other request", None,
+         lambda: [mark, ["edit", session["areg"], 1, "L"], settle], acted(["POST /api/account/reg/edit"])),
+        ("cancelling through the account: no other request", None,
+         lambda: [mark, ["cancel", session["areg"]], settle], acted(["POST /api/account/reg/cancel"])),
+        ("logging out after the wait grew: no request but the log-out, the wait is BASE", None,
+         [["until", 3], mark, ["logout"], settle], acted(["POST /api/account/logout"], login=False)),
         ("no open race with a free place: the wait is CAP at once", fake_closed,
          [["sleep", 5500], later, ["online"]], closed),
         ("FINAL: one answer, then never a question or a timer again", fake_final,
@@ -667,6 +785,9 @@ def sync(proxy, srv):
             asked = "; ".join(f'{a["url"]} {a.get("status")}' for a in report["asks"][:6]) or "no question"
             more = f' +{len(report["asks"]) - 6}' if len(report["asks"]) > 6 else ""
             print(f'  {"FAIL" if error else "ok  "} {name}  [{asked}{more}]')
+            if note[0]:
+                print("       " + note[0])
+                note[0] = None
             if error:
                 print("       " + error)
             if k + 1 == len(steps):
@@ -676,6 +797,8 @@ def sync(proxy, srv):
             _, change, actions, _ = steps[k + 1]
             if change:
                 change()
+            if callable(actions):
+                actions = actions()
             return {"do": [[a[0], session["own"]] if a == ["click", None] else a for a in actions]}
         return on_sync
 

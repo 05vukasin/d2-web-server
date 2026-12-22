@@ -11,8 +11,10 @@ let acct=null,acctRegs=[],mode=false,relog='';
 const auth=$('acct'),aErr=$('a-err'),sw=$('a-sw'),aGo=$('a-go');
 /* the same yellow button as the registration form's, as its own element */
 aGo.innerHTML=submit.innerHTML;
-/* Called by ask() after the public state changed. A 401 means the server no longer knows the
-   session (logged out elsewhere, expired, or the server restarted). */
+/* Called by ask() at load, and when a runner under the account's name appears that it does not
+   list (a registration made elsewhere). Logging in and the account's own actions bring what
+   they change in their answers. A 401 means the server no longer knows the session (logged out
+   elsewhere, expired, or the server restarted). */
 async function fetchAcct(){
   if(!flag.get())return;
   const r=await fetch('/api/account/me');
@@ -53,7 +55,8 @@ function openAcct(n,msg=''){
 }
 async function logout(){
   await post('/api/account/logout').catch(()=>0);
-  gone();ask(1);
+  /* nothing public changed: only the marks of the account's registrations go */
+  gone();own();
 }
 /* every chip with data-a inside the popup */
 dlg.addEventListener('click',e=>{
@@ -84,6 +87,8 @@ auth.addEventListener('submit',async e=>{
   }
   aErr.textContent=msg;
   if(msg){shake(aGo);frame();return}
-  flag.set(d.account.username);acct=d.account;auth.reset();
-  await ask(1);openMy();
+  /* The answer holds the account's registrations, as GET /api/account/me would; a sign-up also
+     the version it made (nothing public). */
+  flag.set(d.account.username);acct=d.account;acctRegs=d.registrations;auth.reset();
+  await own(d.v);openMy();
 });

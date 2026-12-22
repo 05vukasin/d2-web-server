@@ -142,7 +142,9 @@ fn cookie(req: &Request, num: u16, token: &str, max_age: i64) -> String {
     format!("p{}={}; HttpOnly; SameSite=Strict; Path=/api/mine; Max-Age={}{}", num, token, max_age, secure)
 }
 
-/// `POST /api/register` with form fields name, jmbg, email, race, shirt.
+/// `POST /api/register` with form fields name, jmbg, email, race, shirt. The answer ends with
+/// `"v"`, the version this registration made, so that the page puts it into its copy of the
+/// state itself and asks nothing more (docs/STATE-PROTOCOL.md, "The visitor's own changes").
 fn register(req: &Request, app: &App) -> Response {
     let Some(race) = Race::from_km(&req.form_value("race")) else {
         return fail(Rejection(400, "bad_race"));
@@ -154,13 +156,14 @@ fn register(req: &Request, app: &App) -> Response {
 
     match app.register(NewRegistration { name: &name, jmbg: &jmbg, email: &email, race, shirt }) {
         Err(rejection) => fail(rejection),
-        Ok((reg, token)) => {
+        Ok((reg, token, version)) => {
             let now = date::now();
             let json = format!(
-                r#"{{"registration":{},"code":"{}","receipt":"{}"}}"#,
+                r#"{{"registration":{},"code":"{}","receipt":"{}","v":{}}}"#,
                 registration_json(&reg, now, true),
                 token,
-                json_escape(&receipt::text(&reg, Some(&token)))
+                json_escape(&receipt::text(&reg, Some(&token))),
+                version
             );
             // The cookie lives until the day after the race.
             let max_age = (reg.race.start() + 86400 - now).max(0);
@@ -191,7 +194,8 @@ fn lookup(req: &Request, app: &App) -> Response {
     Response::json(200, list_json(&regs, false)).with_header("Cache-Control", "no-store".to_string())
 }
 
-/// `POST /api/mine/cancel` with form field num, and optionally code.
+/// `POST /api/mine/cancel` with form field num, and optionally code. `"v"` in the answer is the
+/// version the cancellation made, as in `register`.
 fn cancel(req: &Request, app: &App) -> Response {
     let Ok(num) = req.form_value("num").parse::<u16>() else {
         return fail(Rejection(400, "missing_num"));
@@ -208,7 +212,7 @@ fn cancel(req: &Request, app: &App) -> Response {
 
     match app.cancel(num, token.trim()) {
         Err(rejection) => fail(rejection),
-        Ok(()) => Response::json(200, r#"{"ok":true}"#.to_string())
+        Ok(version) => Response::json(200, format!(r#"{{"ok":true,"v":{}}}"#, version))
             .with_header("Set-Cookie", cookie(req, num, "", 0)),
     }
 }
