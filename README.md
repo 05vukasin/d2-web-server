@@ -92,6 +92,7 @@ python3 test/fill.py empty    # cancel what the script registered
 | `src/conns.rs` | connection table: slots with generations, deadline queue |
 | `src/http.rs` | HTTP/1.1 over TCP: request parsing with limits, responses |
 | `src/prepared.rs` | prepared responses: built once per state, published as one set, read by every worker without locking |
+| `src/wire.rs`, `docs/STATE-PROTOCOL.md`, `test/state_vectors.txt` | the state line format served at `GET /s`: encoder, its one description, shared test vectors |
 | `src/router.rs` | routes and the JSON API |
 | `src/assets.rs` | the front end, compiled into the binary |
 | `src/store.rs` | in-memory state, journal, the rules that need a lock |
@@ -124,6 +125,7 @@ python3 test/fill.py empty    # cancel what the script registered
 |---|---|
 | `GET /` | the page; gzip-compressed (compressed once at build time) when `Accept-Encoding` lists `gzip`, plain otherwise; `Vary: Accept-Encoding`, a weak `ETag` shared by both and `304` |
 | `GET /api/state` | races and the public start list; `ETag` and `304` when nothing changed; with `FAKE_NOW` it ends with `"skew":<seconds>`. `taken` counts regular places; `"vip":5` is the number of VIP places per race, and a VIP entry of the list has a fourth element `1` (`[104,"Ana Petrović",0,1]`) |
+| `GET /s` | the same public state as short lines of text (`docs/STATE-PROTOCOL.md`): a header `11<version>`, one line of races, then one line per runner (`1010Ana Petrović`: number, code, name); `Cache-Control: max-age=5`. `POST /s` answers `405` |
 | `POST /api/register` (`name, jmbg, email, race, shirt`) | `201` with the registration with its QR matrix (`qr`: 21 rows as 6 hex digits each), the cancellation code and the receipt; sets the cookie |
 | `GET /api/mine` | registrations this device holds a cookie for, each with its QR matrix (`qr`: 21 rows as 6 hex digits each) |
 | `POST /api/mine/cancel` (`num`, optional `code`) | cancels a registration; after an edit by an account the code on the receipt works with the new number |

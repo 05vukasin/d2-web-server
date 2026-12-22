@@ -34,8 +34,8 @@ fn dynamic(req: &Request, app: &App) -> Response {
         ("GET", "/api/mine") => mine(req, app),
         ("POST", "/api/mine/cancel") => cancel(req, app),
         ("GET", path) if path.starts_with("/api/mine/receipt/") => receipt_file(req, app, path),
-        // `/` and `/api/state` stay in the list: a POST to them must still answer 405.
-        (_, "/" | "/api/state" | "/api/register" | "/api/lookup" | "/api/mine" | "/api/mine/cancel") => {
+        // `/`, `/api/state` and `/s` stay in the list: a POST to them must still answer 405.
+        (_, "/" | "/api/state" | "/s" | "/api/register" | "/api/lookup" | "/api/mine" | "/api/mine/cancel") => {
             Response::text(405, "method not allowed\n")
         }
         _ => Response::text(404, "not found\n"),

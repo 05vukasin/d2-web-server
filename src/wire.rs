@@ -1,0 +1,183 @@
+//! The state line format (format 1): the public state as short lines of text.
+//!
+//! `docs/STATE-PROTOCOL.md` is the one description of the format; this file is its encoder.
+//! A message is a header line, then (on a reset) a config line, then one line per record:
+//!
+//! ```text
+//! 110                                       header: format 1, flags 1 (RESET), version 0
+//! 30,1807945200,120,5 40,...                config: one race per field, separated by spaces
+//! 1010Ana Petrović                          put: start number 101, code 0, the name
+//! -101                                      remove: start number 101
+//! ```
+//!
+//! Every function appends to a `Vec<u8>` and never clears it, so a caller writes a whole message
+//! into one buffer. The HTTP head around the message is not built here: every response is built
+//! by `Wire::build` in `src/prepared.rs`.
+
+use crate::date;
+use crate::model::{Race, VIP_PLACES};
+
+/// Header flag: forget your copy; a config line follows and the records are the whole list.
+pub const RESET: u8 = 1;
+/// Header flag: the state will not change any more; stop asking. The final state is #42.
+// Only the tests and the documentation use it until #42 marks the final state.
+#[allow(dead_code)]
+pub const FINAL: u8 = 2;
+/// `Cache-Control` of every `/s` answer while the state can change: a cache (or the browser)
+/// may answer for 5 seconds. An old answer is safe; it only delays a change by at most 5 s.
+pub const CACHE_CONTROL: &str = "max-age=5";
+
+/// `1`, one flags digit, the version in decimal, LF. `flags` is the sum of `RESET` and `FINAL`,
+/// so it is always a single digit (0 to 3).
+pub fn header(out: &mut Vec<u8>, flags: u8, version: u64) {
+    out.push(b'1');
+    out.push(b'0' + flags);
+    out.extend_from_slice(version.to_string().as_bytes());
+    out.push(b'\n');
+}
+
+/// The races in the order of `Race::ALL` (that position is the race code), separated by one
+/// space, each as `capacity,start,offset,vip`:
+/// - `capacity`: regular places;
+/// - `start`: the start in Unix seconds (UTC);
+/// - `offset`: Belgrade's distance from UTC at the start, in minutes, so the page can show the
+///   local time without a time-zone database;
+/// - `vip`: VIP places, added after the first three fields (a decoder ignores fields it does not
+///   know, so a page that reads only three still works).
+///
+/// `skew` is the test clock shift (`date::shift`, set by `FAKE_NOW`). Only when it is not zero
+/// the line ends with one more field, `t<seconds>`, that the page adds to its own clock. It starts
+/// with a letter, so it can never be mistaken for a race.
+pub fn config(out: &mut Vec<u8>, skew: i64) {
+    for (i, race) in Race::ALL.iter().enumerate() {
+        if i > 0 {
+            out.push(b' ');
+        }
+        let start = race.start();
+        let line = format!("{},{},{},{}", race.capacity(), start, date::offset(start) / 60, VIP_PLACES);
+        out.extend_from_slice(line.as_bytes());
+    }
+    if skew != 0 {
+        out.extend_from_slice(format!(" t{}", skew).as_bytes());
+    }
+    out.push(b'\n');
+}
+
+/// The one-digit code of an entry: bits 0 and 1 are the race (0 = 21 km, 1 = 10 km, 2 = 42 km),
+/// bit 2 is set for a VIP place. So 0 to 2 are regular places and 4 to 6 VIP places.
+pub fn code(race: Race, vip: bool) -> u8 {
+    race.idx() as u8 | if vip { 4 } else { 0 }
+}
+
+/// One entry: the start number in three digits, the code, the name, LF.
+///
+/// Start numbers stay at or below 999 (they are 101 to 399 today), so three digits are always
+/// enough and the name starts at a fixed position. Every byte of the name below 0x20 (a tab, a
+/// line feed) is written as a space: a line feed inside a name would otherwise start a new line
+/// and break the framing. UTF-8 bytes of letters like "ć" are all 0x80 or above, so they pass.
+pub fn put(out: &mut Vec<u8>, num: u16, code: u8, name: &str) {
+    debug_assert!(num <= 999, "start numbers have three digits");
+    out.extend_from_slice(format!("{:03}", num).as_bytes());
+    out.push(b'0' + code);
+    for &b in name.as_bytes() {
+        out.push(if b < 0x20 { b' ' } else { b });
+    }
+    out.push(b'\n');
+}
+
+/// The entry with this start number is gone: `-`, the number in three digits, LF.
+// Only a list of changes (#38) has removals; a full state lists only what exists.
+#[allow(dead_code)]
+pub fn remove(out: &mut Vec<u8>, num: u16) {
+    out.extend_from_slice(format!("-{:03}\n", num).as_bytes());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The shared test vectors: the same file is read by `test/e2e.py` and, later, by the page.
+    const VECTORS: &str = include_str!("../test/state_vectors.txt");
+
+    /// `\n`, `\t` and `\\` in the vectors file stand for a line feed, a tab and a backslash.
+    fn unescape(s: &str) -> String {
+        let mut out = String::new();
+        let mut chars = s.chars();
+        while let Some(c) = chars.next() {
+            if c != '\\' {
+                out.push(c);
+                continue;
+            }
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('\\') => out.push('\\'),
+                other => panic!("unknown escape \\{:?} in the vectors", other),
+            }
+        }
+        out
+    }
+
+    /// Every case of the vectors file is replayed into a list, encoded as a full state with the
+    /// functions above, and compared byte for byte with the message the file expects.
+    #[test]
+    fn vectors_match_the_encoder() {
+        let mut list: Vec<(u16, u8, String)> = Vec::new();
+        let (mut version, mut skew, mut cases) = (0u64, 0i64, 0);
+        for (n, line) in VECTORS.lines().enumerate() {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
+            match word {
+                "skew" => skew = rest.parse().unwrap(),
+                "put" => {
+                    let mut parts = rest.splitn(3, ' ');
+                    let num: u16 = parts.next().unwrap().parse().unwrap();
+                    let code: u8 = parts.next().unwrap().parse().unwrap();
+                    let name = unescape(parts.next().unwrap_or(""));
+                    // A put on a number that exists replaces it in place; otherwise it is added.
+                    match list.iter_mut().find(|e| e.0 == num) {
+                        Some(entry) => *entry = (num, code, name),
+                        None => list.push((num, code, name)),
+                    }
+                    version += 1;
+                }
+                "remove" => {
+                    let num: u16 = rest.parse().unwrap();
+                    list.retain(|e| e.0 != num);
+                    version += 1;
+                }
+                "full" => {
+                    let mut out = Vec::new();
+                    header(&mut out, RESET, version);
+                    config(&mut out, skew);
+                    for (num, code, name) in &list {
+                        put(&mut out, *num, *code, name);
+                    }
+                    let expected = unescape(rest);
+                    assert_eq!(String::from_utf8(out).unwrap(), expected, "case ending on line {}", n + 1);
+                    // The next case starts from an empty server.
+                    list.clear();
+                    (version, skew, cases) = (0, 0, cases + 1);
+                }
+                _ => panic!("line {}: unknown word {:?}", n + 1, word),
+            }
+        }
+        assert!(cases >= 9, "only {} cases were read", cases);
+    }
+
+    #[test]
+    fn codes_flags_and_removal() {
+        assert_eq!(
+            [code(Race::Half, false), code(Race::Ten, false), code(Race::Full, false)],
+            [0, 1, 2]
+        );
+        assert_eq!([code(Race::Half, true), code(Race::Ten, true), code(Race::Full, true)], [4, 5, 6]);
+        let mut out = Vec::new();
+        header(&mut out, RESET | FINAL, 4_294_967_295);
+        remove(&mut out, 7);
+        remove(&mut out, 301);
+        assert_eq!(out, b"134294967295\n-007\n-301\n");
+    }
+}

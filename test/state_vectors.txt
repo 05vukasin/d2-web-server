@@ -1,0 +1,57 @@
+# Shared test vectors of the state line format (format 1, docs/STATE-PROTOCOL.md).
+# Read by the Rust encoder's unit test (src/wire.rs, vectors_match_the_encoder), by the Python
+# decoder in test/e2e.py and, later, by the page's decoder.
+#
+# A case starts from an empty server and is a list of changes followed by one `full` line:
+#   put <num> <code> <name>   the entry with this start number is added, or replaced in place
+#   remove <num>              the entry with this start number is gone
+#   skew <seconds>            the test clock is shifted (FAKE_NOW); not a change
+#   full <message>            the whole state after these changes, as GET /s answers it
+# Every put and remove is one change, so the version in the message is their count.
+# In names and messages `\n` is a line feed, `\t` a tab and `\\` a backslash; nothing else is
+# escaped. A line starting with `#` is a comment. Codes: bits 0-1 the race (0 = 21 km,
+# 1 = 10 km, 2 = 42 km), bit 2 a VIP place.
+
+# Empty server: header and config only. 64 bytes.
+full 110\n30,1807945200,120,5 40,1807977600,120,5 20,1808028000,120,5\n
+
+# The first three registrations of test/e2e.py.
+put 101 0 Ana Petrović
+put 301 2 Ana Petrović
+put 102 0 Petar Simić
+full 113\n30,1807945200,120,5 40,1807977600,120,5 20,1808028000,120,5\n1010Ana Petrović\n3012Ana Petrović\n1020Petar Simić\n
+
+# A cancellation: the entry is gone from the full state.
+put 101 0 Ana Petrović
+put 102 0 Petar Simić
+remove 101
+full 113\n30,1807945200,120,5 40,1807977600,120,5 20,1808028000,120,5\n1020Petar Simić\n
+
+# An edit that keeps its place: a put on a number that exists replaces the entry where it is.
+put 101 0 Ana Petrović
+put 102 0 Petar Simić
+put 101 4 Ana Petrović
+full 113\n30,1807945200,120,5 40,1807977600,120,5 20,1808028000,120,5\n1014Ana Petrović\n1020Petar Simić\n
+
+# A name with a tab: every byte below 0x20 becomes a space, so a name never breaks a line.
+put 201 1 Ana\tMarija Jović
+full 111\n30,1807945200,120,5 40,1807977600,120,5 20,1808028000,120,5\n2011Ana Marija Jović\n
+
+# A name with < and &: sent as they are. Only the page escapes them when it embeds the state.
+put 301 2 Mira <b> & Đorđe
+full 111\n30,1807945200,120,5 40,1807977600,120,5 20,1808028000,120,5\n3012Mira <b> & Đorđe\n
+
+# The longest name in data/citizens.csv: 22 bytes (21 characters, "ć" is two bytes).
+put 399 2 Aleksandra Mladenović
+full 111\n30,1807945200,120,5 40,1807977600,120,5 20,1808028000,120,5\n3992Aleksandra Mladenović\n
+
+# VIP places: bit 2 of the code, one in each race.
+put 131 4 Goran Ilić
+put 231 5 Vesna Kostić
+put 321 6 Zoran Pavlović
+full 113\n30,1807945200,120,5 40,1807977600,120,5 20,1808028000,120,5\n1314Goran Ilić\n2315Vesna Kostić\n3216Zoran Pavlović\n
+
+# The test clock: with FAKE_NOW the config line ends with t<seconds>.
+skew 10368000
+put 101 0 Ana Petrović
+full 111\n30,1807945200,120,5 40,1807977600,120,5 20,1808028000,120,5 t10368000\n1010Ana Petrović\n
