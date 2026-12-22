@@ -24,7 +24,7 @@ every command before running it, so every QEMU option can be read and explained.
 | Topic | Decision | Reason |
 |---|---|---|
 | Hypervisor | plain `qemu-system-x86_64` with KVM, driven by the script | libvirt is not installed and would add a daemon and XML; one visible command line can be explained at the defence |
-| Guest | Debian 13 "genericcloud" amd64, pinned build `20261217-2695` | systemd and glibc, as on a typical cheap cloud server; has cloud-init and virtio drivers; the current `.bin/server` needs at most `GLIBC_2.34` and Debian 13 ships a newer glibc |
+| Guest | Debian 13 "genericcloud" amd64, pinned build `20261217-2695` | systemd and glibc, as on a typical cheap cloud server; has cloud-init and virtio drivers; the server is deployed as the statically linked `.bin/server-static` (musl inside), so it does not depend on the guest's glibc at all (the default `.bin/server` needs `GLIBC_2.34` or newer) |
 | Image format | the raw disk from `debian-13-genericcloud-amd64.tar.xz` (218 MB download, 3.0 GB sparse) | needs no `qemu-img`; a raw file is the simplest thing to explain |
 | Disk size | 4 GiB (`truncate -s 4G`), the guest grows its root partition on first boot | the system uses about 1.1 GB (estimate), the citizens file 40.6 MB |
 | First-boot setup | cloud-init, NoCloud data source, seed on a vfat image labelled `CIDATA` built with `mkfs.vfat` and `mcopy` | no root, no ISO tools ([NoCloud](https://docs.cloud-init.io/en/latest/reference/datasources/nocloud.html)) |
@@ -226,26 +226,30 @@ laptop (`cloudflared`), and the runbook says how to remove it.
 
 The server runs in the guest as the systemd service `d2` under the unprivileged user `d2`. One
 script puts a build there: `deploy/deploy.sh`. It never builds; it takes the executable that
-`./scripts/dev.sh build` left in `.bin/server` (today a dynamically linked glibc program that needs
-at most `GLIBC_2.34`; a statically linked build works the same way).
+`./scripts/dev.sh build-static` left in `.bin/server-static`: the same server linked statically
+against musl, one file that needs no library from the guest (docs/FOOTPRINT.md, "Static build").
+The default `.bin/server` is linked against the laptop's glibc and starts only on a machine with a
+new enough one, so the script refuses it: before anything is contacted, `file` must say
+`statically linked` or `static-pie linked` and `ldd` must say `statically linked` or
+`not a dynamic executable`.
 
 ```
-./scripts/dev.sh build
-deploy/deploy.sh                 # same as: deploy/deploy.sh push .bin/server
+./scripts/dev.sh e2e-static      # builds .bin/server-static and runs the whole end-to-end test on it
+deploy/deploy.sh                 # same as: deploy/deploy.sh push .bin/server-static
 ```
 
 Running it is **owner-run**: it talks to the running virtual machine (start it first with
-`deploy/vm.sh start && deploy/vm.sh wait`). `D2_DRY_RUN=1 deploy/deploy.sh push .bin/server` prints
+`deploy/vm.sh start && deploy/vm.sh wait`). `D2_DRY_RUN=1 deploy/deploy.sh push .bin/server-static` prints
 all 12 steps with every command and contacts nothing. Each step prints one line `[N/12] …`
 followed by the commands it runs:
 
 | Step | What happens |
 |---|---|
-| 1 | Local checks: the file exists, `file` says `ELF 64-bit` and `x86-64` (anything else stops here), statically or dynamically linked, its SHA-256, the release id `<UTC YYYYMMDD-HHMMSS>-<first 12 hex digits of the SHA-256>`; `data/citizens.csv` must exist, a missing `data/citizens.bin` is a warning |
+| 1 | Local checks: the file exists, `file` says `ELF 64-bit` and `x86-64`, `file` and `ldd` both say it is statically linked (anything else stops here), its SHA-256, the release id `<UTC YYYYMMDD-HHMMSS>-<first 12 hex digits of the SHA-256>`; `data/citizens.csv` must exist, a missing `data/citizens.bin` is a warning |
 | 2 | `ssh … d2-vm true`; a clear error if the guest does not answer |
 | 3 | If the service is active: the number of entries in `list` of `GET /api/state`; the size of the journal and the SHA-256 of exactly that many bytes |
 | 4 | `sudo cp --preserve` of the journal to `/var/lib/d2/backup/registrations.log.<time>`; only the newest 10 backups are kept |
-| 5 | `scp` of the executable to `/tmp`, `sudo install -D -o root -g root -m 0755` into `/opt/d2/releases/<release id>/`; for a dynamically linked build `ldd` in the guest, and a `not found` stops the deployment before anything is switched |
+| 5 | `scp` of the executable to `/tmp`, `sudo install -D -o root -g root -m 0755` into `/opt/d2/releases/<release id>/` |
 | 6 | `citizens.csv` and `citizens.bin` (these two names, nothing else) are uploaded only if their SHA-256 differs; installed under a temporary name in `/var/lib/d2` and renamed onto the final name |
 | 7 | `d2.service` and `env` are installed if they differ, then `systemctl daemon-reload` and `systemctl enable d2` |
 | 8 | `/opt/d2/previous` is pointed at the release that was current; `/opt/d2/current` is replaced atomically (`ln -sfn` to `current.new`, then `mv -T` over `current`) |
@@ -258,7 +262,7 @@ A successful run ends with `verified`.
 
 ## Updating
 
-An update is the same command with a new build: `./scripts/dev.sh build && deploy/deploy.sh`. A
+An update is the same command with a new build: `./scripts/dev.sh e2e-static && deploy/deploy.sh`. A
 release directory is never changed after it is written; a new build gets a new directory, and the
 only thing that changes is where the link `/opt/d2/current` points. The data is uploaded only when
 it changed. The unit and the settings are installed only when they changed.

@@ -12,6 +12,7 @@ rows (they run the unit tests, which take the build lock).
 None of these numbers depends on how busy the machine is, so running this is not benchmarking
 (CLAUDE.md, rule 4). It prints no timings on purpose. Definitions: docs/COUNTERS.md.
 """
+import os
 import re
 import shutil
 import subprocess
@@ -54,7 +55,7 @@ def run(args, addr, scenario, n):
 # ---- Size of the program ------------------------------------------------------------------------
 
 def binary_bytes(args):
-    return Path(args.server).stat().st_size, "size of .bin/server"
+    return Path(args.server).stat().st_size, f"size of {Path(args.server).name}"
 
 
 def rust_lines_server(args):
@@ -201,7 +202,9 @@ def alloc_rows(args):
     if args.no_alloc:
         return []
     # dev.sh takes the build lock by itself; this script must not hold it (it would wait for ever).
-    p = subprocess.run([str(ROOT / "scripts" / "dev.sh"), "test", "alloc_", "--", "--nocapture", "--test-threads=1"],
+    # COUNTERS_TEST=test-static (set by `dev.sh counters-static`) runs them built for musl.
+    command = os.environ.get("COUNTERS_TEST", "test")
+    p = subprocess.run([str(ROOT / "scripts" / "dev.sh"), command, "alloc_", "--", "--nocapture", "--test-threads=1"],
                        capture_output=True, text=True, cwd=ROOT)
     found = dict(re.findall(r"^alloc request=(\S+) allocs=(\d+)", p.stdout, re.M))
     if p.returncode != 0:
