@@ -2,6 +2,14 @@
 
 ## The path of one request
 
+By default one thread serves every connection with epoll (`src/event_loop.rs`,
+[EVENT_LOOP.md](EVENT_LOOP.md)): it accepts, reads into its one buffer of `REQUEST_BUFFER` = 6,144
+bytes, parses with the same `request::parse`, answers with the same `answer_prepared` and
+`answer_dynamic` and closes, never waiting for a single client. A request that arrives in pieces is
+copied into a buffer of its connection; the deadline of the whole request is 5 s (closed between 5
+and 6 s). With `IO=threads` the steps below, the thread pool, serve instead; both paths stay until
+one of them is deleted after the comparison (#32).
+
 1. `main` accepts a connection with `listener.accept()`, which also gives the client's address,
    and hands `(TcpStream, SocketAddr)` to the thread pool (`src/main.rs`, `src/pool.rs`).
 2. A free worker calls `Worker::serve(stream, peer)` (`src/http.rs`). The worker owns one request
@@ -60,13 +68,17 @@ For reference, the request reader before the epic, counted from its source: a mi
 CDN (23 headers, 915 B) 60, and one more for a 200. That is 7 fixed, 2 per header, and the
 regrowths of the line buffer (2 to 3) and of the header list (1 to 4).
 
-Outside the worker one allocation remains per 31 connections: the unbounded `std::sync::mpsc`
-channel that hands connections to the workers (`src/pool.rs`) allocates a block of 31 slots at a
-time. It goes away with the event loop.
+Outside the worker one allocation remains per 31 connections with `IO=threads`: the unbounded
+`std::sync::mpsc` channel that hands connections to the workers (`src/pool.rs`) allocates a block of
+31 slots at a time. The event loop has no channel; its unit test
+`a_prepared_answer_on_the_loop_allocates_nothing` counts a whole turn (accept, table, read, answer,
+write, close) of `GET /api/state` and of `GET /` and finds 0 allocations.
 
 ### System calls
 
-Counted from the code (`strace` is not installed on the development laptop; the CI numbers of
+Measured with `strace` (`./scripts/dev.sh counters`, docs/COUNTERS.md) for #28: the event loop
+makes 6 per request (`accept4` twice, `epoll_wait`, `recv`, `send`, `close`), the thread pool 10
+(below, plus 4 `futex`). Before `strace` was installed they were counted from the code (`strace` is not installed on the development laptop; the CI numbers of
 `docs/COUNTERS.md` measure it): `accept4` in the acceptor; then in the worker `setsockopt` twice
 (write and read timeout), one `recv`, one `send`, `close`. That is 6 per request, plus one to three
 `futex` calls for handing the connection to a worker and waking it. Unchanged by this step: a
@@ -81,6 +93,7 @@ prepared answer and a built one are both one `send`.
 | Body | 2,048 B (`MAX_BODY`) | The largest legitimate form (61 non-ASCII name characters, a 254-character e-mail address, URL-encoded) is 664 B; a typical one is 80 B. |
 | Time to receive the whole request | 3 s in total (`REQUEST_DEADLINE`) | Every legitimate request fits in one TCP segment. 3 s covers one lost segment and a second loss on a fast path. A client that sends one byte every few seconds is dropped after 3 s, not kept for ever. |
 | Write | 3 s without progress (`WRITE_STALL`) | |
+| Event loop (default): whole request, and each step of a write | 5 s, closed between 5 and 6 s (`DEADLINE_SECS`) | The loop's clock ticks in whole seconds; partial data does not extend the request's deadline, each write the client accepts gives 5 s more. The two rows above are `IO=threads`. |
 
 ## Statuses for a refused request
 
@@ -96,7 +109,9 @@ These answers have no body: they are the fixed answers of `src/errors.rs` (below
 are without touching the output buffer. Of several `Cookie` headers only the first counts
 (browsers send one). When the server refuses a request before the client has finished sending it
 (413, 431), the unread bytes make the kernel reset the connection on close; the answer has already
-been sent.
+been sent. The event loop
+avoids that: after the fixed answer it shuts down its sending side and reads and discards until the
+client closes or the deadline passes (`Draining`, docs/EVENT_LOOP.md).
 
 ## The response head
 

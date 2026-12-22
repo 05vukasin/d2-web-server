@@ -156,9 +156,7 @@ impl Wire {
         self.head_len
     }
 
-    /// For a caller that must keep the bytes alive across a partial write.
-    // The readiness loop (#28) is that caller; until then only the tests call this.
-    #[allow(dead_code)]
+    /// For a caller that must keep the bytes alive across a partial write: the event loop.
     pub fn shared(&self) -> Arc<[u8]> {
         Arc::clone(&self.bytes)
     }

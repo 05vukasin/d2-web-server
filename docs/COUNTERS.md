@@ -148,6 +148,19 @@ request. Below the table, the differences per system call that are not zero are 
 because the names say where to look. `futex` (waking a worker) moves by a few percent with
 scheduling, so the value has one decimal and its budget is a whole number above it.
 
+`IO=threads ./scripts/dev.sh counters` measures the thread pool instead of the event loop
+(`scripts/harness.py` passes `IO` on to every server it starts). Measured for #28, one request per
+connection, sequential:
+
+| | Event loop (default) | `IO=threads` |
+|---|---|---|
+| per request | 6.0: `accept4` 2, `epoll_wait` 1, `recvfrom` 1, `sendto` 1, `close` 1 | 10.0: `accept4` 1, `setsockopt` 2, `recvfrom` 1, `sendto` 1, `close` 1, `futex` 4 |
+
+The loop's second `accept4` is the one that answers "nobody else is waiting" and ends the batch; with
+several connections waiting it and `epoll_wait` are shared by all of them. No `epoll_ctl` appears:
+the request is read right after `accept`, answered and closed before the socket is ever added to
+epoll (docs/EVENT_LOOP.md).
+
 `strace` must be installed, and because `kernel.yama.ptrace_scope` is usually 1 it can only trace a
 program it started itself, which is what the command does. **Without `strace` these rows are `na`.**
 To have them locally, the owner installs it once (`sudo pacman -S strace`, or
@@ -179,12 +192,14 @@ the C library that happen to be resident, so it moves by tens of kB between runs
 started, and 300 ms after it prints `hold ready`, `RssAnon` is read again; the difference times
 1024, divided by 1000. `anon_bytes_per_half_request` is the same with `--partial` (every connection
 sent half a request head). `fds_per_open_conn` is the difference in entries of `/proc/PID/fd`
-divided by 1000. The read happens soon because the server closes a silent connection after
-3 seconds once a worker reaches it.
+divided by 1000. The read happens soon because the server closes a silent connection after its
+deadline (5 to 6 s in the event loop, 3 s once a worker reaches it with `IO=threads`).
 
-With today's thread pool only 16 connections are being read at any moment and the rest wait in a
-queue, so both memory numbers are small: that is the truth about today's design and the baseline
-for the event loop. Kernel memory per connection (socket buffers) is not included; it needs root.
+With the thread pool only 16 connections are being read at any moment and the rest wait in a
+queue, so both memory numbers are small (45 B, the queue entry). In the event loop every connection
+is being read: 90 B per idle connection and 102 B per connection that sent half a request (measured
+for #28), which is its slot in the table (88 B) plus the copy of the half request. Kernel memory per
+connection (socket buffers) is not included; it needs root (`./scripts/dev.sh footprint conn`).
 
 ### Budgets
 

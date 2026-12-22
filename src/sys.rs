@@ -16,7 +16,9 @@
 //! Every constant and structure layout below was checked against the headers in /usr/include
 //! of the development machine; the header is named next to each one.
 
-// removed by the event loop task
+// The event loop (src/event_loop.rs) uses Epoll, accept, set_backlog and raise_descriptor_limit.
+// Waker and Signals, and the constants and C functions only they need, wait for #29 and #30;
+// this allowance goes with the last of them.
 #![allow(dead_code)]
 
 #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]

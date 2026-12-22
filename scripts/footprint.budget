@@ -4,12 +4,12 @@
 # prints it to say how much a number grew. The rules are in docs/FOOTPRINT.md, section "Budget".
 # A pull request that makes a number smaller lowers its limit (and its measured value).
 # A pull request that has to raise a limit says why in its description.
-# Measured on the development laptop: rustc 1.100.1, glibc 2.44, Linux 6.18, commit c41ae5f (limits for the executable raised after #19); executable and proc.rss_anon measured again for #97.
+# Measured on the development laptop: rustc 1.100.1, glibc 2.44, Linux 6.18, commit c41ae5f (limits for the executable raised after #19); executable and proc.rss_anon measured again for #97; all five measured again for the event loop of #28 (commit before it: exe.file 667296 B).
 # Another machine (another C library) can name its own file in FOOTPRINT_BUDGET.
 #
 # key           limit     measured                 rule
-exe.file        684032  # measured 667296 B        x 1.02, rounded up to a multiple of 4096; +6416 B for the client identity of #59, +11896 B for the salvage command of #12
-exe.loaded      679936  # measured 663918 B        x 1.02, rounded up to a multiple of 4096; grew with #59 and #12 like exe.file
-map.exe         692     # measured 516 to 636 kB   how much of the executable is resident; at most the whole file, so it follows the limit of exe.file (668 kB) + 24 kB
-proc.rss_anon   740     # measured 592 kB          x 1.25, rounded up to a multiple of 4 kB; raised by #97: 16 per-worker request buffers of 6 KB, zeroed at start
-proc.threads    17      # measured 17              exactly: the main thread and 16 workers
+exe.file        700416  # measured 684928 B        x 1.02, rounded up to a multiple of 4096; +17632 B for the event loop of #28 (both I/O paths are in the program until #32)
+exe.loaded      696320  # measured 681542 B        x 1.02, rounded up to a multiple of 4096; grew with #28 like exe.file
+map.exe         708     # measured 676 kB          how much of the executable is resident; at most the whole file, so it follows the limit of exe.file (684 kB) + 24 kB
+proc.rss_anon   348     # measured 276 kB          x 1.25, rounded up to a multiple of 4 kB; lowered by #28: one thread with one 6 KB request buffer instead of 16 workers (596 kB with IO=threads)
+proc.threads    1       # measured 1               exactly: the event loop is the only thread (17 with IO=threads: the main thread and 16 workers)

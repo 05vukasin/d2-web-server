@@ -48,6 +48,15 @@ through that proxy, or a visitor connecting from the proxy's address could choos
 The server prints which mode is active; a value that is not one IP address stops it with exit
 code 2. The address is what the rate limits will count by (`src/client.rs`).
 
+`IO` chooses how connections are served. Unset (or `loop`), one thread serves all of them with
+epoll ([docs/EVENT_LOOP.md](docs/EVENT_LOOP.md)); `IO=threads` runs the earlier pool of 16 worker
+threads. Both are kept until a measured comparison decides which one stays (#32); the tests pass
+`IO` on (`IO=threads ./scripts/dev.sh e2e`). `MAX_CONNS` (default 16,384) is the most connections
+the event loop holds at once: it raises its descriptor limit to `MAX_CONNS` + 64 if the hard limit
+allows, or holds fewer, and prints `Connections: at most <n> at a time (descriptor limit <m>)`. When
+the table is full, a new connection closes the oldest one that has not yet sent a whole request.
+Any other value of either stops the server with exit code 2.
+
 Every pull request is checked by GitHub Actions with the same `./scripts/dev.sh check`, plus a
 size report in the job summary; no benchmarks run there because shared runners are too noisy.
 
@@ -108,8 +117,9 @@ python3 test/fill.py empty    # cancel what the script registered
 
 | Path | What it is |
 |---|---|
-| `src/main.rs` | start-up: load data, listen, hand connections to the pool |
-| `src/pool.rs` | fixed thread pool |
+| `src/main.rs` | start-up: load data, listen, then the event loop or (`IO=threads`) the pool |
+| `src/event_loop.rs`, [docs/EVENT_LOOP.md](docs/EVENT_LOOP.md) | the default: one thread serves every connection with epoll, a state per connection, absolute deadlines |
+| `src/pool.rs` | fixed thread pool (`IO=threads`) |
 | `src/conns.rs` | connection table: slots with generations, deadline queue |
 | `src/http.rs`, `src/request.rs`, [docs/HTTP.md](docs/HTTP.md) | HTTP/1.1 over TCP: each worker reads a request into its fixed buffer, parses it without copying within fixed limits, and writes the response |
 | `src/prepared.rs` | prepared responses: built once per state, published as one set, read by every worker without locking |
@@ -134,6 +144,7 @@ python3 test/fill.py empty    # cancel what the script registered
 | `src/sys.rs` | epoll, eventfd, signalfd, accept4 and limits: the only `unsafe` code, behind a safe interface |
 | `static/index.html` | the whole front end: one document, no framework, no web fonts |
 | `test/e2e.py` | end-to-end test of the API against the real binary |
+| `test/conns.py` | the event loop under silent, slow, broken and greedy clients |
 | `test/fill.py`, `test/gen_citizens.py` | fill the races; generate the 8-million-citizen test database |
 | `docs/COST_MODEL.md`, `scripts/capacity.py`, `scripts/bounds.py` | the cost of one visitor, the capacity it leaves per resource, and the bound for each (inputs in `docs/cost_inputs.tsv`) |
 | `scripts/dev.sh` | the only way to build and test (one build at a time, shared target directory) |
