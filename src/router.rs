@@ -6,7 +6,7 @@
 use crate::http::{self, Body, Request, Response};
 use crate::model::{Race, Registration, Shirt};
 use crate::store::{json_escape, App, NewRegistration, Rejection};
-use crate::{assets, date, receipt};
+use crate::{assets, date, qr, receipt};
 
 pub fn route(req: &Request, app: &App) -> Response {
     match (req.method.as_str(), req.path.as_str()) {
@@ -32,9 +32,13 @@ fn fail(rejection: Rejection) -> Response {
     Response::json(rejection.0, format!(r#"{{"error":"{}"}}"#, rejection.1))
 }
 
-fn registration_json(r: &Registration, now: i64) -> String {
-    format!(
-        r#"{{"num":{},"name":"{}","race":"{}","shirt":"{}","fee":{},"ref":"{}","status":"{}"}}"#,
+/// One registration as JSON. `own` is true only when the answer goes to the device that holds
+/// the registration's cookie (the 201 answer to registering and `GET /api/mine`): only then does
+/// it end with `"qr"`, the QR matrix from `qr::code`. The matrix encodes the payment reference,
+/// so `POST /api/lookup`, which needs only a JMBG and an e-mail, never gets it.
+fn registration_json(r: &Registration, now: i64, own: bool) -> String {
+    let mut json = format!(
+        r#"{{"num":{},"name":"{}","race":"{}","shirt":"{}","fee":{},"ref":"{}","status":"{}""#,
         r.num,
         json_escape(&r.full_name()),
         r.race.km(),
@@ -42,12 +46,18 @@ fn registration_json(r: &Registration, now: i64) -> String {
         r.pays_fee(),
         r.pay_ref,
         r.status(now)
-    )
+    );
+    if own {
+        // Computed on every call and stored nowhere: a pure function of two stored fields.
+        json.push_str(&format!(r#","qr":"{}""#, qr::code(r.num, &r.pay_ref)));
+    }
+    json.push('}');
+    json
 }
 
-fn list_json(regs: &[Registration]) -> String {
+fn list_json(regs: &[Registration], own: bool) -> String {
     let now = date::now();
-    let items: Vec<String> = regs.iter().map(|r| registration_json(r, now)).collect();
+    let items: Vec<String> = regs.iter().map(|r| registration_json(r, now, own)).collect();
     format!("[{}]", items.join(","))
 }
 
@@ -81,7 +91,7 @@ fn register(req: &Request, app: &App) -> Response {
             let now = date::now();
             let json = format!(
                 r#"{{"registration":{},"code":"{}","receipt":"{}"}}"#,
-                registration_json(&reg, now),
+                registration_json(&reg, now, true),
                 token,
                 json_escape(&receipt::text(&reg, Some(&token)))
             );
@@ -94,13 +104,13 @@ fn register(req: &Request, app: &App) -> Response {
 
 /// `GET /api/mine`: the registrations this device holds a valid cookie for.
 fn mine(req: &Request, app: &App) -> Response {
-    Response::json(200, list_json(&app.mine(&tokens(req)))).with_header("Cache-Control", "no-store".to_string())
+    Response::json(200, list_json(&app.mine(&tokens(req)), true)).with_header("Cache-Control", "no-store".to_string())
 }
 
 /// `POST /api/lookup` with form fields jmbg, email: all registrations of one person.
 fn lookup(req: &Request, app: &App) -> Response {
     let regs = app.by_person(req.form_value("jmbg").trim(), req.form_value("email").trim());
-    Response::json(200, list_json(&regs)).with_header("Cache-Control", "no-store".to_string())
+    Response::json(200, list_json(&regs, false)).with_header("Cache-Control", "no-store".to_string())
 }
 
 /// `POST /api/mine/cancel` with form field num, and optionally code.
