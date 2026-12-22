@@ -10,10 +10,10 @@ function openMy(){
   if(relog){openAcct(false,relog);relog=''}
 }
 /* One registration, two lines. Everything that came from the server goes through esc or a number. */
-function ticketRow(x){
+function ticketRow(x,more=''){
   const r=races.find(r=>r.km===String(x.race))||{c:'var(--soft)',day:''};
   const tag=ST[x.status]?`<span class="st ${x.status}">${ST[x.status]}</span>`:'';
-  return `<div class="tk" style="--c:${r.c}"><p><i></i><b>${+x.num}</b>${esc(String(x.race))} KM · MAJICA ${esc(String(x.shirt))}</p><p>${[r.day,tag].filter(Boolean).join(' · ')}</p></div>`;
+  return `<div class="tk" style="--c:${r.c}"><p><i></i><b>${+x.num}</b>${esc(String(x.race))} KM · MAJICA ${esc(String(x.shirt))}${x.vip?' · VIP':''}</p><p>${[r.day,tag].filter(Boolean).join(' · ')}</p>${more}</div>`;
 }
 me.addEventListener('click',()=>{burst(me,'#ff2e88');openMy()});
 my.addEventListener('submit',async e=>{
@@ -26,6 +26,6 @@ my.addEventListener('submit',async e=>{
   try{res=await post('/api/lookup',{jmbg:j,email:mail});d=await res.json()}
   catch{mErr.textContent='Nema veze sa serverom.';frame();return}
   mErr.textContent=res.ok?'':errText(d.error);
-  if(res.ok)found.innerHTML=d.length?d.map(ticketRow).join(''):'<p class="none">Nema prijava za ove podatke.</p>';
+  if(res.ok)found.innerHTML=d.length?d.map(x=>ticketRow(x)).join(''):'<p class="none">Nema prijava za ove podatke.</p>';
   frame();
 });

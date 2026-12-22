@@ -8,7 +8,8 @@ const ERR={bad_race:'Izaberi trku.',bad_shirt:'Izaberi veličinu majice.',bad_jm
   bad_code:'Prijava nije pronađena ili kod nije ispravan.',cancel_closed:'Otkazivanje je moguće najkasnije 48 h pre starta.',
   bad_username:'Korisničko ime: 3–20 malih slova, cifara ili _.',bad_password:'Lozinka mora imati najmanje 8 znakova.',
   username_taken:'Korisničko ime je zauzeto.',jmbg_taken:'Za ovaj JMBG već postoji nalog.',bad_login:'Pogrešno korisničko ime ili lozinka.',
-  no_session:'Prijavi se ponovo.',accounts_full:'Trenutno nije moguće otvoriti nalog.'};
+  no_session:'Prijavi se ponovo.',accounts_full:'Trenutno nije moguće otvoriti nalog.',
+  no_registration:'Prijava nije pronađena.',edit_closed:'Izmena je moguća najkasnije 48 h pre starta.',bad_package:'Izaberi startni paket.'};
 const errText=code=>ERR[code]||'Nešto nije u redu. Pokušaj ponovo.';
 const norm=s=>s.toLowerCase().replace(/đ/g,'dj').normalize('NFD').replace(/[\u0300-\u036f]/g,'');
 const esc=s=>s.replace(/[&<>"']/g,c=>`&#${c.charCodeAt(0)};`);

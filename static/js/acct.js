@@ -25,13 +25,21 @@ function gone(msg){
   flag.set('');acct=null;acctRegs=[];drawMy();
   if(msg){if(dlg.open)openAcct(false,msg);else relog=msg}
 }
-/* The label of #me and the view #my, for a guest and for a logged-in visitor. */
+/* Small 7x7 icons for a registration's actions, drawn from cells like the rest of the page:
+   a QR code, an arrow into a tray (the receipt), a pencil (change), an arrow leaving a door (log
+   out). Cancel uses the list's cross X. */
+const ico=s=>`<svg viewBox="0 0 7 7" shape-rendering="crispEdges" aria-hidden="true"><path fill="currentColor" d="${cellPath([...s].flatMap((v,i)=>v==='X'?[[i%7,i/7|0]]:[]),7,7)}"/></svg>`;
+const ICON={q:ico('XXX.XXXX.X.X.XXXX.XXX.......XXX.X.XX.X..X.XXX.X.X'),t:ico('...X......X....X.X.X...XXX..X..X..XX.....XXXXXXXX'),e:ico('.....XX....X.X...X.X...X.X...X.X...X.X....XX.....'),o:ico('XXXX...X......X...X..X.XXXXXX...X..X......XXXX...')};
+/* each action is a 44 px button (.cx, as in the list) with its name in aria-label and title */
+const act=(a,l,i)=>`<button class="cx" type="button" data-a="${a}" aria-label="${l}" title="${l}">${i}</button>`;
+/* The label of #me and the view #my, for a guest and for a logged-in visitor. Under each of the
+   account's registrations: QR, the receipt, and while it is open change and cancel (icons). */
 function drawMy(){
   const u=acct&&acct.username.toUpperCase();
   me.textContent=(acct?u+' · ':'')+'MOJE PRIJAVE';
   $('m-l').hidden=!!acct;
-  $('m-a').innerHTML=acct?`<p class="who">${esc(u+' · '+acct.name.toUpperCase())}<button class="chip px" type="button" data-a="o">ODJAVA</button></p>
-    ${acctRegs.map(ticketRow).join('')||'<p class="none">Još nemaš prijava.</p>'}
+  $('m-a').innerHTML=acct?`<p class="who">${esc(u+' · '+acct.name.toUpperCase())}${act('o','Odjava',ICON.o)}</p>
+    ${acctRegs.map(x=>ticketRow(x,`<p data-num="${x.num}">${act('q','QR kod',ICON.q)}<a class="cx" href="/api/account/receipt/${x.num}" download="potvrda-${x.num}.txt" aria-label="Preuzmi potvrdu" title="Preuzmi potvrdu">${ICON.t}</a>${x.status==='open'?act('e','Izmeni',ICON.e)+act('c','Otkaži',X):''}</p>`)).join('')||'<p class="none">Još nemaš prijava.</p>'}
     <div class="center"><button class="chip px" type="button" data-a="f">NOVA PRIJAVA</button></div>`:'';
 }
 /* n=false: log in; n=true: new account */
@@ -49,11 +57,15 @@ async function logout(){
 }
 /* every chip with data-a inside the popup */
 dlg.addEventListener('click',e=>{
-  const a=e.target.closest('[data-a]')?.dataset.a;
+  const b=e.target.closest('[data-a]'),a=b?.dataset.a,n=+e.target.closest('[data-num]')?.dataset.num,p=people.find(p=>p.num===n);
   if(a==='l'||a==='n')openAcct(a==='n');
   if(a==='b')openMy();
   if(a==='o')logout();
   if(a==='f'){openForm();frame()}
+  /* the registration by its number now: after an edit it may have a new one (load) */
+  if(a==='q')showQR(p);
+  if(a==='e'){openForm(acctRegs.find(x=>x.num===n));frame()}
+  if(a==='c')drop(b,p,X);
 });
 auth.addEventListener('submit',async e=>{
   e.preventDefault();

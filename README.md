@@ -67,13 +67,20 @@ python3 test/fill.py empty    # cancel what the script registered
   Passwords are stored only as a salted PBKDF2-HMAC-SHA256 hash (600,000 rounds), accounts are
   in the journal and survive a restart, sessions live in memory and do not. The session cookie
   `s` is `HttpOnly; SameSite=Strict; Path=/api/account`, and the server keeps only its SHA-256.
-- VIP places, editing and cancelling for logged-in users (server side; the page comes later):
+- VIP places, editing and cancelling for logged-in users:
   every race has 5 VIP places on top of its regular ones, and only a logged-in user can take one
   (`package=vip`); the two pools are counted separately. A logged-in user can change the race and
   the shirt of an own registration under the same rules as a new registration (open race, free
   place in its own pool, one race per day), or cancel it, both until 48 hours before the start.
   A refused edit keeps the old place; a changed race gives a new start number from that race's
   block and frees the old place at once. Package, payment reference and date never change.
+  On the page every coin's ring ends with its 5 VIP places, yellow while free, and a VIP runner's
+  square in the list has a yellow frame; a guest sees them but cannot take one. A logged-in
+  visitor chooses OBIČAN or VIP under the shirt sizes, and under each registration in MOJE PRIJAVE
+  finds a row of small pixel icons: QR code, the receipt, and, while it is open, change (the same
+  form, for race and shirt) and cancel (press twice, like the list's cross). Picking a race on a day that already holds an open registration of
+  the account turns the form into the change of that registration and says why, instead of
+  sending a registration the server would refuse with "already registered that day".
 - Everything survives a restart: each change is appended to a checksummed journal in one write
   and fdatasynced before the state in memory changes and the client gets its answer.
 - One server per data folder: at start the server takes an exclusive lock (`flock`) on the data
