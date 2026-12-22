@@ -104,6 +104,7 @@ python3 test/fill.py empty    # cancel what the script registered
 | `src/conns.rs` | connection table: slots with generations, deadline queue |
 | `src/http.rs`, `src/request.rs`, [docs/HTTP.md](docs/HTTP.md) | HTTP/1.1 over TCP: each worker reads a request into its fixed buffer, parses it without copying within fixed limits, and writes the response |
 | `src/prepared.rs` | prepared responses: built once per state, published as one set, read by every worker without locking |
+| `src/errors.rs` | the fixed error answers (400, 403, 404, 405 with `Allow`, 413, 431, 500, 501, 505): no body, built once, only copied |
 | `src/wire.rs`, `docs/STATE-PROTOCOL.md`, `test/state_vectors.txt` | the state line format served at `GET /s`: encoder, its one description, shared test vectors |
 | `src/router.rs` | routes and the JSON API |
 | `src/assets.rs` | the front end, compiled into the binary |
@@ -153,10 +154,15 @@ python3 test/fill.py empty    # cancel what the script registered
 | `GET /api/account/receipt/<num>` | the receipt as the file `potvrda-<num>.txt`, without a cancellation code; `401 no_session`, `404 no_registration` |
 | `HEAD` of any path | the status line and headers of the `GET` answer, `Content-Length` included, and no body: `HEAD /api/state` with its `ETag` is `304`, `HEAD /api/mine` is `200`, an unknown path `404`, `HEAD /api/register` `405` |
 
-Every answer under `/api/account/` carries `Cache-Control: no-store`.
+Every answer under `/api/account/` carries `Cache-Control: no-store`, except the bodiless `404` and
+`405`.
 
 Errors are JSON with a short code, for example `{"error":"day_taken"}`; the front end turns codes
-into Serbian text. The user interface is in Serbian; code, comments and documentation are in English.
+into Serbian text. JSON is sent as `application/json`, without a `charset`. An unknown path (`404`),
+a wrong method (`405`, with `Allow: GET, HEAD` or `Allow: POST`) and a request the parser refuses
+(`400`, `413`, `431`, `501`, `505`) get a fixed answer with no body (`src/errors.rs`). Response
+heads carry no reason phrase and no space after the colon (`HTTP/1.1 304 `, `Connection:close`):
+both are optional in RFC 9112, and each is one switch in `src/prepared.rs` ([docs/HTTP.md](docs/HTTP.md)). The user interface is in Serbian; code, comments and documentation are in English.
 
 ## Data
 

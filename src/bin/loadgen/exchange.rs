@@ -182,7 +182,7 @@ mod tests {
 
     #[test]
     fn check_accepts_a_304_without_length() {
-        let raw = b"HTTP/1.1 304 Not Modified\r\nETag: \"abc\"\r\nConnection: close\r\n\r\n";
+        let raw = b"HTTP/1.1 304 \r\nConnection:close\r\nETag:\"abc\"\r\n\r\n";
         assert_eq!(check(raw), Ok((304, raw.len(), 0)));
         assert!(complete(raw));
     }

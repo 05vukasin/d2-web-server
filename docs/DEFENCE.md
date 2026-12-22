@@ -32,8 +32,8 @@ registrations, 0 accounts` and `Marathon server listening on http://127.0.0.1:80
 
 **3. Connect and read the greeting.** Open `http://127.0.0.1:8080` in a browser: the three coins
 with free places, PRIJAVA, MOJE PRIJAVE. Then `curl -s -i $U/ | head -8` shows
-`HTTP/1.1 200 OK`, `Connection: close`, `Content-Type: text/html; charset=utf-8` and
-`Content-Length: 45372`. *Say:* HTTP is client-first, so the greeting is the answer to the first
+`HTTP/1.1 200 ` (no reason phrase: RFC 9112 makes it optional, docs/HTTP.md), `Connection:close`,
+`Content-Type:text/html; charset=utf-8` and `Content-Length:45372`. *Say:* HTTP is client-first, so the greeting is the answer to the first
 request, and its options are on the page (ASSIGNMENT.md, O2).
 
 **4. Free places.**
@@ -80,7 +80,7 @@ in two browser windows: a registration in one appears in the other within 15 s.
 
 **7. A second registration on the same day** (Ana asks for the 10 km, also on Saturday):
 `curl -s -i --data-urlencode "name=Ana Petrović" -d jmbg=0101990715557 -d email=ana@example.rs -d race=10 -d shirt=M $U/api/register`
-→ `HTTP/1.1 409 Conflict` and `{"error":"day_taken"}`.
+→ `HTTP/1.1 409 ` and `{"error":"day_taken"}`.
 
 **8. Wrong input.** Change one thing at a time in step 7's command, with `race=42`:
 `jmbg=0101990715558` (wrong control digit) → `{"error":"bad_jmbg"}`; `email=ana@example` →

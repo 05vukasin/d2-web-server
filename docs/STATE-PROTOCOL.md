@@ -121,13 +121,13 @@ A VIP runner of the 10 km race would be `2315Vesna Kostić` (code 5 = 1 + 4).
 ## The answer to GET /s, byte by byte
 
 ```
-HTTP/1.1 200 OK\r\nConnection: close\r\nCache-Control: max-age=5\r\nContent-Length: 64\r\n\r\n
+HTTP/1.1 200 \r\nConnection:close\r\nCache-Control:max-age=5\r\nContent-Length:64\r\n\r\n
 110\n30,1807945200,120,5 40,1807977600,120,5 20,1808028000,120,5\n
 ```
 
 | Part | Why |
 |---|---|
-| status line | required. The reason phrase `OK` is optional (RFC 9112 section 4); the response writer keeps it today. |
+| status line | required. The reason phrase is optional (RFC 9112 section 4) and not sent; the space after the code is required and stays. |
 | `Connection: close` | the server closes every connection after one answer, and RFC 9112 section 9.6 says it MUST then say so |
 | `Cache-Control: max-age=5` | a cache (a CDN or the browser) may answer for 5 seconds; this also merges the questions of several tabs of one browser. An answer up to 5 s old is safe: the next one brings the change. |
 | `Content-Length` | tells a complete answer from a cut one |
@@ -135,20 +135,21 @@ HTTP/1.1 200 OK\r\nConnection: close\r\nCache-Control: max-age=5\r\nContent-Leng
 | no `ETag` | the version is in the URL of the questions (`/s/<N>`), so a validator would only add bytes to every question |
 | no `Date` | RFC 9110 section 6.6.1 says an origin with a clock MUST send it. We knowingly do not: a Date would change every second, and the answer is built once per version of the state. Caches use the time they received it. |
 
-Every header today has a space after the colon, which RFC 9112 section 5 makes optional. Both the
-space and the reason phrase are decided for all answers together (#99); the end-to-end test keeps
-the head size in one named constant, `S_HEAD_BYTES`, so that change touches one line.
+No header has a space after the colon, which RFC 9112 section 5 makes optional. Both the space and
+the reason phrase are decided for all answers together, by two switches in `src/prepared.rs`
+(#99, docs/HTTP.md); the end-to-end test keeps the head size in one named constant,
+`S_HEAD_BYTES`, so a change of style touches one line there.
 
 Sizes today, read off a raw socket (head + body, plain; the body after `gzip -9` in brackets).
 "90 places" is every regular place taken, from the journal `scripts/harness.py` builds:
 
 | State | `GET /s` | `GET /api/state` |
 |---|---|---|
-| empty | 84 + 64 = 148 B (body gzip 61) | 157 + 275 = 432 B (body gzip 151) |
-| 90 places | 86 + 1,879 = 1,965 B (body gzip 806) | 158 + 2,631 = 2,789 B (body gzip 929) |
+| empty | 79 + 64 = 143 B (body gzip 61) | 135 + 275 = 410 B (body gzip 151) |
+| 90 places | 81 + 1,879 = 1,960 B (body gzip 806) | 136 + 2,631 = 2,767 B (body gzip 929) |
 
-The head of `/s` would be 79 B (empty) and 81 B (full) without the reason phrase and the spaces
-after the colons.
+Before #99 (reason phrase, a space after every colon, `charset` on the JSON) the heads were 84
+and 86 B for `/s`, 157 and 158 B for `/api/state`.
 
 ## GET /s/N: what changed since version N
 
@@ -191,22 +192,22 @@ history. A page further back than that simply gets the full state.
 
 ### The answers byte by byte
 
-Nothing new, 72 bytes:
+Nothing new, 60 bytes:
 
 ```
-HTTP/1.1 204 No Content\r\nConnection: close\r\nCache-Control: max-age=5\r\n\r\n
+HTTP/1.1 204 \r\nConnection:close\r\nCache-Control:max-age=5\r\n\r\n
 ```
 
-One change, 84 + 21 = 105 bytes:
+One change, 79 + 21 = 100 bytes:
 
 ```
-HTTP/1.1 200 OK\r\nConnection: close\r\nCache-Control: max-age=5\r\nContent-Length: 21\r\n\r\n
+HTTP/1.1 200 \r\nConnection:close\r\nCache-Control:max-age=5\r\nContent-Length:21\r\n\r\n
 103\n1020Petar Simić\n
 ```
 
 | Part | Why |
 |---|---|
-| `204` | "no content" is exactly "nothing new", and a 204 needs no `Content-Length` (RFC 9110 section 8.6 forbids it). The reason phrase `No Content` is what the response writer adds today (#99 decides it for all answers). |
+| `204` | "no content" is exactly "nothing new", and a 204 needs no `Content-Length` (RFC 9110 section 8.6 forbids it). No reason phrase, as on every answer (#99). |
 | `Connection: close` | as for `GET /s`: the server closes after one answer and must say so |
 | `Cache-Control: max-age=5` | the version is in the URL, so one URL has the same right answer for everybody and any cache may give it. An old "nothing new" delays news by at most 5 s; an old list of changes brings the page to an older version, from which it simply asks again. |
 | no `ETag` | the version in the URL is the validator; a second one would only add bytes to every question and to every request (`If-None-Match`) |
@@ -217,11 +218,11 @@ Sizes, read off a raw socket (head + body). The JSON question they replace is
 
 | Question | Line format | JSON (`/api/state`) |
 |---|---|---|
-| nothing new | 72 + 0 = 72 B (no validator in the request) | 74 B (the 304), + 35 B in the request |
-| one change (a registration) | 84 + 21 = 105 B | the whole state again: 2,789 B at 90 places |
-| too far back | the full state: 1,965 B at 90 places, 148 B empty | 2,789 B / 432 B |
+| nothing new | 60 + 0 = 60 B (no validator in the request) | 60 B (the 304), + 35 B in the request |
+| one change (a registration) | 79 + 21 = 100 B | the whole state again: 2,767 B at 90 places |
+| too far back | the full state: 1,960 B at 90 places, 143 B empty | 2,767 B / 410 B |
 
-Without the reason phrase and the spaces after the colons (#99) "nothing new" would be 60 bytes.
+Before #99 "nothing new" was 72 B (the 204) and 74 B (the 304).
 
 Memory, counted by `changes_memory_at_full_state` in `src/store.rs` (not measured as RSS): at
 full state with the longest records (90 places, names of 22 bytes, the last 32 changes all

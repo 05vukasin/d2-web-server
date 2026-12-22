@@ -94,28 +94,28 @@ mod tests {
         let tag = "W/\"2d711642\"";
         let plain = entry.pick(None, None);
         let expected = format!(
-            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html; charset=utf-8\r\n\
-Vary: Accept-Encoding\r\nETag: {}\r\nCache-Control: max-age=0, s-maxage=1\r\nContent-Length: 1\r\n\r\nx",
+            "HTTP/1.1 200 \r\nConnection:close\r\nContent-Type:text/html; charset=utf-8\r\n\
+Vary:Accept-Encoding\r\nETag:{}\r\nCache-Control:max-age=0, s-maxage=1\r\nContent-Length:1\r\n\r\nx",
             tag
         );
         assert_eq!(plain.bytes(), expected.as_bytes());
         let gzip = entry.pick(None, Some(b"gzip"));
         let expected = format!(
-            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html; charset=utf-8\r\n\
-Content-Encoding: gzip\r\nVary: Accept-Encoding\r\nETag: {}\r\nCache-Control: max-age=0, s-maxage=1\r\n\
-Content-Length: 2\r\n\r\ngz",
+            "HTTP/1.1 200 \r\nConnection:close\r\nContent-Type:text/html; charset=utf-8\r\n\
+Content-Encoding:gzip\r\nVary:Accept-Encoding\r\nETag:{}\r\nCache-Control:max-age=0, s-maxage=1\r\n\
+Content-Length:2\r\n\r\ngz",
             tag
         );
         assert_eq!(gzip.bytes(), expected.as_bytes());
         // Both a weak and a strong spelling of the tag get the 304, whatever the client accepts.
         for inm in [&b"W/\"2d711642\""[..], b"\"2d711642\"", b"\"a\", W/\"2d711642\""] {
             let expected = format!(
-                "HTTP/1.1 304 Not Modified\r\nConnection: close\r\nVary: Accept-Encoding\r\nETag: {}\r\n\
-Cache-Control: max-age=0, s-maxage=1\r\n\r\n",
+                "HTTP/1.1 304 \r\nConnection:close\r\nVary:Accept-Encoding\r\nETag:{}\r\n\
+Cache-Control:max-age=0, s-maxage=1\r\n\r\n",
                 tag
             );
             assert_eq!(entry.pick(Some(inm), Some(b"gzip")).bytes(), expected.as_bytes());
-            assert_eq!(expected.len(), 129);
+            assert_eq!(expected.len(), 113);
         }
     }
 }

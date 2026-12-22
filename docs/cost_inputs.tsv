@@ -5,8 +5,8 @@ poll_period_s	15	s	measured	setInterval in static/js/boot.js
 visible_share	1.0	ratio	assumption	worst case: every open tab is visible and polls
 req_bytes	450	bytes	estimate	a browser's request; the load generator's browser profile is 395 to 439
 page_resp_bytes	35277	bytes	measured	35,125 body + 152 head (docs/BASELINE.md)
-state_resp_bytes	2804	bytes	measured	2,646 + 158, all places taken (docs/BASELINE.md)
-poll_resp_bytes	74	bytes	measured	the whole 304 (docs/BASELINE.md)
+state_resp_bytes	2782	bytes	measured	2,646 (docs/BASELINE.md) + 136 of head since #99 (158 before), all places taken
+poll_resp_bytes	60	bytes	measured	the whole 304, and the 204 of GET /s/<current> (#99; 74 in docs/BASELINE.md)
 packets_fixed	10	packets	measured	loopback, 2,000 exchanges, 2026-12-22
 tcpip_header_bytes	52	bytes	measured	20 IPv4 + 20 TCP + 12 timestamp option
 syn_extra_bytes	16	bytes	measured	the two SYN packets carry 8 more option bytes each

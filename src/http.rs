@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use crate::prepared::{self, Set, Wire};
 use crate::request::{self, Method, Parsed, Request};
-use crate::router;
+use crate::{errors, router};
 use crate::store::App;
 
 /// The longest a client may take to send its whole request, counted from the moment a worker
@@ -50,17 +50,27 @@ impl Response {
         Response { status, content_type, headers: Vec::new(), body }
     }
 
-    pub fn text(status: u16, text: &str) -> Response {
-        Response::new(status, "text/plain; charset=utf-8", Body::Owned(text.as_bytes().to_vec()))
-    }
-
+    /// RFC 8259 section 11 defines no `charset` parameter for JSON: it is always UTF-8.
     pub fn json(status: u16, json: String) -> Response {
-        Response::new(status, "application/json; charset=utf-8", Body::Owned(json.into_bytes()))
+        Response::new(status, "application/json", Body::Owned(json.into_bytes()))
     }
 
     pub fn with_header(mut self, name: &'static str, value: String) -> Response {
         self.headers.push((name, value));
         self
+    }
+}
+
+/// What the router answers: a response built for this request, or one of the fixed error
+/// answers of `src/errors.rs`, which are only copied.
+pub enum Reply {
+    Built(Response),
+    Fixed(&'static [u8]),
+}
+
+impl From<Response> for Reply {
+    fn from(response: Response) -> Reply {
+        Reply::Built(response)
     }
 }
 
@@ -125,15 +135,19 @@ pub fn answer_dynamic(req: &Request, app: &App, set: &Set, out: &mut Vec<u8>) {
     }
     // `Request` is `Copy`: the copy shares the same slices of the buffer.
     let as_get = Request { method: if head { Method::Get } else { req.method }, ..*req };
-    let head_len = build(out, &router::route(&as_get, app));
-    if head {
-        out.truncate(head_len);
+    match router::route(&as_get, app) {
+        // Bodiless already, so a HEAD gets the same bytes.
+        Reply::Fixed(bytes) => {
+            out.clear();
+            out.extend_from_slice(bytes);
+        }
+        Reply::Built(response) => {
+            let head_len = build(out, &response);
+            if head {
+                out.truncate(head_len);
+            }
+        }
     }
-}
-
-/// The answer to a request that `request::parse` refused with `status`.
-fn write_error(out: &mut Vec<u8>, status: u16) {
-    build(out, &Response::text(status, "bad request\n"));
 }
 
 /// One per worker thread, made once when the worker starts: the application, the worker's own
@@ -217,10 +231,8 @@ impl Worker {
                     }
                 }
             }
-            Err(status) => {
-                write_error(&mut self.out, status);
-                send(&mut stream, &mut self.out)
-            }
+            // A request the parser refused: its fixed answer, sent as it is, without `out`.
+            Err(status) => stream.write_all(errors::for_status(status)),
         }
         // `stream` goes out of scope here, which closes the connection.
     }
@@ -241,9 +253,8 @@ fn send(stream: &mut TcpStream, out: &mut Vec<u8>) -> io::Result<()> {
 fn build(out: &mut Vec<u8>, resp: &Response) -> usize {
     let body = resp.body.bytes();
     prepared::begin(out, resp.status); // clears `out` first
-    // A 304 has no body, so it needs no type: the answer to "anything new?" should be as short
-    // as possible. (`end` leaves out its length.)
-    if resp.status != 304 {
+    // No body, no type (RFC 9110 section 8.3): a 304, a 204 or an empty answer describes nothing.
+    if !body.is_empty() {
         prepared::header(out, "Content-Type", resp.content_type);
     }
     for (name, value) in &resp.headers {

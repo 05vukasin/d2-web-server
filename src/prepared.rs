@@ -3,7 +3,7 @@
 //! Three small functions (`begin`, `header`, `end`) are the only place in the server that knows
 //! what an HTTP response looks like. `Wire` is one finished response, status line, headers and body
 //! in one shared byte string. `Entry` holds every variant the server can send for one address
-//! (plain, gzip, brotli, "304 Not Modified"), and `Entry::pick` chooses among them by the two
+//! (plain, gzip, brotli, the 304 "nothing changed"), and `Entry::pick` chooses among them by the two
 //! request headers that matter: `If-None-Match` and `Accept-Encoding`.
 //!
 //! A response that does not change between two state changes does not need to be assembled again
@@ -16,14 +16,34 @@ use std::sync::{Arc, Mutex};
 // 1. The response writer
 // ---------------------------------------------------------------------------------------------
 
+// The style of every head the server sends, in two switches. Both shortenings are allowed by
+// RFC 9112, and each saves bytes on every answer, the most frequent one ("nothing new") included.
+// Each can be undone by changing its one line, and every response of the server follows, the
+// fixed error answers of `src/errors.rs` too, because they are built by these same functions.
+//
+// 1. The reason phrase. RFC 9112 section 4: `status-line = HTTP-version SP status-code SP
+//    [ reason-phrase ]`; the phrase is optional, a client must ignore it, and HTTP/2 has none.
+//    The space after the code stays: the grammar requires it. `true` puts `OK`,
+//    and the others back.
+const REASON_PHRASE: bool = false;
+// 2. What separates a header's name from its value. RFC 9112 section 5: `field-name ":" OWS
+//    field-value`, and OWS (optional white space) may be empty. `b": "` puts the space back.
+const COLON: &[u8] = b":";
+
 /// Clears `out`, then writes the status line and `Connection: close`.
+///
+/// `Connection: close` is required: RFC 9112 section 9.6 says a server that does not keep the
+/// connection open MUST send it.
 pub fn begin(out: &mut Vec<u8>, status: u16) {
     out.clear();
     out.extend_from_slice(b"HTTP/1.1 ");
     push_decimal(out, status as usize);
     out.push(b' ');
-    out.extend_from_slice(reason(status).as_bytes());
-    out.extend_from_slice(b"\r\nConnection: close\r\n");
+    if REASON_PHRASE {
+        out.extend_from_slice(reason(status).as_bytes());
+    }
+    out.extend_from_slice(b"\r\n");
+    header(out, "Connection", "close");
 }
 
 /// Writes one header line.
@@ -36,7 +56,7 @@ pub fn header(out: &mut Vec<u8>, name: &str, value: &str) {
     debug_assert!(!value.as_bytes().contains(&b'\r'), "CR in header value");
     debug_assert!(!value.as_bytes().contains(&b'\n'), "LF in header value");
     out.extend_from_slice(name.as_bytes());
-    out.extend_from_slice(b": ");
+    out.extend_from_slice(COLON);
     out.extend_from_slice(value.as_bytes());
     out.extend_from_slice(b"\r\n");
 }
@@ -47,7 +67,8 @@ pub fn end(out: &mut Vec<u8>, status: u16, body: &[u8]) -> usize {
     // RFC 9110 section 8.6: 1xx and 204 responses never carry Content-Length, and a 304 must not
     // announce a length that differs from the full response's, so we leave it out entirely.
     if status >= 200 && status != 204 && status != 304 {
-        out.extend_from_slice(b"Content-Length: ");
+        out.extend_from_slice(b"Content-Length");
+        out.extend_from_slice(COLON);
         push_decimal(out, body.len());
         out.extend_from_slice(b"\r\n");
     }
@@ -75,8 +96,8 @@ fn push_decimal(out: &mut Vec<u8>, n: usize) {
     out.extend_from_slice(&digits[start..]);
 }
 
-/// The reason phrase after the status code. Clients ignore it; it is there for people reading
-/// the bytes.
+/// The reason phrase after the status code, sent only while `REASON_PHRASE` is `true` (it is
+/// not). Clients ignore it; it is kept so that the switch above is all it takes to send it again.
 fn reason(code: u16) -> &'static str {
     match code {
         200 => "OK",
@@ -185,7 +206,7 @@ impl Entry {
 
     /// The HTTP rules in one place. Both arguments are raw header values.
     ///
-    /// 1. If there is a validator and `If-None-Match` matches it: "304 Not Modified".
+    /// 1. If there is a validator and `If-None-Match` matches it: the 304.
     /// 2. Otherwise the smallest variant the client accepts: brotli, then gzip, then plain.
     ///
     /// Never allocates. Meant for GET and HEAD only; the caller checks the method.
@@ -408,19 +429,18 @@ mod tests {
         begin(&mut o, 304);
         header(&mut o, "ETag", "\"0123456789abcdef\"");
         let head = end(&mut o, 304, b"");
-        let expected: &[u8] =
-            b"HTTP/1.1 304 Not Modified\r\nConnection: close\r\nETag: \"0123456789abcdef\"\r\n\r\n";
+        let expected: &[u8] = b"HTTP/1.1 304 \r\nConnection:close\r\nETag:\"0123456789abcdef\"\r\n\r\n";
         assert_eq!(o, expected);
-        assert_eq!(expected.len(), 74);
-        assert_eq!(head, 74);
+        assert_eq!(expected.len(), 60);
+        assert_eq!(head, 60);
 
         // `begin` clears what was there before.
         begin(&mut o, 200);
         header(&mut o, "Content-Type", "text/plain");
         header(&mut o, "Cache-Control", "no-cache");
         let head = end(&mut o, 200, b"hello");
-        let expected_head: &[u8] = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\
-Content-Type: text/plain\r\nCache-Control: no-cache\r\nContent-Length: 5\r\n\r\n";
+        let expected_head: &[u8] =
+            b"HTTP/1.1 200 \r\nConnection:close\r\nContent-Type:text/plain\r\nCache-Control:no-cache\r\nContent-Length:5\r\n\r\n";
         let mut expected = expected_head.to_vec();
         expected.extend_from_slice(b"hello");
         assert_eq!(o, expected);
@@ -428,7 +448,7 @@ Content-Type: text/plain\r\nCache-Control: no-cache\r\nContent-Length: 5\r\n\r\n
 
         begin(&mut o, 204);
         let head = end(&mut o, 204, b"");
-        assert_eq!(o, b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_vec());
+        assert_eq!(o, b"HTTP/1.1 204 \r\nConnection:close\r\n\r\n".to_vec());
         assert_eq!(head, o.len());
         assert!(!o.windows(14).any(|w| w == b"Content-Length"));
     }
@@ -453,7 +473,7 @@ Content-Type: text/plain\r\nCache-Control: no-cache\r\nContent-Length: 5\r\n\r\n
         let w = Wire::build(200, &[("Content-Type", "text/plain")], b"body!");
         assert!(w.bytes().ends_with(b"\r\n\r\nbody!"));
         assert_eq!(w.head_len(), w.bytes().len() - 5);
-        assert!(w.bytes()[..w.head_len()].ends_with(b"Content-Length: 5\r\n\r\n"));
+        assert!(w.bytes()[..w.head_len()].ends_with(b"Content-Length:5\r\n\r\n"));
         assert_eq!(&w.bytes()[w.head_len()..], b"body!");
         // A clone shares the same bytes.
         let c = w.clone();

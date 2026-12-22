@@ -18,7 +18,8 @@
 //!
 //! These answers are different for every person, so they are built for each request and never
 //! come from the prepared set. All of them carry `Cache-Control: no-store`: no browser cache and
-//! no proxy may keep a copy of somebody's account.
+//! no proxy may keep a copy of somebody's account. (The bodiless 404 and 405 of `src/errors.rs`
+//! do not: they say nothing about anybody.)
 //!
 //! The session cookie `s` is `HttpOnly` (scripts cannot read it), `SameSite=Strict` (the browser
 //! does not send it with requests that another site starts, which stops cross-site request
@@ -28,16 +29,16 @@
 //! nor a password or a JMBG.
 
 use crate::accounts::Account;
-use crate::http::{Body, Response};
+use crate::http::{Body, Reply, Response};
 use crate::model::{Race, Registration, Shirt};
 use crate::request::{Method, Request};
 use crate::router::{fail, list_json, registration_json};
 use crate::sessions::SESSION_SECONDS;
 use crate::store::{json_escape, App, Rejection};
-use crate::{date, receipt};
+use crate::{date, errors, receipt};
 
 /// Answers one request whose path starts with `/api/account/`.
-pub fn route(req: &Request, app: &App, path: &str) -> Response {
+pub fn route(req: &Request, app: &App, path: &str) -> Reply {
     let resp = match (req.method, path) {
         (Method::Post, "/api/account/register") => register(req, app),
         (Method::Post, "/api/account/login") => login(req, app),
@@ -47,19 +48,21 @@ pub fn route(req: &Request, app: &App, path: &str) -> Response {
         (Method::Post, "/api/account/reg/edit") => edit(req, app),
         (Method::Post, "/api/account/reg/cancel") => cancel(req, app),
         (Method::Get, p) if p.starts_with("/api/account/receipt/") => receipt_file(req, app, p),
+        // A wrong method or an unknown path: one of the fixed answers of `src/errors.rs`. It
+        // holds nothing about anybody, so it goes without `Cache-Control: no-store`.
+        (_, "/api/account/me") => return Reply::Fixed(errors::get_only()),
         (
             _,
             "/api/account/register"
             | "/api/account/login"
             | "/api/account/logout"
-            | "/api/account/me"
             | "/api/account/reg"
             | "/api/account/reg/edit"
             | "/api/account/reg/cancel",
-        ) => Response::text(405, "method not allowed\n"),
-        _ => Response::text(404, "not found\n"),
+        ) => return Reply::Fixed(errors::post_only()),
+        _ => return Reply::Fixed(errors::not_found()),
     };
-    resp.with_header("Cache-Control", "no-store".to_string())
+    Reply::Built(resp.with_header("Cache-Control", "no-store".to_string()))
 }
 
 /// The value of the cookie named `s`, if the browser sent one. Other cookies (the `p<num>`

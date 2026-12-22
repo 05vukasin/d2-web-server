@@ -21,6 +21,7 @@ mod conns;
 mod crc32;
 mod crypto;
 mod date;
+mod errors;
 mod http;
 mod jmbg;
 mod journal;
