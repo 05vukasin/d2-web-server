@@ -8,9 +8,14 @@
 //! (`prepared::begin`, `header`, `end`), so the style switches there apply here too. After that,
 //! answering a wrong request is sending bytes that already exist: no formatting and no
 //! allocation, which matters when the wrong requests come from a scanner.
+//!
+//! The one exception to "no body" is the 429 of the rate limits (`rate_limited`): the page shows
+//! a visitor its code `rate_limited`, so it carries `{"error":"rate_limited"}` like the other API
+//! refusals, but it is just as fixed as the rest: built once, never formatted per request.
 
 use std::sync::LazyLock;
 
+use crate::limit::{self, Class, Rate};
 use crate::prepared;
 
 /// Every fixed answer, built on first use and kept for the life of the process.
@@ -25,6 +30,10 @@ struct All {
     internal: Vec<u8>,
     not_implemented: Vec<u8>,
     version: Vec<u8>,
+    /// 429, one per bucket: they differ only in `Retry-After`.
+    limited_read: Vec<u8>,
+    limited_write: Vec<u8>,
+    limited_login: Vec<u8>,
 }
 
 static ALL: LazyLock<All> = LazyLock::new(|| All {
@@ -39,6 +48,9 @@ static ALL: LazyLock<All> = LazyLock::new(|| All {
     internal: bodiless(500, None),
     not_implemented: bodiless(501, None),
     version: bodiless(505, None),
+    limited_read: limited(limit::READ),
+    limited_write: limited(limit::WRITE),
+    limited_login: limited(limit::LOGIN),
 });
 
 /// One answer with an empty body. `end` writes `Content-Length: 0` for it: without a length the
@@ -52,6 +64,29 @@ fn bodiless(status: u16, allow: Option<&str>) -> Vec<u8> {
     }
     prepared::end(&mut out, status, b"");
     out
+}
+
+/// 429 for a client whose bucket of `rate` is empty: when to come back (`Retry-After`, the
+/// seconds until one token is back), `Cache-Control: no-store` (a cache that kept a 429 would
+/// hand it to everybody) and the code the page shows. Refusing costs less than any answer it
+/// refuses: no lock beyond the bucket's, no allocation, and the same one `send`.
+fn limited(rate: Rate) -> Vec<u8> {
+    let mut out = Vec::new();
+    prepared::begin(&mut out, 429);
+    prepared::header(&mut out, "Content-Type", "application/json");
+    prepared::header(&mut out, "Retry-After", &limit::retry_secs(rate).to_string());
+    prepared::header(&mut out, "Cache-Control", "no-store");
+    prepared::end(&mut out, 429, br#"{"error":"rate_limited"}"#);
+    out
+}
+
+/// 429: the client's bucket for this class of request is empty (src/limit.rs).
+pub fn rate_limited(class: Class) -> &'static [u8] {
+    match class {
+        Class::Read => &ALL.limited_read,
+        Class::Write => &ALL.limited_write,
+        Class::Login => &ALL.limited_login,
+    }
 }
 
 /// 403: the request is understood but this client may not have the answer.
@@ -138,5 +173,16 @@ mod tests {
         assert_eq!(get_only().len(), 70);
         assert_eq!(post_only(), b"HTTP/1.1 405 \r\nConnection:close\r\nAllow:POST\r\nContent-Length:0\r\n\r\n");
         assert_eq!(post_only().len(), 65);
+        let write = rate_limited(Class::Write);
+        assert_eq!(
+            write,
+            &b"HTTP/1.1 429 \r\nConnection:close\r\nContent-Type:application/json\r\nRetry-After:4\r\nCache-Control:no-store\r\nContent-Length:24\r\n\r\n{\"error\":\"rate_limited\"}"[..],
+            "{}",
+            String::from_utf8_lossy(write)
+        );
+        assert_eq!(write.len(), 148);
+        let has = |answer: &[u8], part: &[u8]| answer.windows(part.len()).any(|w| w == part);
+        assert!(has(rate_limited(Class::Read), b"Retry-After:1\r\n"));
+        assert!(has(rate_limited(Class::Login), b"Retry-After:10\r\n"));
     }
 }

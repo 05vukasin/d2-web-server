@@ -421,8 +421,10 @@ whichever loop is waiting.
   and how many loops have finished their shutdown (both atomic numbers).
 
 What is **not** shared: each loop's epoll instance, connection table, deadline queue, 6,144 B read
-buffer, output buffer, `Reader`, list of finished answers, clock and counters. No connection is
-behind a lock, because only one thread ever touches it.
+buffer, output buffer, `Reader`, list of finished answers, clock, counters and table of read
+buckets (the rate limit of reads, 48 KB; why reads are counted per loop and writes are not:
+[HTTP.md](HTTP.md), "Rate limits"). No connection is behind a lock, because only one thread ever
+touches it.
 
 ### The life of a connection
 

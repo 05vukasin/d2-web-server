@@ -8,7 +8,7 @@ use crate::model::{Race, Registration, Shirt};
 use crate::prepared::{Set, Wire};
 use crate::request::{Method, Request};
 use crate::store::{json_escape, valid_email, App, NewRegistration, Rejection};
-use crate::{account_api, date, errors, jmbg, qr, receipt};
+use crate::{account_api, date, errors, jmbg, limit, qr, receipt};
 
 /// Answers one request that is not a prepared answer, built for this request alone. The
 /// prepared targets (`/`, `/api/state`, `/s`, `/s/<N>`) are answered before this, by
@@ -86,7 +86,15 @@ pub fn state_since<'a>(path: &str, set: &'a Set) -> Option<&'a Wire> {
 }
 
 pub(crate) fn fail(rejection: Rejection) -> Response {
-    Response::json(rejection.0, format!(r#"{{"error":"{}"}}"#, rejection.1))
+    let response = Response::json(rejection.0, format!(r#"{{"error":"{}"}}"#, rejection.1));
+    if rejection.0 != 429 {
+        return response;
+    }
+    // The server-wide limit of changes (`limit::allow_change`): when to come back, and never from
+    // a cache, which would hand one visitor's 429 to everybody.
+    response
+        .with_header("Retry-After", limit::retry_secs(limit::CHANGES).to_string())
+        .with_header("Cache-Control", "no-store".to_string())
 }
 
 /// One registration as JSON. `own` is true only when the answer goes to the device that holds

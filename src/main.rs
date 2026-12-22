@@ -145,6 +145,22 @@ fn main() -> std::io::Result<()> {
         return Ok(());
     }
 
+    // The rate limits (src/limit.rs, docs/HTTP.md "Rate limits"): on unless LIMITS=off, which
+    // exists for benchmarks and for test/fill.py. The salt that spreads clients over the rows of
+    // the tables is random, so nobody can pick addresses that all land in one row.
+    let limits_on = std::env::var("LIMITS").map_or(true, |value| value != "off");
+    let salt = match crypto::random_bytes(8) {
+        Ok(bytes) => bytes.iter().fold(0u64, |salt, &b| salt << 8 | b as u64),
+        Err(e) => {
+            eprintln!("cannot read /dev/urandom: {}", e);
+            return Err(e);
+        }
+    };
+    limit::init(salt, limits_on);
+    if !limits_on {
+        eprintln!("WARNING: rate limits are off");
+    }
+
     // Load the citizens database and replay every registration stored on disk.
     // Exit status 3 means the journal needs a person (damaged, or written by another version);
     // 1 stays for every other start-up error, such as a port in use.
@@ -174,7 +190,7 @@ fn main() -> std::io::Result<()> {
     let poison_app = Arc::clone(&app);
     let helpers = Arc::new(helpers::Helpers::start(
         helpers::HELPERS,
-        Arc::new(move |request: &[u8]| helpers::answer(&handle_app, request)),
+        Arc::new(move |request: &[u8], client: u64| helpers::answer(&handle_app, request, client)),
         Arc::new(move || poison_app.poisoned()),
     ));
     // Loops 1 to n-1 on threads of their own, loop 0 on this one. Each gets a clone of the

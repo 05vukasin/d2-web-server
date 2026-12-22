@@ -46,7 +46,14 @@ as the client's address (when it occurs once and holds one IP address; otherwise
 peer). Unset, the client is always the TCP peer. Set it only when the server is reachable solely
 through that proxy, or a visitor connecting from the proxy's address could choose their own.
 The server prints which mode is active; a value that is not one IP address stops it with exit
-code 2. The address is what the rate limits will count by (`src/client.rs`).
+code 2. The address is what the rate limits count by (`src/client.rs`).
+
+Rate limits are on by default ([docs/HTTP.md](docs/HTTP.md), "Rate limits"): per client a bucket
+for reads (240, then 20 a second), one for writes (40, then one every 4 s) and one for log-ins and
+sign-ups (20, then one every 10 s), and one for the accepted changes of the whole server (210,
+then one every 5 s); a refused request gets `429 {"error":"rate_limited"}` with `Retry-After`.
+`LIMITS=off` switches them off and prints a warning: use it for benchmarks and for
+`test/fill.py`, which otherwise waits out every `429`. The test harnesses set it themselves.
 
 Event loops serve every connection with epoll and hand what may wait (a registration's fsync, a
 log-in's password hash) to two helper threads ([docs/EVENT_LOOP.md](docs/EVENT_LOOP.md)). The
@@ -186,6 +193,7 @@ python3 test/fill.py empty    # cancel what the script registered
 | `POST /api/account/reg/cancel` (`num`) | `200 {"ok":true}`; `401 no_session`, `400 missing_num`, `404 no_registration`, `409 cancel_closed` |
 | `GET /api/account/receipt/<num>` | the receipt as the file `potvrda-<num>.txt`, without a cancellation code; `401 no_session`, `404 no_registration` |
 | `HEAD` of any path | the status line and headers of the `GET` answer, `Content-Length` included, and no body: `HEAD /api/state` with its `ETag` is `304`, `HEAD /api/mine` is `200`, an unknown path `404`, `HEAD /api/register` `405` |
+| any request | `429 {"error":"rate_limited"}` with `Retry-After` (1, 4 or 10 s by the client's bucket, 5 s for the server-wide limit of changes) and `Cache-Control: no-store` when a rate limit is reached (docs/HTTP.md, "Rate limits"); never with `LIMITS=off` |
 | any request above from `POST /api/register` on | `503 {"error":"busy"}` with `Retry-After: 1` when 1,024 such requests already wait for the two helper threads (event loop only, docs/EVENT_LOOP.md) |
 
 Every answer under `/api/account/` carries `Cache-Control: no-store`, except the bodiless `404` and

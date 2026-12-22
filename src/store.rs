@@ -13,10 +13,11 @@ use crate::journal::{self, Event, Header, Journal, Opened, Verdict};
 use crate::model::{Race, Registration, Shirt, VIP_PLACES};
 use crate::prepared::{Entry, Published, Set, Wire};
 use crate::sessions::Sessions;
-use crate::{assets, crypto, date, jmbg, wire};
+use crate::{assets, crypto, date, jmbg, limit, wire};
 
 /// A request refused by a business rule: HTTP status and a short code.
 /// The front end turns the code into a message for the visitor.
+#[derive(Debug)]
 pub struct Rejection(pub u16, pub &'static str);
 
 /// While running, the journal is rewritten to its live content (`State::to_events`) as soon as it
@@ -155,8 +156,16 @@ impl App {
     /// responses of the new version. The caller holds the state write lock, so two changes reach
     /// all three in the order they happened, and a client that got its answer sees the new state
     /// on its next request. If the journal write fails, nothing changes.
-    fn commit(&self, state: &mut State, event: &Event) -> io::Result<()> {
-        let version = self.log(event)?;
+    ///
+    /// The server-wide limit of changes (`limit::allow_change`, src/limit.rs) is asked here,
+    /// immediately before the journal write, so it counts only changes that passed every check.
+    /// Lock order: the state write lock is held while the limits' lock is taken, never the other
+    /// way round.
+    fn commit(&self, state: &mut State, event: &Event) -> Result<(), Rejection> {
+        if !limit::allow_change() {
+            return Err(Rejection(429, "rate_limited"));
+        }
+        let version = self.log(event).map_err(|_| Rejection(500, "storage"))?;
         state.apply(event);
         self.published.publish(prepare(state, version));
         self.compact_if_needed(state);
@@ -242,9 +251,7 @@ impl App {
             return Err(Rejection(409, "day_taken"));
         }
         reg.num = state.next_number(reg.race);
-        if self.commit(&mut state, &Event::Registered(reg.clone())).is_err() {
-            return Err(Rejection(500, "storage"));
-        }
+        self.commit(&mut state, &Event::Registered(reg.clone()))?;
         Ok(reg)
     }
 
@@ -259,9 +266,7 @@ impl App {
         if !reg.race.is_open(date::now()) {
             return Err(Rejection(409, "cancel_closed"));
         }
-        if self.commit(&mut state, &Event::Cancelled { num, at: date::now() }).is_err() {
-            return Err(Rejection(500, "storage"));
-        }
+        self.commit(&mut state, &Event::Cancelled { num, at: date::now() })?;
         Ok(())
     }
 
@@ -348,9 +353,7 @@ impl App {
             email: email.to_string(),
             created: date::now(),
         };
-        if self.commit(&mut state, &Event::AccountCreated(account.clone())).is_err() {
-            return Err(Rejection(500, "storage"));
-        }
+        self.commit(&mut state, &Event::AccountCreated(account.clone()))?;
         drop(state);
         // The account is stored. If no session can be made (no random bytes), the user can
         // still log in a moment later.
@@ -507,9 +510,7 @@ impl App {
             state.next_number(race)
         };
         let event = Event::Edited { old: num, new: new_num, race, shirt };
-        if self.commit(&mut state, &event).is_err() {
-            return Err(Rejection(500, "storage"));
-        }
+        self.commit(&mut state, &event)?;
         // `apply` has just put it there under the new number.
         match state.regs.iter().find(|r| r.num == new_num) {
             Some(edited) => Ok(edited.clone()),
@@ -529,9 +530,7 @@ impl App {
         if !reg.race.is_open(now) {
             return Err(Rejection(409, "cancel_closed"));
         }
-        if self.commit(&mut state, &Event::Cancelled { num, at: now }).is_err() {
-            return Err(Rejection(500, "storage"));
-        }
+        self.commit(&mut state, &Event::Cancelled { num, at: now })?;
         Ok(())
     }
 }
@@ -1380,7 +1379,7 @@ mod tests {
         // with a handler that panics half-way through a change.
         let app = std::sync::Arc::new(app);
         let (handle_app, poison_app) = (std::sync::Arc::clone(&app), std::sync::Arc::clone(&app));
-        let handle: crate::helpers::Handle = std::sync::Arc::new(move |_: &[u8]| -> crate::conns::Output {
+        let handle: crate::helpers::Handle = std::sync::Arc::new(move |_: &[u8], _: u64| -> crate::conns::Output {
             let _state = handle_app.state.write().unwrap();
             // The same journal took the three lines above, so this write succeeds as well.
             handle_app.log(&Event::Registered(reg(104, Race::Half))).unwrap();
@@ -1388,7 +1387,7 @@ mod tests {
         });
         let helpers = crate::helpers::Helpers::start(1, handle, std::sync::Arc::new(move || poison_app.poisoned()));
         let mailbox = std::sync::Arc::new(crate::helpers::Mailbox::new().unwrap()); // an eventfd, as at start
-        let job = crate::helpers::Job { token: 1, request: Vec::new(), reply_to: mailbox };
+        let job = crate::helpers::Job { token: 1, request: Vec::new(), client: 1, reply_to: mailbox };
         assert!(helpers.submit(job).is_ok());
         // The helper aborts the process within milliseconds; this thread only waits for that.
         std::thread::sleep(std::time::Duration::from_secs(10));

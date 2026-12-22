@@ -56,7 +56,10 @@ class Server:
 
     def env(self, extra_env=None):
         loops = {"LOOPS": os.environ["LOOPS"]} if "LOOPS" in os.environ else {}  # LOOPS=1 python3 test/e2e.py ...
-        return {"ADDR": f"127.0.0.1:{self.port}", "DATA": str(self.data), "PATH": "/usr/bin:/bin", **loops, **(extra_env or {})}
+        # The rate limits are off unless a check turns them on ({"LIMITS": "on"}): every test
+        # client is 127.0.0.1, and the main run alone registers far more than one address may.
+        return {"ADDR": f"127.0.0.1:{self.port}", "DATA": str(self.data), "PATH": "/usr/bin:/bin", "LIMITS": "off",
+                **loops, **(extra_env or {})}
 
     def start(self, extra_env=None, preexec_fn=None, log=None):
         """`preexec_fn` runs in the child before the server starts, e.g. to lower a limit.
@@ -385,6 +388,7 @@ def main():
     durability.run(binary)
     big_file(binary)
     section_page_state(binary)
+    section_rate_limits(binary)
     print(f"\n{'ALL PASSED' if not failures else 'FAILED: ' + ', '.join(failures)}")
     sys.exit(1 if failures else 0)
 
@@ -916,6 +920,117 @@ def section_page_state(binary):
     finally:
         srv.stop()
         shutil.rmtree(data, ignore_errors=True)
+
+
+def section_rate_limits(binary):
+    """The rate limits (src/limit.rs, docs/HTTP.md "Rate limits"), on servers of their own with
+    the limits on. Every test client is 127.0.0.1, so the logical clients are told apart by the
+    trusted proxy's header: TRUSTED_PROXY=127.0.0.1 and CF-Connecting-IP. Only reads are counted
+    per loop; their checks use a server with one loop, the others the default number."""
+    print("rate limits")
+    unknown = {"jmbg": "1206985714747", "email": "marko@example.rs"}  # in the citizens file, never registered
+    on, proxy = {"LIMITS": "on"}, {"LIMITS": "on", "TRUSTED_PROXY": "127.0.0.1"}
+    folder = Path(tempfile.mkdtemp(prefix="marathon-e2e-limits-"))
+    servers = []
+
+    def server(name, env, log=None):
+        data = folder / name
+        data.mkdir()
+        shutil.copy(ROOT / "data" / "citizens.csv", data / "citizens.csv")
+        srv = Server(binary, data)
+        srv.start(env, log=log)
+        servers.append(srv)
+        return srv
+
+    def at(address, **more):
+        return {"CF-Connecting-IP": address, **more}
+
+    def lookups(srv, n, headers):
+        """The statuses of `n` lookups of a person with no registration, sent without pause;
+        `headers` is a dict, or a function of the attempt's number that returns one."""
+        out = []
+        for i in range(n):
+            status, h, body = srv.request("POST", "/api/lookup", unknown, headers(i) if callable(headers) else headers)
+            out.append((status, h, body))
+        return out
+
+    try:
+        # Limits off: said at start-up, and nothing is refused (the main run above relies on it).
+        off = server("off", {"LIMITS": "off"}, log=folder / "off.log")
+        check("LIMITS=off warns at start-up", "WARNING: rate limits are off" in (folder / "off.log").read_text())
+        statuses = [s for s, _, _ in lookups(off, 20, {})]
+        check("with LIMITS=off twenty wrong lookups all answer 200", statuses == [200] * 20, statuses)
+        off.stop()
+        servers.remove(off)
+
+        c = server("c", proxy)
+        got = lookups(c, 60, at("198.51.100.1"))
+        statuses = [s for s, _, _ in got]
+        check("ten wrong lookups, then 429", statuses.count(200) == 10 and statuses.count(429) >= 45
+              and statuses[:10] == [200] * 10, statuses)
+        refused = next(((h, body) for s, h, body in got if s == 429), ({}, b""))
+        h, body = refused
+        check("429 says when to come back and must not be cached",
+              h.get("retry-after") == "4" and h.get("cache-control") == "no-store"
+              and h.get("content-type") == "application/json" and body == b'{"error":"rate_limited"}', refused)
+        status, _, d = c.json("POST", "/api/lookup", unknown, headers=at("198.51.100.2"))
+        check("another address is not affected", (status, d) == (200, []), (status, d))
+
+        got = [s for s, _, _ in lookups(c, 15, at("2001:db8:1:2::1"))]
+        same = [s for s, _, _ in lookups(c, 1, at("2001:db8:1:2::ffff"))]
+        other = [s for s, _, _ in lookups(c, 1, at("2001:db8:1:3::1"))]
+        check("one IPv6 subscriber is one client", got[-1] == 429 and same == [429] and other == [200],
+              (got, same, other))
+
+        # Sign-ups with an empty form are refused (400) before any password hash, but each one
+        # spends a token of the log-in bucket: 20 in a burst.
+        statuses = [c.request("POST", "/api/account/register", {}, at("198.51.100.3"))[0] for _ in range(21)]
+        status, h, _ = c.request("POST", "/api/account/register", {}, at("198.51.100.3"))
+        check("log-in and sign-up attempts have a bucket of their own: 20, then 429",
+              statuses == [400] * 20 + [429] and h.get("retry-after") == "10", (statuses, h))
+        status, _, _ = c.request("POST", "/api/lookup", unknown, at("198.51.100.3"))
+        check("an empty log-in bucket leaves the writes alone", status == 200, status)
+
+        rounds_ok, slow = True, None
+        for i in range(105):
+            address = f"10.9.{i // 100}.{i % 100 + 1}"
+            status, _, d = c.json("POST", "/api/register", {**ANA, "race": "21", "shirt": "M"}, headers=at(address))
+            if status != 201:
+                rounds_ok, slow = False, (i, "register", status, d)
+                break
+            status, _, d = c.json("POST", "/api/mine/cancel", {"num": d["registration"]["num"], "code": d["code"]},
+                                  headers=at(address))
+            if status != 200:
+                rounds_ok, slow = False, (i, "cancel", status, d)
+                break
+        check("the whole server accepts 210 changes in a burst, from 105 addresses", rounds_ok, slow)
+        extra = [c.request("POST", "/api/register", {**who, "race": "21", "shirt": "M"}, at(f"10.9.9.{n}"))
+                 for n, who in ((1, ANA), (2, PETAR))]
+        limited = [h for s, h, _ in extra if s == 429]
+        check("after them the server refuses changes from a fresh address: 429, Retry-After: 5",
+              limited and limited[0].get("retry-after") == "5" and limited[0].get("cache-control") == "no-store",
+              [(s, b) for s, _, b in extra])
+
+        b = server("b", on)
+        statuses = [s for s, _, _ in lookups(b, 60, lambda i: {"CF-Connecting-IP": f"203.0.113.{i + 1}",
+                                                              "X-Forwarded-For": f"192.0.2.{i + 1}"})]
+        check("a client cannot escape by inventing an address header", statuses.count(200) <= 10, statuses)
+
+        r = server("r", {**proxy, "LOOPS": "1"})
+        statuses = [r.request("GET", "/api/state", headers=at("198.51.100.4"))[0] for _ in range(600)]
+        check("reads are limited too: 240 in a burst, then 429",
+              statuses.count(200) >= 240 and statuses.count(429) >= 1, (statuses.count(200), statuses.count(429)))
+        status, h, _ = r.request("GET", "/", headers=at("198.51.100.4"))
+        check("a refused read says to come back in a second", status == 429 and h.get("retry-after") == "1", (status, h))
+        status = r.request("GET", "/api/state", headers=at("198.51.100.5"))[0]
+        check("a flood of reads from one address does not refuse another", status == 200, status)
+        time.sleep(0.1)  # 20 reads per second: two tokens are back
+        status = r.request("GET", "/api/state", headers=at("198.51.100.4"))[0]
+        check("after a short wait the reader is served again", status == 200, status)
+    finally:
+        for srv in servers:
+            srv.stop()
+        shutil.rmtree(folder, ignore_errors=True)
 
 
 def section_lookup(srv):

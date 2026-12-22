@@ -10,7 +10,7 @@
 //! ```text
 //!  loop thread                                         helper thread
 //!  request complete, router::needs_helper says yes
-//!  Job { token, request bytes, mailbox } --queue (at most QUEUE)--> recv
+//!  Job { token, request bytes, client, mailbox } --queue (at most QUEUE)--> recv
 //!  connection: Handling, no deadline, watched for nothing           parse, route, answer
 //!                                                                   (the fsync or the hash is here)
 //!                                       <--mailbox.put(token, answer)-- push to the list, write the eventfd
@@ -36,9 +36,9 @@ use std::thread::{self, JoinHandle};
 
 use crate::conns::Output;
 use crate::prepared::{self, Reader};
-use crate::request::{self, Parsed};
+use crate::request::{self, Method, Parsed, Request};
 use crate::store::App;
-use crate::{errors, http, sys};
+use crate::{errors, http, limit, sys};
 
 /// How many helper threads. Two, because the work that waits is of two kinds and each has its own
 /// gate in the store: password hashes run one at a time (`App::hash_gate`) and journal writes one
@@ -47,7 +47,7 @@ use crate::{errors, http, sys};
 /// A third would only wait at one of those two gates, holding a stack for nothing.
 pub const HELPERS: usize = 2;
 /// The most jobs waiting for a helper. A full queue is answered at once with `busy()`, so a flood
-/// of log-ins costs at most this many small jobs of memory (40 B each), never an unbounded list. 1,024 log-ins
+/// of log-ins costs at most this many small jobs of memory (48 B each), never an unbounded list. 1,024 log-ins
 /// are about eight minutes of hashing, far beyond any client's patience.
 pub const QUEUE: usize = 1024;
 /// A helper's stack. The handlers keep their data on the heap (strings, vectors); 256 KB is
@@ -104,15 +104,17 @@ impl Mailbox {
     }
 }
 
-/// One request for a helper: the connection's token, the request's bytes, and where to answer.
+/// One request for a helper: the connection's token, the request's bytes, the client's key for
+/// the rate limits (src/client.rs, `client::key`), and where to answer.
 pub struct Job {
     pub token: u64,
     pub request: Vec<u8>,
+    pub client: u64,
     pub reply_to: Arc<Mailbox>,
 }
 
-/// What a helper does with the bytes of one request: build the bytes of its answer.
-pub type Handle = Arc<dyn Fn(&[u8]) -> Output + Send + Sync>;
+/// What a helper does with the bytes of one request from one client: build the bytes of its answer.
+pub type Handle = Arc<dyn Fn(&[u8], u64) -> Output + Send + Sync>;
 /// Asked after a handler panicked: did the panic leave the shared state poisoned (`App::poisoned`)?
 pub type Poisoned = Arc<dyn Fn() -> bool + Send + Sync>;
 
@@ -216,7 +218,7 @@ fn next_job(shared: &Shared) -> Option<Job> {
 fn work(shared: &Shared, handle: &Handle, poisoned: &Poisoned) {
     // The lock is released inside `next_job`, before the work starts.
     while let Some(job) = next_job(shared) {
-        let (output, panicked) = match panic::catch_unwind(AssertUnwindSafe(|| handle(&job.request))) {
+        let (output, panicked) = match panic::catch_unwind(AssertUnwindSafe(|| handle(&job.request, job.client))) {
             Ok(output) => (output, false),
             Err(_) => (Output::Static(errors::for_status(500)), true),
         };
@@ -259,7 +261,10 @@ pub fn stop_if_poisoned(poisoned: bool) {
 ///
 /// The request is parsed again from its bytes. That costs about a microsecond, next to the
 /// milliseconds of the work itself, and it spares an owned copy of every parsed field.
-pub fn answer(app: &App, request: &[u8]) -> Output {
+///
+/// The loop has already spent the request's token (src/limit.rs). A failed guess costs
+/// `limit::PENALTY` more, charged here because only the answer tells (`failed_guess`).
+pub fn answer(app: &App, request: &[u8], client: u64) -> Output {
     let Parsed::Complete(req) = request::parse(request) else {
         // Impossible: the loop parsed these very bytes as a complete request, and parsing
         // depends on nothing else. Answered rather than panicking all the same.
@@ -271,7 +276,22 @@ pub fn answer(app: &App, request: &[u8]) -> Output {
     let set = reader.current(&app.published);
     let mut out = Vec::new();
     http::answer_dynamic(&req, app, set, &mut out);
+    if failed_guess(&req, &out) {
+        limit::penalise(client, limit::Class::of(&req));
+    }
     Output::Owned(out.into_boxed_slice())
+}
+
+/// Whether an answer tells a guesser "wrong": a POST answered 403 (a name that does not match
+/// the JMBG, a wrong cancellation code, a wrong password), or a lookup that found nothing (200
+/// with the empty list). A 409 (`full`, `day_taken`) is not one: honest visitors get those.
+fn failed_guess(req: &Request, answer: &[u8]) -> bool {
+    if req.method != Method::Post {
+        return false;
+    }
+    // The status code is always bytes 9 to 11: `HTTP/1.1 403 ` (src/prepared.rs, `begin`).
+    let status = answer.get(9..12);
+    status == Some(&b"403"[..]) || (req.path == "/api/lookup" && status == Some(&b"200"[..]) && answer.ends_with(b"\r\n\r\n[]"))
 }
 
 #[cfg(test)]
@@ -296,7 +316,7 @@ mod tests {
     }
 
     fn job(token: u64, request: &[u8], mailbox: &Arc<Mailbox>) -> Job {
-        Job { token, request: request.to_vec(), reply_to: Arc::clone(mailbox) }
+        Job { token, request: request.to_vec(), client: 1, reply_to: Arc::clone(mailbox) }
     }
 
     /// Waits on epoll as the loop does until `n` answers have arrived.
@@ -316,7 +336,7 @@ mod tests {
     #[test]
     fn answer_arrives_in_the_mailbox_and_wakes() {
         let (mailbox, mut epoll) = mailbox();
-        let handle: Handle = Arc::new(|request: &[u8]| Output::Owned(request.iter().rev().copied().collect()));
+        let handle: Handle = Arc::new(|request: &[u8], _: u64| Output::Owned(request.iter().rev().copied().collect()));
         let helpers = Helpers::start(1, handle, never_poisoned());
         assert!(helpers.submit(job(42, b"abc", &mailbox)).is_ok());
         let got = collect(&mailbox, &mut epoll, 1);
@@ -331,7 +351,7 @@ mod tests {
     #[test]
     fn a_panicking_job_still_answers() {
         let (mailbox, mut epoll) = mailbox();
-        let handle: Handle = Arc::new(|request: &[u8]| {
+        let handle: Handle = Arc::new(|request: &[u8], _: u64| {
             if request == b"panic" {
                 panic!("a test handler panics");
             }
@@ -357,7 +377,7 @@ mod tests {
         let (release, release_rx) = mpsc::channel::<()>();
         let started_tx = Mutex::new(started_tx);
         let release_rx = Mutex::new(release_rx);
-        let handle: Handle = Arc::new(move |_: &[u8]| {
+        let handle: Handle = Arc::new(move |_: &[u8], _: u64| {
             started_tx.lock().unwrap().send(()).unwrap();
             release_rx.lock().unwrap().recv().unwrap();
             Output::Empty
@@ -390,7 +410,7 @@ mod tests {
         let seen = Arc::clone(&done);
         let (started_tx, started) = mpsc::channel::<()>();
         let started_tx = Mutex::new(started_tx);
-        let handle: Handle = Arc::new(move |_: &[u8]| {
+        let handle: Handle = Arc::new(move |_: &[u8], _: u64| {
             started_tx.lock().unwrap().send(()).unwrap();
             std::thread::sleep(Duration::from_millis(200));
             seen.store(true, Ordering::SeqCst);

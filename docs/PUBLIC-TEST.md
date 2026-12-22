@@ -71,12 +71,12 @@ The `abuse-protection` topic is not finished. As of 2026-12-22:
 
 | Protection | State | What it means for a public test |
 |---|---|---|
-| The client's identity behind the tunnel (#59, `TRUSTED_PROXY`) | **merged** (`src/client.rs`); off until you set it, see below | while it is unset every public visitor is `10.77.0.1` to the server. Today nothing counts by client yet, so this changes no answer; it matters as soon as #61 and #62 exist |
-| Rate limits per client and endpoint, answer `429` (#61) | **not merged** (`src/limit.rs` exists, nothing calls it) | one visitor can send requests as fast as the tunnel carries them; each registration attempt is a write with `fsync` |
+| The client's identity behind the tunnel (#59, `TRUSTED_PROXY`) | **merged** (`src/client.rs`); off until you set it, see below | while it is unset every public visitor is `10.77.0.1` to the server and **all of them share one set of rate-limit buckets**: the first busy minute refuses everybody with `429`. Set it before the test |
+| Rate limits per client and endpoint, answer `429` (#61) | **merged**, on by default (`src/limit.rs`, `docs/HTTP.md` "Rate limits"); `LIMITS=off` must not be in `deploy/guest/env` | one visitor gets at most 20 answers a second (240 in a burst), 40 writes then one every 4 s, 20 log-ins or sign-ups then one every 10 s, and a wrong guess costs four times as much; the whole server accepts at most 210 changes in a burst, then one every 5 s, however many visitors send them. The guest has one loop, so the read limit is exact there. Refusals are counted on the server's standard error, once a second (`journalctl -u d2`) |
 | Caps on open connections per client and in total (#62) | **not merged** | one visitor can hold as many connections as the tunnel lets through |
 | What already holds | merged | event loops (one per vCPU, so one on the guest) with two helper threads for the requests that wait for the disk or a password hash, up to 16,384 connections at once, a 5 s deadline to receive a whole request (closed between 5 and 6 s), at most 4,096 B of request head and 2,048 B of body, one request per connection (`docs/HTTP.md`); the guest has 1 vCPU and 1 GB, so the laptop itself is not at risk; a quick tunnel carries at most 200 requests in flight and answers `429` beyond that [1] |
 
-**The rule: a test with visitors you do not control waits for #61 and #62** (#59 is merged). Before they are
+**The rule: a test with visitors you do not control waits for #62** (#59 and #61 are merged). Before it is
 merged, go ahead only with people you invited, for a few minutes, while you watch `btop`, and stop
 the tunnel at the first sign of traffic you did not expect. The worst realistic outcome is that the
 site becomes slow or unavailable for the length of the test, and that junk registrations land in
