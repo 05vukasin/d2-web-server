@@ -28,6 +28,7 @@ The rest of the resident memory is file-backed: the executable and the C library
 | Response | Body | Headers | Notes |
 |---|---|---|---|
 | `GET /` | 35,125 B | 152 B | not compressed today; gzip -9 gives 13,751 B, brotli 11 gives 12,389 B (measured) |
+| `GET /` after #68 (comment lines, indentation and empty lines removed at build time) | 33,062 B | | gzip -9 gives 12,942 B, was 13,740 B on the same sources (measured with `./scripts/dev.sh size`) |
 | `GET /qr.js` | 20,387 B | | fetched only when a QR code is first opened; gzip 7,365 B, brotli 6,434 B |
 | `GET /api/state`, all 90 places taken | 2,646 B | 158 B | gzip -9 of the body gives 910 B |
 | `GET /api/state` unchanged (`304`) | 0 B | 74 B | the whole message is 74 bytes |

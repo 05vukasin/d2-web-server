@@ -107,6 +107,17 @@ def run(srv):
     status, h, body = srv.request("GET", "/")
     check("GET / is the HTML page", status == 200 and b"<!doctype html>" in body[:200].lower(), status)
     check("the page has no include line left", b"<!--include" not in body)
+    # build.rs drops comment lines, trims every line and drops empty ones (docs/FRONTEND.md).
+    page_lines = body.split(b"\n")
+    check("the page ends with one newline", body.endswith(b"\n") and not body.endswith(b"\n\n"))
+    page_lines = page_lines[:-1]
+    check("no line of the page starts or ends with white space",
+          all(line == line.strip() for line in page_lines),
+          [line for line in page_lines if line != line.strip()][:3])
+    check("the page has no comment lines",
+          not any(line.startswith((b"/*", b"//", b"<!--")) for line in page_lines),
+          [line for line in page_lines if line.startswith((b"/*", b"//", b"<!--"))][:3])
+    check("the page has no empty line", b"" not in page_lines)
     check("the page has an ETag", "etag" in h, h)
     status, _, _ = srv.request("GET", "/", headers={"If-None-Match": h.get("etag", "")})
     check("GET / with its ETag answers 304", status == 304, status)
