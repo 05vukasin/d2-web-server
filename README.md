@@ -58,6 +58,12 @@ allows, or holds fewer, and prints `Connections: at most <n> at a time (descript
 the table is full, a new connection closes the oldest one that has not yet sent a whole request.
 Any other value of either stops the server with exit code 2.
 
+SIGTERM or SIGINT (Ctrl+C) stops the event loop in order: it closes the listening socket (new
+clients are refused at once) and every connection that has sent nothing, lets the requests under way
+finish for at most 2 s, prints `Shutting down: <n> requests were in flight, <m> finished` and exits
+with status 0; a second signal cuts the 2 s short ([docs/EVENT_LOOP.md](docs/EVENT_LOOP.md),
+"Shutdown"). `IO=threads` still dies on the signal at once.
+
 Every pull request is checked by GitHub Actions with the same `./scripts/dev.sh check`, plus a
 size report in the job summary; no benchmarks run there because shared runners are too noisy.
 

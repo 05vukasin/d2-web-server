@@ -147,16 +147,35 @@ fn main() -> std::io::Result<()> {
         serve_with_threads(listener, app)
     } else {
         let max_conns = connection_limit(max_conns)?;
+        // SIGINT and SIGTERM stop killing the process: they are blocked and arrive as a readable
+        // descriptor that the loop watches like a socket (docs/EVENT_LOOP.md, "Shutdown"). This
+        // must come before the helpers start: the blocked set is per thread and a new thread
+        // inherits it, and a thread started earlier would keep the default action, so a signal
+        // delivered to it would still kill the process at once. No thread exists before this
+        // line. `IO=threads` does not get here and keeps dying on the signal, as before.
+        let signals = sys::watch_signals(&[sys::SIGINT, sys::SIGTERM])?;
         // The two helper threads take what may wait off the loop (src/helpers.rs): each request
         // they get is answered exactly as a worker of the pool would answer it.
         let handle_app = Arc::clone(&app);
         let poison_app = Arc::clone(&app);
-        let helpers = helpers::Helpers::start(
+        let helpers = Arc::new(helpers::Helpers::start(
             helpers::HELPERS,
             Arc::new(move |request: &[u8]| helpers::answer(&handle_app, request)),
             Arc::new(move || poison_app.poisoned()),
-        );
-        event_loop::run(listener, app, max_conns, Arc::new(helpers))
+        ));
+        // Returns once a signal came and the requests in flight finished or ran out of time.
+        event_loop::run(listener, app, max_conns, Arc::clone(&helpers), signals)?;
+        // The loop is gone and with it its copy of `helpers`, so this one is the last and
+        // `try_unwrap` succeeds. Each helper finishes the job it is running; jobs not started
+        // are dropped (their connections are closed already).
+        if let Ok(helpers) = Arc::try_unwrap(helpers) {
+            helpers.finish();
+        }
+        // No other thread exists now and nothing touches `App` any more. The journal needs
+        // nothing at this point: every record was written and fsynced before its answer was sent.
+        // Returning drops the last `App`, which closes the data folder and releases its lock
+        // (the kernel would do the same at exit); the exit status is 0.
+        Ok(())
     }
 }
 

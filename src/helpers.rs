@@ -173,11 +173,16 @@ impl Helpers {
         Ok(())
     }
 
-    /// Closes the queue and waits until the helpers have answered every job already in it.
-    // Used by the tests now, and by the orderly shutdown of #30.
-    #[allow(dead_code)]
+    /// At shutdown, once the loop is gone: closes the queue, drops the jobs that no helper has
+    /// started, and waits until each helper has finished the job it is running. A dropped job's
+    /// connection is already closed, so nobody waits for its answer, and its request changed
+    /// nothing. Waiting for the rest is bounded by one job: one fsync, or one password hash
+    /// (about half a second). Waiting for all 1,024 queued log-ins would take minutes.
     pub fn finish(self) {
-        self.shared.queue.lock().unwrap().closed = true;
+        let mut queue = self.shared.queue.lock().unwrap();
+        queue.closed = true;
+        queue.jobs.clear();
+        drop(queue);
         self.shared.ready.notify_all();
         for thread in self.threads {
             let _ = thread.join();
@@ -356,22 +361,28 @@ mod tests {
     }
 
     #[test]
-    fn finish_waits_for_the_running_job() {
+    fn finish_waits_for_the_running_job_and_drops_the_rest() {
         let (mailbox, _epoll) = mailbox();
         let done = Arc::new(AtomicBool::new(false));
         let seen = Arc::clone(&done);
+        let (started_tx, started) = mpsc::channel::<()>();
+        let started_tx = Mutex::new(started_tx);
         let handle: Handle = Arc::new(move |_: &[u8]| {
+            started_tx.lock().unwrap().send(()).unwrap();
             std::thread::sleep(Duration::from_millis(200));
             seen.store(true, Ordering::SeqCst);
             Output::Empty
         });
         let helpers = Helpers::start(1, handle, never_poisoned());
         assert!(helpers.submit(job(5, b"", &mailbox)).is_ok());
+        // The second job waits in the queue behind the first: `finish` drops it.
+        assert!(helpers.submit(job(6, b"", &mailbox)).is_ok());
+        started.recv_timeout(Duration::from_secs(5)).expect("the helper did not start its job");
         helpers.finish();
         assert!(done.load(Ordering::SeqCst));
         let mut got = Vec::new();
         mailbox.take_all(&mut got);
-        assert_eq!(got.len(), 1);
+        assert_eq!(got.len(), 1, "only the running job is answered");
         assert_eq!(got[0].0, 5);
     }
 

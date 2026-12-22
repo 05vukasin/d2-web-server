@@ -16,9 +16,9 @@
 //! Every constant and structure layout below was checked against the headers in /usr/include
 //! of the development machine; the header is named next to each one.
 
-// The event loop (src/event_loop.rs) uses Epoll, accept, set_backlog and raise_descriptor_limit;
-// its helper threads (src/helpers.rs) use Waker. Signals, and the constants and C functions only
-// it needs, wait for #30; this allowance goes with it.
+// The event loop (src/event_loop.rs) uses Epoll, accept, set_backlog, raise_descriptor_limit and
+// (since #30) Signals; its helper threads (src/helpers.rs) use Waker. `add_shared` and
+// EPOLLEXCLUSIVE wait for several loops (#31); this allowance goes with them.
 #![allow(dead_code)]
 
 #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]

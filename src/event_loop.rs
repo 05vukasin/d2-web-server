@@ -33,6 +33,11 @@
 //! (a registration's `fsync`, the password hash of a log-in, a lock held across either) goes to a
 //! helper thread (src/helpers.rs, `router::needs_helper`); the loop keeps only the answers that are
 //! prepared or merely chosen.
+//!
+//! SIGINT and SIGTERM arrive through a descriptor too (`sys::Signals`, a signalfd), in the same
+//! `epoll_wait` as the sockets. The loop then shuts down in order (`on_signal`): it stops
+//! accepting, closes the connections that have asked for nothing, gives the requests already
+//! under way at most GRACE_SECS to finish, and returns; `main` waits for the helpers and exits 0.
 
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, TcpListener, TcpStream};
@@ -56,32 +61,60 @@ pub const DEADLINE_SECS: u32 = 5;
 /// next `epoll_wait` (level-triggered), so the loop also serves the connections it already has.
 const ACCEPT_BATCH: usize = 64;
 /// The token of the listening socket. The table never hands out tokens this high (conns.rs,
-/// `RESERVED`). #30 adds TOKEN_SIGNAL = MAX - 2.
+/// `RESERVED`).
 const TOKEN_LISTENER: u64 = u64::MAX;
 /// The token of this loop's mailbox: its eventfd is readable when a helper has left answers.
 const TOKEN_WAKER: u64 = u64::MAX - 1;
+/// The token of the signalfd: readable when SIGINT or SIGTERM has arrived.
+const TOKEN_SIGNAL: u64 = u64::MAX - 2;
+/// After SIGINT or SIGTERM, the requests already under way get at most this many seconds to
+/// finish. Short on purpose: a restart keeps the site away for at least this long when a client
+/// holds a request open, and systemd's own patience (`TimeoutStopSec=10`) is far above it.
+pub const GRACE_SECS: u64 = 2;
 /// The output buffer keeps its memory between requests up to this much, and starts with the
 /// smaller amount: the same rule as the workers' buffer in src/http.rs.
 const OUT_KEEP: usize = 16 * 1024;
 const OUT_START: usize = 4 * 1024;
 
-/// Serves `listener` for ever, handing the requests that can wait to `helpers`. Returns only if
-/// `epoll` itself fails, which means a bug. Several loops (#31) can share one `Helpers`: each
-/// makes its own mailbox, and every job names the mailbox it must be answered in.
-pub fn run(listener: TcpListener, app: Arc<App>, max_conns: usize, helpers: Arc<Helpers>) -> io::Result<()> {
+/// Serves `listener`, handing the requests that can wait to `helpers`, until SIGINT or SIGTERM
+/// arrives on `signals` and the shutdown is over (`on_signal`); then returns Ok, and every
+/// connection still open is closed on the way out. An error means `epoll` itself failed, a bug.
+/// Several loops (#31) can share one `Helpers`: each makes its own mailbox, and every job names
+/// the mailbox it must be answered in.
+pub fn run(
+    listener: TcpListener,
+    app: Arc<App>,
+    max_conns: usize,
+    helpers: Arc<Helpers>,
+    signals: sys::Signals,
+) -> io::Result<()> {
     // `accept` must answer "nobody is waiting" instead of waiting itself.
     listener.set_nonblocking(true)?;
-    let mut server = Loop::new(app, max_conns, helpers)?;
-    server.epoll.add(listener.as_fd(), sys::READABLE, TOKEN_LISTENER)?;
-    loop {
-        server.turn(&listener)?;
+    let mut server = Loop::new(listener, signals, app, max_conns, helpers)?;
+    while !server.done() {
+        server.turn()?;
     }
+    // "Finished" counts every request that ended during the grace period: answered, or closed by
+    // its own client. The rest are closed now, when `server` is dropped.
+    let left = server.conns.len();
+    println!("Shutting down: {} requests were in flight, {} finished", server.in_flight, server.in_flight - left);
+    Ok(())
 }
 
 /// Everything the loop owns. Every buffer is made once, here; serving a prepared answer
 /// allocates nothing (`a_prepared_answer_on_the_loop_allocates_nothing` below).
 struct Loop {
     epoll: sys::Epoll,
+    /// None from the moment a signal arrived: dropping it closed the listening socket, so the
+    /// kernel refuses every new connection at once.
+    listener: Option<TcpListener>,
+    /// SIGINT and SIGTERM, as a readable descriptor (src/sys.rs).
+    signals: sys::Signals,
+    /// Set by the first signal: when the grace period ends, as time since `start`. A second
+    /// signal sets it to now, which ends the loop at once.
+    stop_at: Option<Duration>,
+    /// How many connections were still being served when the first signal arrived.
+    in_flight: usize,
     conns: Conns,
     app: Arc<App>,
     /// The loop's own pointer to the current prepared responses (src/prepared.rs).
@@ -113,12 +146,24 @@ struct Loop {
 }
 
 impl Loop {
-    fn new(app: Arc<App>, max_conns: usize, helpers: Arc<Helpers>) -> io::Result<Loop> {
+    fn new(
+        listener: TcpListener,
+        signals: sys::Signals,
+        app: Arc<App>,
+        max_conns: usize,
+        helpers: Arc<Helpers>,
+    ) -> io::Result<Loop> {
         let epoll = sys::Epoll::new()?;
         let mailbox = Arc::new(Mailbox::new()?);
+        epoll.add(listener.as_fd(), sys::READABLE, TOKEN_LISTENER)?;
         epoll.add(mailbox.waker().as_fd(), sys::READABLE, TOKEN_WAKER)?;
+        epoll.add(signals.as_fd(), sys::READABLE, TOKEN_SIGNAL)?;
         Ok(Loop {
             epoll,
+            listener: Some(listener),
+            signals,
+            stop_at: None,
+            in_flight: 0,
             conns: Conns::new(max_conns),
             reader: Reader::new(&app.published),
             app,
@@ -140,16 +185,18 @@ impl Loop {
 
     /// One round: sleep until a socket is ready or the earliest deadline is due, handle what is
     /// ready, close what has expired.
-    fn turn(&mut self, listener: &TcpListener) -> io::Result<()> {
+    fn turn(&mut self) -> io::Result<()> {
         let timeout = self.timeout_ms();
         let ready = self.epoll.wait(timeout)?;
         self.now = self.start.elapsed().as_secs() as u32;
         for i in 0..ready {
             let event = self.epoll.event(i);
             if event.token == TOKEN_LISTENER {
-                self.accept_some(listener);
+                self.accept_some();
             } else if event.token == TOKEN_WAKER {
                 self.deliver();
+            } else if event.token == TOKEN_SIGNAL {
+                self.on_signal();
             } else {
                 self.on_event(event);
             }
@@ -164,15 +211,79 @@ impl Loop {
         Ok(())
     }
 
-    /// How long `epoll_wait` may sleep: until the earliest deadline, or for ever (-1) when no
-    /// connection has one, so an idle server does not wake up at all.
+    /// How long `epoll_wait` may sleep: until the earliest deadline or the end of the grace
+    /// period, whichever comes first, or for ever (-1) when there is neither, so an idle server
+    /// does not wake up at all. (A connection in Handling has no deadline, so during a shutdown
+    /// only the end of the grace period bounds the wait.)
     fn timeout_ms(&self) -> i32 {
-        let Some(deadline) = self.conns.next_deadline() else { return -1 };
-        let due = Duration::from_secs(deadline as u64);
+        let deadline = self.conns.next_deadline().map(|seconds| Duration::from_secs(seconds as u64));
+        let due = match (deadline, self.stop_at) {
+            (Some(deadline), Some(stop_at)) => deadline.min(stop_at),
+            (Some(deadline), None) => deadline,
+            (None, Some(stop_at)) => stop_at,
+            (None, None) => return -1,
+        };
         let left = due.saturating_sub(self.start.elapsed());
         // At most DEADLINE_SECS + 1 seconds, so it fits an i32. The extra millisecond makes up for
         // `as_millis` rounding down: waking a moment early would only mean sleeping again.
         left.as_millis() as i32 + 1
+    }
+
+    /// Whether the loop is over: a signal arrived, and either every connection is finished or the
+    /// grace period has run out (a second signal ends it at once).
+    fn done(&self) -> bool {
+        match self.stop_at {
+            None => false,
+            Some(stop_at) => self.conns.len() == 0 || self.start.elapsed() >= stop_at,
+        }
+    }
+
+    /// The signalfd is readable: SIGINT or SIGTERM arrived. Reading the records (`drain`) makes
+    /// it unreadable again, so level-triggered epoll does not report it for ever.
+    ///
+    /// The first signal starts the shutdown, in the order a network service should take it:
+    /// refuse new work, finish the work already accepted within a bound, then stop.
+    /// 1. The listening socket is closed. The kernel now refuses every new connection at once
+    ///    (and resets those still in its queue that were never accepted), so a client learns
+    ///    straight away to try again instead of waiting for an answer that will not come.
+    /// 2. Every connection that has sent nothing is closed: nobody is waiting for an answer
+    ///    there. Each gets one last read first, for a request that arrived in this very round.
+    /// 3. Everything else (a request partly received, one with a helper thread, an answer being
+    ///    written or drained) carries on as usual, for at most GRACE_SECS (`done`).
+    ///
+    /// A second signal means "now": the grace period ends at once.
+    fn on_signal(&mut self) {
+        if !self.signals.drain() {
+            return; // nothing was there (cannot happen with level triggering, but costs nothing)
+        }
+        if self.stop_at.is_some() {
+            self.stop_at = Some(self.start.elapsed());
+            return;
+        }
+        if let Some(listener) = self.listener.take() {
+            // Removing it first is tidy, not needed: closing the only descriptor of a socket
+            // also removes it from epoll.
+            let _ = self.epoll.remove(listener.as_fd());
+            drop(listener); // closes the listening socket
+        }
+        for token in self.conns.tokens() {
+            if !self.silent(token) {
+                continue;
+            }
+            // The last read: a request that is already in the socket's buffer is served (or kept,
+            // if it is only partly there), as if epoll had reported it.
+            self.on_event(sys::Event { token, readable: true, writable: false, failed: false });
+            if self.silent(token) {
+                self.conns.remove(token); // closes the socket: the client sees the end at once
+            }
+        }
+        self.in_flight = self.conns.len();
+        self.stop_at = Some(self.start.elapsed() + Duration::from_secs(GRACE_SECS));
+    }
+
+    /// A connection still waiting for the first byte of its request.
+    fn silent(&mut self, token: u64) -> bool {
+        matches!(self.conns.get(token), Some(conn) if conn.state == State::Reading && conn.input.is_empty())
     }
 
     /// The deadline of a connection that starts waiting now. `now` is rounded down to whole
@@ -182,9 +293,12 @@ impl Loop {
         self.now + DEADLINE_SECS + 1
     }
 
-    /// Takes up to ACCEPT_BATCH waiting connections and tries to serve each at once.
-    fn accept_some(&mut self, listener: &TcpListener) {
+    /// Takes up to ACCEPT_BATCH waiting connections and tries to serve each at once. Once a signal
+    /// has closed the listener there is nothing to accept (an event for it from the same round is
+    /// ignored).
+    fn accept_some(&mut self) {
         for _ in 0..ACCEPT_BATCH {
+            let Some(listener) = &self.listener else { return };
             match sys::accept(listener) {
                 Ok(None) => return, // nobody else is waiting
                 Ok(Some((stream, peer))) => self.admit(stream, peer.ip()),
@@ -646,11 +760,12 @@ mod tests {
         // No request of this test reaches a helper; one is started because the loop needs them.
         let handle: helpers::Handle = Arc::new(|_: &[u8]| Output::Static(errors::for_status(500)));
         let helpers = Arc::new(Helpers::start(1, handle, Arc::new(|| false)));
-        let mut server = Loop::new(app, 16, helpers).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
-        server.epoll.add(listener.as_fd(), sys::READABLE, TOKEN_LISTENER).unwrap();
         let addr = listener.local_addr().unwrap();
+        // Blocks SIGTERM for this test thread only; no signal is sent here.
+        let signals = sys::watch_signals(&[sys::SIGTERM]).unwrap();
+        let mut server = Loop::new(listener, signals, app, 16, helpers).unwrap();
 
         for (name, request) in [
             ("loop-state-200", &b"GET /api/state HTTP/1.1\r\nHost: x\r\n\r\n"[..]),
@@ -663,9 +778,9 @@ mod tests {
                 let before = snapshot();
                 // The connection is in the listen queue, so the first turn returns at once. If
                 // the request was not there yet at accept, later turns read it.
-                server.turn(&listener).unwrap();
+                server.turn().unwrap();
                 while server.conns.len() > 0 {
-                    server.turn(&listener).unwrap();
+                    server.turn().unwrap();
                 }
                 let after = snapshot();
                 counts = (after.0 - before.0, after.1 - before.1);
