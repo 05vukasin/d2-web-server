@@ -9,7 +9,8 @@ dates and the on-disk formats are all in `src/`.
 
 The goal beyond the assignment is to serve as many visitors as possible with as little memory,
 CPU and bandwidth as possible, and to prove each claim with a measurement. See
-[docs/BASELINE.md](docs/BASELINE.md) for where it stands and [docs/PLANNING.md](docs/PLANNING.md)
+[docs/BASELINE.md](docs/BASELINE.md) for where it stands, [docs/COST_MODEL.md](docs/COST_MODEL.md) for what one
+visitor costs and which resource runs out first, and [docs/PLANNING.md](docs/PLANNING.md)
 for where it is going.
 
 All data in this repository is synthetic. This is a school project, not an official registration.
@@ -71,6 +72,7 @@ python3 test/fill.py empty    # cancel what the script registered
 | `static/index.html` | the whole front end: one document, no framework, no web fonts |
 | `test/e2e.py` | end-to-end test of the API against the real binary |
 | `test/fill.py`, `test/gen_citizens.py` | fill the races; generate the 8-million-citizen test database |
+| `docs/COST_MODEL.md`, `scripts/capacity.py`, `scripts/bounds.py` | the cost of one visitor, the capacity it leaves per resource, and the bound for each (inputs in `docs/cost_inputs.tsv`) |
 | `scripts/dev.sh` | the only way to build and test (one build at a time, shared target directory) |
 
 ## API

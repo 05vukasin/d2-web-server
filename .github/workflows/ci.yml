@@ -41,6 +41,9 @@ jobs:
       # No benchmarks here: timings on shared runners are noise.
       - name: Build, unit tests, end-to-end test
         run: ./scripts/dev.sh check
+      # The cost model's formulas against the values computed when it was written (docs/COST_MODEL.md).
+      - name: Capacity model self-test
+        run: python3 scripts/capacity.py --selftest
       - name: Size report
         run: |
           {
