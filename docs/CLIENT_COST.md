@@ -491,3 +491,23 @@ All other keys are unchanged. No tab asks more than before: one in constant use 
 every other far less. `./scripts/dev.sh size`: the gzip page 17360 to 17648 B (+288), the plain
 page 46995 to 47685 B (+690).
 `front sync` passes every step of both pages.
+
+### The state inside the page (#71)
+
+The page carries the current state in `<script id="s0" type="text/plain">` (docs/PAGE.md), so the
+first load asks nothing but `GET /`, and a device that never registered no longer asks
+`/api/mine`. The four size keys grow by the state of the 46 registrations `cost` makes before it
+measures, since the slot is counted with the script text, plus the `mineHere` flag in
+`static/js/state.js`. Measured with `sizes` of `test/front.py` (the function `cost` uses) on the
+same filled server, without a browser; the browser keys were not measured again for this change:
+
+| Key | before | after |
+|---|---:|---:|
+| `page_bytes` | 47685 | 48779 |
+| `page_bytes_gz` | 17738 | 18339 |
+| `script_bytes` | 32430 | 33480 |
+| `script_bytes_gz` | 13217 | 13787 |
+
+`front sync` has one more step: page A is loaded with its slot emptied by the proxy and must fall
+back to one `GET /s` (the Referer check moved there); page B is loaded as the server sends it, and
+its first load must be the one request `GET /` with no state question.

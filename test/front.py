@@ -49,7 +49,7 @@ RUNS = 3  # loads per viewport; every key that does not end in _ms must repeat e
 # measured last (docs/CLIENT_COST.md, "Changes"). A change that improves a number
 # tightens its limit in the same pull request, so the improvement cannot be lost by accident.
 BUDGET = {
-    "page_bytes": 47685, "page_bytes_gz": 17738, "script_bytes": 32430, "script_bytes_gz": 13217,
+    "page_bytes": 48779, "page_bytes_gz": 18339, "script_bytes": 33480, "script_bytes_gz": 13787,
     "style_bytes": 10814, "style_bytes_gz": 3414,
     "nodes": 358, "svg_nodes": 75, "anims": 14, "raf_s": 0, "timer_s": 8, "put_s": 8, "put_s_covered": 0,
     "inner_load": 26846, "inner_click": 0, "inner_key": 0, "inner_dialog": 23739,
@@ -202,15 +202,24 @@ class Proxy:
         keep = ("Content-Type", "Set-Cookie", "ETag", "Cache-Control", "Content-Disposition")
         headers = [(k, v) for k, v in r.getheaders() if k.title() in [x.title() for x in keep]]  # drops CSP too
         if r.status == 200 and path == "/":
+            q = urllib.parse.parse_qs(query)
+            own = q.get("own") == ["1"] or q.get("scene", [""])[0] in ("own", "qr")
+            if q.get("bare") == ["1"]:
+                # An empty state slot, as the server sends it when the state may not be embedded
+                # (#71): the page must fall back to GET /s.
+                data = re.sub(rb'(<script id="s0" type="text/plain">)[^<]*(</script>)', rb"\1\2", data, count=1)
             i = data.find(b"<script")
             head, tail = self.inject
+            if own:
+                # The page asks /api/mine only on a device that registered (static/js/state.js,
+                # hasMine); this one holds a cookie it got from the proxy, so it gets the flag too.
+                head = "try{localStorage.setItem('mine','1')}catch{}\n" + head
             data = data[:i] + b"<script>" + head.encode() + b"</script>" + data[i:] + b"<script>" + tail.encode() + b"</script>"
-            q = urllib.parse.parse_qs(query)
             if q.get("old") == ["1"] or q.get("scene") == ["old"]:
                 # Imitates a browser that does not know light-dark(): an unknown function makes
                 # every declaration that uses it invalid, and the @supports test false.
                 data = data.replace(b"light-dark(", b"light-dork(")
-            if q.get("own") == ["1"] or q.get("scene", [""])[0] in ("own", "qr"):
+            if own:
                 headers.append(("Set-Cookie", self.cookie + "; SameSite=Strict; Path=/api/mine"))
         self.answer(h, r.status, headers, data)
 
@@ -393,14 +402,16 @@ def page_constants(srv):
 def sync(proxy, srv):
     """Two pages, one after the other, both 390x844.
 
-    A: the copy of the state. The page (owning registration 46 through its cookie) stays open while
+    A: the copy of the state. The page is loaded with its state slot emptied by the proxy, so it
+    must fall back to GET /s (#71). It (owning registration 46 through its cookie) stays open while
     the server changes. After every step the page asks (its own `ask`, called now) and reports what
     it shows; that must equal GET /api/state. The waits are longer than the 5 s the browser may keep
     an answer of /s/<N> (Cache-Control: max-age=5), so every question reaches the server, except
     after the page's own cancel, which must go past the cache by itself. The last step answers
     with a format the page does not know: it must say so and never ask again.
 
-    B: when the page asks (docs/STATE-PROTOCOL.md, "When the page asks"), on the simulated clock
+    B: loaded with the state in the page, as the server sends it: GET / must be the only request
+    of the first load. Then when the page asks (docs/STATE-PROTOCOL.md, "When the page asks"), on the simulated clock
     of test/front_sync.js: every transition of the schedule, checked from the timers the page
     plans and the questions it asks. Returns the failures."""
     with open(ROOT / "data" / "citizens.csv", encoding="utf-8") as f:
@@ -477,8 +488,18 @@ def sync(proxy, srv):
         return None
 
     # (name, server change before the actions, actions, check of the report after them)
+    def fallback(r):
+        """The slot was emptied by the proxy (`bare=1`): one GET /s, without Referer."""
+        a = r["asks"]
+        if [x["url"] for x in a] != ["/s"]:
+            return f'expected one GET /s, got {[x["url"] for x in a]}'
+        if a[0]["referrer"] != "":
+            return f'the question sends a Referer (referrer {a[0]["referrer"]!r})'
+        return None
+
     steps_a = [
-        ("first load", None, [], same),
+        ("first load with an empty state slot: the page falls back to one GET /s without Referer", None, [], fallback),
+        ("first load: the page shows the server's state", None, [], same),
         ("a guest registers", lambda: register(46, "10"), poll, same),
         ("an account is opened (nothing public)", sign_up, poll, same),
         ("a VIP registration", vip, poll, same),
@@ -514,13 +535,16 @@ def sync(proxy, srv):
             return f'the question used cache {mine[0]["cache"]!r}, expected {cache!r}'
         return None
 
+    loaded = [0]  # where proxy.log stood when page B was opened
+
     def first(r):
-        a = r["asks"]
-        if [x["url"] for x in a] != ["/s"]:
-            return f'expected one GET /s, got {[x["url"] for x in a]}'
-        if a[0]["referrer"] != "":
-            return f'the question sends a Referer (referrer {a[0]["referrer"]!r})'
-        return pending(r, BASE)
+        """The state came inside the page (#71): no question, and no request at all but GET /."""
+        if r["asks"]:
+            return f'expected no state request, got {[x["url"] for x in r["asks"]]}'
+        sent = [p for _, p, _, _ in proxy.log[loaded[0]:]]
+        if sent != ["/"]:
+            return f'expected the one request GET /, the browser sent {sent}'
+        return same(r) or pending(r, BASE)
 
     times = []
 
@@ -603,7 +627,8 @@ def sync(proxy, srv):
 
     later = ["advance", FRESH + 1]
     steps_b = [
-        ("first load: GET /s without Referer, the first question 0.5 to 1.5 x BASE later", None, [], first),
+        ("first load with the state in the page: one request (GET /) and no state question; "
+         "the first question 0.5 to 1.5 x BASE later", None, [], first),
         ("a page left alone: 8 questions, every wait twice the last, up to CAP", None, [["until", 8]], backoff),
         ("a change: the wait is BASE again", lambda: register(84, "10"), [["sleep", 5500], ["until", 1]], changed),
         ("a message with the header alone counts as nothing new", lambda: sign_up(85),
@@ -658,9 +683,10 @@ def sync(proxy, srv):
     proxy.inject = (SYNC_HEAD, SYNC_TAIL)
     print("A: the copy of the state")
     proxy.on_sync = runner(steps_a)
-    chromium_cost(proxy, f"http://127.0.0.1:{proxy.port}/?own=1", "390x844", limit=150)
+    chromium_cost(proxy, f"http://127.0.0.1:{proxy.port}/?own=1&bare=1", "390x844", limit=150)
     print(f"B: when the page asks (BASE {BASE / 1000:g} s, CAP {CAP / 1000:g} s, FRESH {FRESH / 1000:g} s, simulated clock)")
     proxy.on_sync = runner(steps_b)
+    loaded[0] = len(proxy.log)
     chromium_cost(proxy, f"http://127.0.0.1:{proxy.port}/#sim", "390x844", limit=150)
     if times:
         print("  the first 8 questions of a page left alone, seconds after loading: "

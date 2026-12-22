@@ -23,6 +23,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
+import zlib
 from pathlib import Path
 
 import gen_citizens
@@ -312,10 +313,64 @@ def same_runners(srv):
     return ok, (copy, s)
 
 
+# The page with the current state in its slot (#71, docs/PAGE.md). EMPTY_PAGE is the page with an
+# empty slot, as `server --page` prints it; main() fills it in.
+SLOT = b'<script id="s0" type="text/plain">'
+EMPTY_PAGE = b""
+BROWSER_ENCODING = "gzip, deflate, br, zstd"
+
+
+def gunzip_all(gz):
+    """The same gzip body through four decoders that share no code with the server: Python's gzip
+    and zlib modules, and the system's `gzip -t` and `zcat` (skipped when gzip is not installed).
+    Returns {decoder: decoded bytes or the error}; `gzip -t` gives b"ok" when the stream is valid.
+    zlib must also end exactly at the end of the body: one member, nothing after its trailer."""
+    out = {}
+    try:
+        out["gzip"] = gzip.decompress(gz)  # also checks the CRC-32 and the length
+    except (OSError, EOFError) as e:
+        out["gzip"] = e
+    d = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    try:
+        data = d.decompress(gz)
+        out["zlib"] = data if d.eof and not d.unused_data else f"eof={d.eof}, {len(d.unused_data)} B after the end"
+    except zlib.error as e:
+        out["zlib"] = e
+    if shutil.which("gzip") and shutil.which("zcat"):
+        t = subprocess.run(["gzip", "-t"], input=gz, capture_output=True)
+        out["gzip -t"] = b"ok" if t.returncode == 0 else t.stderr
+        out["zcat"] = subprocess.run(["zcat"], input=gz, capture_output=True).stdout
+    return out
+
+
+def page_carries_state(srv, moment):
+    """GET / (plain and gzip) against GET /s at this moment: the plain page is exactly the page of
+    `--page` with the body of /s in its slot (or an empty slot when the state holds a `<`), and
+    the gzip page decodes to that same plain page in every decoder. Returns the plain headers."""
+    status, h, plain = srv.request("GET", "/")
+    gz_status, gz_h, gz = srv.request("GET", "/", headers={"Accept-Encoding": BROWSER_ENCODING})
+    state = raw_answer(srv.port, "/s").split(b"\r\n\r\n", 1)[1]
+    embedded = state if b"<" not in state else b""
+    expected = EMPTY_PAGE.replace(SLOT + b"</script>", SLOT + embedded + b"</script>", 1)
+    check(f"the page carries the current state ({moment})",
+          status == 200 and plain == expected and (embedded == b"" or SLOT + state + b"</script>" in plain),
+          (status, len(plain), len(expected), state[:60]))
+    decoded = gunzip_all(gz)
+    check(f"gzip page decodes to the plain page ({moment}: {', '.join(decoded)})",
+          gz_status == 200 and gz_h.get("content-encoding") == "gzip"
+          and all(v == plain for k, v in decoded.items() if k != "gzip -t") and decoded.get("gzip -t", b"ok") == b"ok",
+          {k: (v if isinstance(v, (str, Exception)) else len(v)) for k, v in decoded.items()})
+    check(f"gzip and plain page carry the same ETag ({moment})",
+          h.get("etag") == gz_h.get("etag") and h.get("etag", "").startswith('W/"'), (h.get("etag"), gz_h.get("etag")))
+    return h
+
+
 def main():
+    global EMPTY_PAGE
     binary = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / ".bin" / "server").resolve()
     if not binary.exists():
         sys.exit(f"{binary} does not exist. Run ./scripts/dev.sh e2e, which builds it first.")
+    EMPTY_PAGE = subprocess.run([str(binary), "--page"], capture_output=True, check=True).stdout
     data = Path(tempfile.mkdtemp(prefix="marathon-e2e-"))
     shutil.copy(ROOT / "data" / "citizens.csv", data / "citizens.csv")
     srv = Server(binary, data)
@@ -331,6 +386,7 @@ def main():
     import durability
     durability.run(binary)
     big_file(binary)
+    section_page_state(binary)
     print(f"\n{'ALL PASSED' if not failures else 'FAILED: ' + ', '.join(failures)}")
     sys.exit(1 if failures else 0)
 
@@ -354,6 +410,9 @@ def run(srv):
     # The page reads the public state in the line format (#39): GET /s, then GET /s/<version>.
     check("the page does not request /api/state", b"/api/state" not in body and b"'/s/'" in body)
     check("the page has an ETag", "etag" in h, h)
+    page_etag0 = page_carries_state(srv, "no registrations").get("etag")
+    check("the page ETag is unchanged when nothing changed",
+          page_etag0 == h.get("etag") == srv.request("GET", "/")[1].get("etag"), (page_etag0, h.get("etag")))
     status, _, _ = srv.request("GET", "/", headers={"If-None-Match": h.get("etag", "")})
     check("GET / with its ETag answers 304", status == 304, status)
     # http.client sends `Accept-Encoding: identity`, so everything above got the plain page.
@@ -496,6 +555,15 @@ def run(srv):
     reg = d.get("registration", {})
     check("registration succeeds (name case and spacing do not matter)", status == 201 and reg.get("num") == 101, (status, d))
     check("runner born 1990 pays the fee", reg.get("fee") is True, reg)
+    page_etag1 = page_carries_state(srv, "after one registration").get("etag")
+    check("the page ETag changes when the state changes", page_etag1 != page_etag0, (page_etag0, page_etag1))
+    # Revalidation (docs/PAGE.md): a copy taken before the change is no longer current, so its tag
+    # gets the whole new page; the current tag still gets the 113-byte 304.
+    old_copy = srv.request("GET", "/", headers={"If-None-Match": page_etag0})
+    new_copy = srv.request("GET", "/", headers={"If-None-Match": page_etag1})
+    check("an ETag from before the change gets the whole new page, the current one a 304",
+          old_copy[0] == 200 and old_copy[1].get("etag") == page_etag1 and new_copy[0] == 304,
+          (old_copy[0], old_copy[1].get("etag"), new_copy[0]))
     check("status is open", reg.get("status") == "open", reg)
     check("receipt lists the required fields", all(x in d.get("receipt", "") for x in ["Startni broj", "101", "Petrović", ANA["jmbg"], ANA["email"], "17.04.2027. 09:00", "Startnina"]), d.get("receipt"))
     ana_cookie, ana_code = cookie_of(h), d.get("code", "")
@@ -600,6 +668,7 @@ def run(srv):
     v_cancelled = state_copy(srv)["version"]
     check("a cancellation is a remove record",
           (status, body) == (200, f"10{v_cancelled}\n-101\n-102\n".encode()), (status, body))
+    page_carries_state(srv, "after a cancellation")
 
     print("persistence")
     srv.stop()
@@ -764,6 +833,58 @@ def big_file(binary):
         check("a citizens.bin of another format version stops the server", ok, detail)
     finally:
         shutil.rmtree(folder, ignore_errors=True)
+
+
+def section_page_state(binary):
+    """The page with the state inside it at the two corners the main run does not reach: every
+    place taken, and names made of every character the state format can carry, one of them with
+    a `<`, which must leave the slot empty (the page then fetches GET /s). A server of its own,
+    with a citizens.csv of two invented people; the full state comes from scripts/harness.py."""
+    print("the page carries the state")
+    # Every printable ASCII character except the comma, which separates the fields of
+    # citizens.csv, and `<`; then letters of two and three bytes in UTF-8.
+    every = "".join(chr(c) for c in range(0x21, 0x7f) if chr(c) not in ",<")
+    people = [("0101990715557", "Ana", every + "ćčšđžĆČŠĐŽ€"), ("1503950712045", "Petar", "Si<mić")]
+    folder = Path(tempfile.mkdtemp(prefix="marathon-e2e-page-"))
+    srv = None
+    try:
+        (folder / "citizens.csv").write_text("jmbg,first_name,last_name\n"
+                                             + "".join(f"{j},{f},{l}\n" for j, f, l in people), encoding="utf-8")
+        srv = Server(binary, folder)
+        srv.start()
+        cookies = []
+        for jmbg, first, last in people:
+            status, h, d = srv.json("POST", "/api/register", {"name": f"{first} {last}", "jmbg": jmbg,
+                                                              "email": "x@example.rs", "race": "21", "shirt": "M"})
+            check(f"{first} registers", status == 201, (status, d))
+            cookies.append(cookie_of(h))
+            state = raw_answer(srv.port, "/s").split(b"\r\n\r\n", 1)[1]
+            if first == "Ana":
+                check("a name with every character the format carries is in /s as it is",
+                      f"{first} {last}".encode() in state, state)
+                page_carries_state(srv, "a name with every printable character but `<`")
+        _, _, plain = srv.request("GET", "/")
+        check("a `<` in the state leaves the slot empty", plain == EMPTY_PAGE and b"Si<mi" in state, len(plain))
+        page_carries_state(srv, "a name with `<`: empty slot")
+        status, _, _ = srv.json("POST", "/api/mine/cancel", {"num": 102}, headers={"Cookie": cookies[1]})
+        check("the runner with `<` cancels", status == 200, status)
+        page_carries_state(srv, "the `<` cancelled: the state is embedded again")
+    finally:
+        if srv:
+            srv.stop()
+        shutil.rmtree(folder, ignore_errors=True)
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import harness
+    data = harness.new_data_dir(journal=harness.full_journal(str(binary)))
+    srv = Server(binary, data)
+    srv.start()
+    try:
+        races = srv.json("GET", "/api/state")[2]["races"]
+        check("every regular place is taken", all(r["taken"] == r["capacity"] for r in races), races)
+        page_carries_state(srv, "every place taken")
+    finally:
+        srv.stop()
+        shutil.rmtree(data, ignore_errors=True)
 
 
 def section_lookup(srv):

@@ -15,9 +15,14 @@ script block. An include line is a line whose trimmed text is exactly
 
 where `PATH` is relative to `static/`. The build replaces the whole line, including its newline,
 by the lines of that file, after the rule below. Every other line goes through the same rule. The output is written to
-`$OUT_DIR/page.html`, inside the cargo target directory, so git never sees it. Next to it `build.rs` writes
-`page.html.gz` (`gzip -9 -n`), which the server sends to browsers that accept gzip; without the
-`gzip` tool, or with `PAGE_GZIP=off`, that file is empty and only the plain page is served.
+`$OUT_DIR/page.html`, inside the cargo target directory, so git never sees it. The page has one
+slot for the current state, `<script id="s0" type="text/plain"></script>` right after the charset
+declaration, which must occur exactly once (the build fails otherwise). The server fills it with the
+state each time the state changes (docs/PAGE.md). Next to `page.html`, `build.rs` writes
+`page_tail.deflate`: everything after the slot's opening tag compressed with `gzip -9 -n`, as raw
+deflate data, which the server joins behind the state to make the gzip page for browsers that
+accept it; without the `gzip` tool, or with `PAGE_GZIP=off`, that file is empty and only the plain
+page is served.
 
 Every module ends with a newline. Keep files in LF, not CRLF: the joined page is compared byte for
 byte (`./.bin/server --page | sha256sum`).
@@ -70,7 +75,7 @@ starts or ends with white space.
 | `clock.js` | banner "one clock" | `BEAT`, `beats`, `t`, `timer`, `inView`, `calm`, `still`, `beat`, `sync` (which also calls `wake`, state.js) and its listeners |
 | `logo.js` | banner "logo" | `word`, `logo`, `lit`, `spark` and its beat function |
 | `races.js` | banner "races as coins" | `races`, `disc`, `COIN`, `makeCoin`, `drawRing`, `free`, `vfree`, `sum`, `closed`, `coins`, `twinkle` (a beat function), `tokens`, `info`, `sel`, `days`, `drawTop`, `burst`, the click handler on the coins |
-| `state.js` | banner "participants" | `people`, `ver`, `cfg`, `fin`, `entries`, `skew`, `hasMine`, `apply`, `ask`, `post`, and when to ask: `BASE`, `CAP`, `FRESH`, `wait`, `poll`, `due`, `asked`, `later`, `plan`, `wake`, `here` |
+| `state.js` | banner "participants" | `people`, `ver`, `cfg`, `fin`, `entries`, `skew`, `mineHere`, `hasMine`, `apply`, `ask`, `post`, and when to ask: `BASE`, `CAP`, `FRESH`, `wait`, `poll`, `due`, `asked`, `later`, `plan`, `wake`, `here` |
 | `text.js` | the comment that starts `/* "2027-04-17T09:00" ->` | `DAYS`, `when`, `ERR`, `errText`, `norm`, `esc` |
 | `list.js` | `const list=$('people'),q=$('q');` | `list`, `q`, `fresh`, `rows`, `none`, `show`, `X`, the cancel click handler |
 | `form.js` | banner "popup form" | `dlg`, `form`, `done`, `qrv`, `pick`, `sizes`, `err`, `race`, `size`, `go`, `submit`, `mineList`, `setGo`, `drawPick`, `frame`, `views`, `openForm` |
@@ -112,21 +117,23 @@ bytes count exactly as a client receives them. It also checks that the gzip body
 plain body. Output today:
 
 ```
-binary                                                       573096
-GET /           gzip   empty  headers  206  body  13486  total  13692   budget  13706  ok
-GET /           plain  empty  headers  182  body  35456  total  35638   budget  35700  ok
-GET /           gzip   full   headers  206  body  13486  total  13692   budget  13706  ok
-GET /           plain  full   headers  182  body  35456  total  35638   budget  35700  ok
+binary                                                       708568
+GET /           gzip   empty  headers  197  body  17808  total  18005   budget  19897  ok
+GET /           plain  empty  headers  174  body  47849  total  48023   budget  49900  ok
+GET /           gzip   full   headers  197  body  19623  total  19820   budget  19897  ok
+GET /           plain  full   headers  174  body  49664  total  49838   budget  49900  ok
 GET /s                 full   headers   81  body   1879  total   1960
-first visit, full state: 2 requests, 16473 bytes
-first flight (10 x 1448 = 14480): page fits with 788 to spare
+first visit, full state: 1 requests, 19820 bytes
+first flight (10 x 1448 = 14480): page exceeded by 5340
 ```
 
 The line that matters is 14,480 B: ten segments of 1,448 B (RFC 6928's initial congestion window;
 1,448 B is the payload of an Ethernet segment with the TCP timestamp option). That is what a server
 may send on a fresh connection before the first acknowledgement comes back, so a page under it
-arrives one round trip after the handshake. Today the page is static, so empty and full give the
-same numbers; both are measured because a page that carries the state inside would not be.
+arrives one round trip after the handshake. The page carries the current state inside it (#71,
+docs/PAGE.md), so it is measured empty and full, and the ceilings are set from the full page.
+`GET /s` is printed for comparison: a first visit no longer needs it (one request), unless the
+state could not be embedded.
 
 Where the ceilings live, and the rules:
 

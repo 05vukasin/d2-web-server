@@ -9,9 +9,14 @@ let ver=-1,cfg=[],fin=false;
 const entries=new Map();
 /* Seconds the server's clock is moved by (FAKE_NOW, testing only); 0 on the real clock. */
 let skew=0;
+/* Does this device hold registrations of its own (a cookie for /api/mine)? Only when it has made
+   one here: localStorage says '1', or this tab registered (kept in memory too, for browsers that
+   block storage). A device that never registered never asks /api/mine, so a first visit is one
+   request (#71). */
+let mineHere=false;
 const hasMine={
-  get(){try{return localStorage.getItem('mine')!=='0'}catch{return true}},
-  set(v){try{localStorage.setItem('mine',v?'1':'0')}catch{}}
+  get(){if(mineHere)return true;try{return localStorage.getItem('mine')==='1'}catch{return false}},
+  set(v){mineHere=v;try{localStorage.setItem('mine',v?'1':'0')}catch{}}
 };
 /* Applies one message to the copy. Returns true if it reset the copy or touched a runner, false
    for "nothing new" (an empty body, or a header alone), null for a format this page does not know.
@@ -39,7 +44,7 @@ function apply(t){
   return hit>0;
 }
 /* Asks for what changed and redraws if something did. Own registrations are fetched only if this
-   device has some (or we do not know yet), and only after a change. `again`: right after the
+   device has some (hasMine), and only after a change. `again`: right after the
    visitor's own action (register, cancel, log in or out). Then the question goes past the browser's
    cache, which may hold a 5 s old "nothing new", and the page redraws and refetches its own
    registrations even if nothing public changed. Every answer plans the next question (plan).
@@ -51,7 +56,8 @@ async function ask(again){
   asked=Date.now();later(CAP);
   try{
     const v=ver,e=$('s0'),get=u=>fetch(u,{referrer:'',cache:again?'no-cache':'default'}).then(r=>{if(!r.ok)throw r;return r.text()});
-    /* The state embedded in the page (#71), when there is one, else GET /s. */
+    /* The first answer is the state embedded in the page (#71, docs/PAGE.md) when the slot has
+       text, else GET /s. */
     const t=v<0?e&&e.textContent||await get('/s'):await get('/s/'+v);
     /* Two questions can be under way at once (the timer and a registration). An answer of changes
        fits only the version it was asked from: if the other one moved the copy meanwhile, drop it. */
