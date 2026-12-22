@@ -124,6 +124,11 @@ impl App {
             return Err(Rejection(409, "closed"));
         }
 
+        // The random secrets are made before the lock, so a failure here cannot happen while it is held.
+        let (Ok(token), Ok(pay_ref)) = (crypto::random_hex(16), crypto::random_hex(4)) else {
+            return Err(Rejection(500, "storage"));
+        };
+
         // 2) One lock covers both the check and the write, so two clients
         //    can never take the same last place.
         let mut state = self.state.write().unwrap();
@@ -134,7 +139,6 @@ impl App {
             return Err(Rejection(409, "day_taken"));
         }
 
-        let token = crypto::random_hex(16);
         let reg = Registration {
             num: state.next_number(new.race),
             race: new.race,
@@ -145,7 +149,7 @@ impl App {
             email: email.to_string(),
             created: now,
             token_hash: crypto::sha256_hex(token.as_bytes()),
-            pay_ref: crypto::random_hex(4).to_uppercase(),
+            pay_ref: pay_ref.to_uppercase(),
         };
 
         if self.log(&reg.to_journal()).is_err() {

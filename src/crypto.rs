@@ -1,20 +1,38 @@
 //! Random bytes from the kernel, SHA-256, HMAC-SHA256 and PBKDF2, without external libraries.
 
 use std::fs::File;
-use std::io::Read;
+use std::io::{self, Read};
+use std::sync::OnceLock;
+
+/// `/dev/urandom`, opened once at start-up by `init`. Opening it on every call would need a free
+/// file descriptor at that moment, and a server flooded with idle connections has none; the
+/// registration would then fail although nothing is wrong with it.
+static URANDOM: OnceLock<File> = OnceLock::new();
+
+/// Opens `/dev/urandom`. `main` calls this before anything else, so a machine without it fails
+/// at start-up with a clear message instead of at the first registration.
+pub fn init() -> io::Result<()> {
+    let file = File::open("/dev/urandom")?;
+    // A second call keeps the first file; the extra one is closed when `file` is dropped here.
+    let _ = URANDOM.set(file);
+    Ok(())
+}
 
 /// `n` cryptographically random bytes, read from the kernel.
-pub fn random_bytes(n: usize) -> Vec<u8> {
+pub fn random_bytes(n: usize) -> io::Result<Vec<u8>> {
+    let Some(file) = URANDOM.get() else {
+        return Err(io::Error::other("crypto::init was not called"));
+    };
     let mut buf = vec![0u8; n];
-    File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut buf))
-        .expect("/dev/urandom is not available");
-    buf
+    // `Read` is implemented for `&File`, so every thread can read through a shared reference.
+    // Reads from /dev/urandom have no file position, so the threads do not disturb each other.
+    (&*file).read_exact(&mut buf)?;
+    Ok(buf)
 }
 
 /// `n` cryptographically random bytes as a hex string (2n characters).
-pub fn random_hex(n: usize) -> String {
-    hex(&random_bytes(n))
+pub fn random_hex(n: usize) -> io::Result<String> {
+    Ok(hex(&random_bytes(n)?))
 }
 
 pub fn hex(bytes: &[u8]) -> String {
@@ -227,6 +245,18 @@ mod tests {
             hex(&pbkdf2_sha256(&[b'a'; 65], &salt, 3)),
             "7aaa1dd92e5fc6254f1c77b7aa7c0cb8e7a4d073fc662914f0b3422d779215ab"
         );
+    }
+
+    #[test]
+    fn random_hex_has_the_right_length_and_changes() {
+        init().unwrap(); // every Linux machine has /dev/urandom
+        let a = random_hex(16).unwrap();
+        let b = random_hex(16).unwrap();
+        assert_eq!(a.len(), 32);
+        assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
+        // Two equal draws of 128 random bits would mean the bytes are not random.
+        assert_ne!(a, b);
+        assert_eq!(random_hex(4).unwrap().len(), 8);
     }
 
     #[test]

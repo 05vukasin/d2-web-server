@@ -220,7 +220,8 @@ mod tests {
     #[test]
     #[ignore]
     fn hash_speed() {
-        let salt = crypto::hex(&crypto::random_bytes(16));
+        crypto::init().unwrap(); // every Linux machine has /dev/urandom
+        let salt = crypto::hex(&crypto::random_bytes(16).unwrap());
         let start = std::time::Instant::now();
         let hash = hash_password("correct horse", &salt, PBKDF2_ROUNDS);
         println!("one hash with {} rounds: {:?}", PBKDF2_ROUNDS, start.elapsed());

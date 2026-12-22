@@ -71,6 +71,12 @@ fn main() -> std::io::Result<()> {
         eprintln!("WARNING: FAKE_NOW is set, the clock is shifted by {} seconds (testing only)", date::shift());
     }
 
+    // Open /dev/urandom once, now, so that tokens never need a free file descriptor later.
+    if let Err(e) = crypto::init() {
+        eprintln!("cannot open /dev/urandom: {}", e);
+        return Err(e);
+    }
+
     // Load the citizens database and replay every registration stored on disk.
     let app = Arc::new(App::open(&data)?);
 
@@ -88,7 +94,13 @@ fn main() -> std::io::Result<()> {
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => pool.execute(stream),
-            Err(e) => eprintln!("accept: {}", e),
+            Err(e) => {
+                // Usually EMFILE: every file descriptor is in use. The connection stays in the
+                // kernel's queue, so trying again at once fails again and only burns the CPU.
+                // A short pause lets workers finish and free descriptors.
+                eprintln!("accept: {}", e);
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
         }
     }
     Ok(())
