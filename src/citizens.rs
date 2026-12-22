@@ -2,52 +2,86 @@
 //!
 //! Two sources:
 //! - `citizens.csv`: a small list of people added by hand, held entirely in memory
-//! - `citizens.bin`: millions of citizens at 5 bytes per person, read from disk on demand
+//! - `citizens.bin`: millions of citizens at 3 bytes per person, read from disk on demand
 //!
-//! Layout of `citizens.bin`:
-//!   header | name dictionaries | index by day of birth | records
-//! Records are grouped by day of birth, so the day is not stored in the record.
-//! One record is 37 bits in 5 bytes (big-endian, so that byte order equals key order):
-//!   region-70 (5 bits) | serial number BBB (10) | first name (9) | last name (13)
-//! The control digit is not stored because it can be computed.
+//! # Layout of `citizens.bin`, version 2 (`GRD2`)
+//!
+//! This comment is the reference for the format; `test/gen_citizens.py` writes it.
+//! Integers in the header and the index are little-endian. Records are big-endian, so that
+//! byte order equals numeric order.
+//!
+//! | Offset           | Size              | Field                                              |
+//! |------------------|-------------------|----------------------------------------------------|
+//! | 0                | 3                 | magic: the ASCII letters `GRD` (what kind of file) |
+//! | 3                | 1                 | version: the ASCII digit `2` (which layout)        |
+//! | 4                | 4                 | `base_day`, signed: days from 1970-01-01 to the first day in the file (-2922 for 1962-01-01) |
+//! | 8                | 4                 | `n_days`                                           |
+//! | 12               | 4                 | `n_people`                                         |
+//! | 16               | 2                 | `n_male`: number of male first names               |
+//! | 18               | 2                 | `n_female`                                         |
+//! | 20               | 2                 | `n_last`                                           |
+//! | 22               | 1                 | `n_regions`                                        |
+//! | 23               | 1                 | reserved, 0                                        |
+//! | 24               | 4                 | `names_len`: size of the name table in bytes       |
+//! | 28               | `n_regions`       | the region codes that occur, ascending, one byte each (71, 72, ... 96) |
+//! | 28 + `n_regions` | `names_len`       | name table: every name in UTF-8 followed by a line feed; male first names, then female ones, then last names |
+//! | `index_at`       | 4 * (`n_days`+1)  | index: entry `d` is the offset of day `d`'s block from `blocks_at`; the last entry is the total size of all blocks |
+//! | `blocks_at`      |                   | one block per day                                  |
+//!
+//! `index_at = 28 + n_regions + names_len`, `blocks_at = index_at + 4 * (n_days + 1)`.
+//!
+//! A day block is `n_regions` count bytes (how many people were born that day in each region,
+//! in the order of the region list), then 3 bytes per person, ordered by region and, inside a
+//! region, by serial number.
+//!
+//! A record is the 24-bit number `serial << 14 | (first * n_last + last)`, most significant
+//! byte first. `serial` is the `BBB` of the JMBG (0 to 999, 10 bits). `first` indexes the male
+//! names when `serial < 500` and the female names otherwise. The two names are one number in
+//! mixed radix: `first * n_last + last` is below 105 * 144 = 15,120, which fits in 14 bits,
+//! whereas two separate bit fields would need 7 + 8 = 15.
+//!
+//! Not stored, because it can be derived: the day (it is the block), the region (it is the
+//! position, given the count bytes), the sex (it follows from the serial number) and the
+//! control digit (it is computed).
+//!
+//! Limits the generator asserts and the reader checks: `max(n_male, n_female) * n_last <=
+//! 16384`; at most 255 people per region per day; a day block is at most 4,096 bytes;
+//! `names_len <= 65535`.
+//!
+//! Only the region list and the name table stay in memory (3.6 KB for the real file). The
+//! index stays on disk: a lookup reads two neighbouring index entries, then one day block.
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 use crate::{date, jmbg};
 
-pub const MAGIC: &[u8; 4] = b"GRD1";
-pub const RECORD: usize = 5;
-
-/// The key within one day of birth: region and serial number.
-pub fn key(region: u32, serial: u32) -> u64 {
-    (((region - 70) << 10) | serial) as u64
-}
-
-#[allow(dead_code)] // the writer side lives in test/gen_citizens.py; kept here to document and test the format
-pub fn pack(key: u64, first: u64, last: u64) -> [u8; RECORD] {
-    let v = (key << 22) | (first << 13) | last;
-    let b = v.to_be_bytes();
-    [b[3], b[4], b[5], b[6], b[7]]
-}
-
-fn unpack(b: &[u8]) -> (u64, usize, usize) {
-    let v = u64::from_be_bytes([0, 0, 0, b[0], b[1], b[2], b[3], b[4]]);
-    (v >> 22, ((v >> 13) & 0x1FF) as usize, (v & 0x1FFF) as usize)
-}
+const MAGIC: &[u8; 3] = b"GRD";
+const VERSION: u8 = b'2';
+const HEADER: usize = 28;
+const RECORD: usize = 3;
+/// The largest day block the reader accepts. The generator never writes a larger one.
+const BLOCK_MAX: usize = 4096;
 
 struct Big {
     file: File,
     base_day: i64,
-    /// For every day: the index of its first record. The only part of the big file kept in RAM.
-    index: Vec<u32>,
-    male: Vec<String>,
-    female: Vec<String>,
-    last: Vec<String>,
-    records_at: u64,
+    n_days: usize,
+    n_people: usize,
+    /// Region code of every count byte in a day block.
+    regions: Vec<u8>,
+    /// The name table as stored: every name followed by '\n'.
+    names: String,
+    /// Where each name starts in `names`, plus one final entry equal to `names.len()`.
+    starts: Vec<u16>,
+    n_male: usize,
+    n_female: usize,
+    n_last: usize,
+    index_at: u64,
+    blocks_at: u64,
 }
 
 pub struct Citizens {
@@ -76,7 +110,7 @@ impl Citizens {
 
     /// (added by hand, in the big file)
     pub fn counts(&self) -> (usize, usize) {
-        (self.extra.len(), self.big.as_ref().map_or(0, |b| *b.index.last().unwrap_or(&0) as usize))
+        (self.extra.len(), self.big.as_ref().map_or(0, |b| b.n_people))
     }
 
     /// The small hand-made list wins over the big file.
@@ -89,88 +123,347 @@ impl Citizens {
 }
 
 impl Big {
+    /// Reads the header, the region list and the name table, and checks that the file is a
+    /// complete version-2 file. Any error here stops the server (see `Citizens::open`).
     fn open(file: File) -> io::Result<Big> {
-        let bad = |what: &str| io::Error::new(io::ErrorKind::InvalidData, format!("citizens.bin: {}", what));
-        let mut r = BufReader::new(&file);
-        let mut pos = 0u64;
-        let mut take = |n: usize| -> io::Result<Vec<u8>> {
-            let mut buf = vec![0; n];
-            r.read_exact(&mut buf)?;
-            pos += n as u64;
-            Ok(buf)
-        };
+        let damaged = |why: &str| bad(format!("damaged ({})", why));
 
-        if take(4)? != MAGIC {
-            return Err(bad("wrong format"));
+        // 1. The header.
+        let mut h = [0u8; HEADER];
+        file.read_exact_at(&mut h, 0).map_err(|_| damaged("shorter than its header"))?;
+        if &h[0..3] != MAGIC {
+            return Err(bad("not a citizens file".to_string()));
         }
-        let base_day = i32::from_le_bytes(take(4)?.try_into().unwrap()) as i64;
-        let n_days = u32::from_le_bytes(take(4)?.try_into().unwrap()) as usize;
-        let mut counts = [0usize; 3];
-        for c in &mut counts {
-            *c = u16::from_le_bytes(take(2)?.try_into().unwrap()) as usize;
+        if h[3] != VERSION {
+            return Err(bad(format!(
+                "format version {}, but this server reads version 2. Rebuild it with: python3 test/gen_citizens.py",
+                h[3].escape_ascii()
+            )));
         }
-        let mut lists: Vec<Vec<String>> = Vec::new();
-        for n in counts {
-            let mut names = Vec::with_capacity(n);
-            for _ in 0..n {
-                let len = take(1)?[0] as usize;
-                names.push(String::from_utf8(take(len)?).map_err(|_| bad("a name is not UTF-8"))?);
+        let u16_at = |i: usize| u16::from_le_bytes([h[i], h[i + 1]]) as usize;
+        let u32_at = |i: usize| u32::from_le_bytes([h[i], h[i + 1], h[i + 2], h[i + 3]]);
+        // base_day is negative for days before 1970: decode as i32, then widen.
+        let base_day = u32_at(4) as i32 as i64;
+        let n_days = u32_at(8) as usize;
+        let n_people = u32_at(12) as usize;
+        let (n_male, n_female, n_last) = (u16_at(16), u16_at(18), u16_at(20));
+        let n_regions = h[22] as usize;
+        let names_len = u32_at(24) as usize;
+        if n_last == 0 || n_male.max(n_female) * n_last > 1 << 14 {
+            return Err(damaged("too many names for 14 bits"));
+        }
+        if n_regions == 0 || names_len > 65535 {
+            return Err(damaged("header out of range"));
+        }
+
+        // 2. The region list and the name table, in one read.
+        let mut buf = vec![0u8; n_regions + names_len];
+        file.read_exact_at(&mut buf, HEADER as u64).map_err(|_| damaged("cut short"))?;
+        let names = String::from_utf8(buf.split_off(n_regions)).map_err(|_| damaged("a name is not UTF-8"))?;
+        let regions = buf;
+
+        // 3. Where every name starts. names_len <= 65535, so every start fits in a u16.
+        let mut starts = vec![0u16];
+        for (i, c) in names.bytes().enumerate() {
+            if c == b'\n' {
+                starts.push((i + 1) as u16);
             }
-            lists.push(names);
         }
-        let raw = take((n_days + 1) * 4)?;
-        let index = raw.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
-        let last = lists.pop().unwrap();
-        let female = lists.pop().unwrap();
-        let male = lists.pop().unwrap();
-        drop(r);
-        Ok(Big { file, base_day, index, male, female, last, records_at: pos })
+        if !names.ends_with('\n') || starts.len() != n_male + n_female + n_last + 1 {
+            return Err(damaged("wrong number of names"));
+        }
+
+        // 4. The file must end exactly where the index says the last block ends.
+        let index_at = (HEADER + n_regions + names_len) as u64;
+        let blocks_at = index_at + 4 * (n_days as u64 + 1);
+        let mut e = [0u8; 4];
+        file.read_exact_at(&mut e, index_at + 4 * n_days as u64).map_err(|_| damaged("cut short"))?;
+        if file.metadata()?.len() != blocks_at + u32::from_le_bytes(e) as u64 {
+            return Err(damaged("wrong size"));
+        }
+
+        Ok(Big {
+            file,
+            base_day,
+            n_days,
+            n_people,
+            regions,
+            names,
+            starts,
+            n_male,
+            n_female,
+            n_last,
+            index_at,
+            blocks_at,
+        })
     }
 
+    /// Name number `i`: male first names first, then female ones, then last names.
+    /// `i` is always checked against the counts by the caller, and `starts` was built from
+    /// `names` itself, so the slice is in range. Slicing just before a line feed is always a
+    /// character boundary: 0x0A never occurs inside a multi-byte UTF-8 character.
+    fn name(&self, i: usize) -> &str {
+        &self.names[self.starts[i] as usize..self.starts[i + 1] as usize - 1]
+    }
+
+    /// Two positional reads: two neighbouring index entries, then one day block into a buffer
+    /// on the stack. The only heap allocations are the two returned strings.
     fn lookup(&self, jmbg: &str) -> Option<(String, String)> {
-        let (y, m, d) = jmbg::birth_date(jmbg)?;
+        let (y, m, d) = jmbg::birth_date(jmbg)?; // also guarantees 13 ASCII digits
         let day = usize::try_from(date::days_from_civil(y, m, d) - self.base_day).ok()?;
-        if day + 1 >= self.index.len() {
+        if day >= self.n_days {
             return None;
         }
-        let region: u32 = jmbg[7..9].parse().ok()?;
-        let serial: u32 = jmbg[9..12].parse().ok()?;
-        if region < 70 {
-            return None;
+        let b = jmbg.as_bytes();
+        let region = (b[7] - b'0') * 10 + (b[8] - b'0');
+        let serial = (b[9] - b'0') as u32 * 100 + (b[10] - b'0') as u32 * 10 + (b[11] - b'0') as u32;
+        let slot = self.regions.iter().position(|&r| r == region)?;
+
+        // Read 1: where this day's block starts and ends.
+        let mut e = [0u8; 8];
+        if self.file.read_exact_at(&mut e, self.index_at + 4 * day as u64).is_err() {
+            return damaged_block();
         }
-        let want = key(region, serial);
+        let start = u32::from_le_bytes([e[0], e[1], e[2], e[3]]) as usize;
+        let end = u32::from_le_bytes([e[4], e[5], e[6], e[7]]) as usize;
+        let len = match end.checked_sub(start) {
+            Some(len) if len >= self.regions.len() && len <= BLOCK_MAX => len,
+            _ => return damaged_block(),
+        };
 
-        // One disk read: every record for that day (about 2 KB).
-        let (start, end) = (self.index[day] as usize, self.index[day + 1] as usize);
-        let mut bucket = vec![0u8; (end - start) * RECORD];
-        self.file.read_exact_at(&mut bucket, self.records_at + (start * RECORD) as u64).ok()?;
+        // Read 2: the whole block, into a buffer on the stack (fine for any thread stack of
+        // 64 KB or more).
+        let mut buf = [0u8; BLOCK_MAX];
+        let block = &mut buf[..len];
+        if self.file.read_exact_at(block, self.blocks_at + start as u64).is_err() {
+            return damaged_block();
+        }
 
-        // Binary search by key. Serial numbers below 500 are male, the rest female.
-        let (mut lo, mut hi) = (0, end - start);
-        while lo < hi {
-            let mid = (lo + hi) / 2;
-            let (k, first, last) = unpack(&bucket[mid * RECORD..]);
-            if k == want {
-                let firsts = if serial < 500 { &self.male } else { &self.female };
-                return Some((firsts.get(first)?.clone(), self.last.get(last)?.clone()));
+        // The count bytes say how many records to skip and how many belong to this region.
+        let before: usize = block[..slot].iter().map(|&c| c as usize).sum();
+        let n = block[slot] as usize;
+        let from = self.regions.len() + before * RECORD;
+        let records = match block.get(from..from + n * RECORD) {
+            Some(r) => r,
+            None => return damaged_block(), // the counts point past the end of the block
+        };
+
+        // A region holds 16 people a day on average: a linear scan with early exit is enough.
+        for r in records.chunks_exact(RECORD) {
+            let v = (r[0] as u32) << 16 | (r[1] as u32) << 8 | r[2] as u32;
+            if v >> 14 == serial {
+                let pair = (v & 0x3FFF) as usize;
+                let (first, last) = (pair / self.n_last, pair % self.n_last);
+                // Serial numbers below 500 are male, the rest female.
+                let first = if serial < 500 {
+                    if first >= self.n_male {
+                        return damaged_block();
+                    }
+                    first
+                } else {
+                    if first >= self.n_female {
+                        return damaged_block();
+                    }
+                    self.n_male + first
+                };
+                let last = self.n_male + self.n_female + last;
+                return Some((self.name(first).to_string(), self.name(last).to_string()));
             }
-            if k < want { lo = mid + 1 } else { hi = mid }
+            if v >> 14 > serial {
+                break; // records are sorted by serial number
+            }
         }
         None
     }
+}
+
+/// An error that stops the server, with a message that starts with the file name.
+fn bad(what: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, format!("citizens.bin: {}", what))
+}
+
+/// An inconsistent block found during a lookup is a miss, never a panic. The line says
+/// nothing about the person (privacy: no JMBG, no date).
+fn damaged_block() -> Option<(String, String)> {
+    eprintln!("citizens.bin: damaged block");
+    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// One record, as `test/gen_citizens.py` writes it.
+    fn pack(serial: u32, pair: u32) -> [u8; RECORD] {
+        let b = (serial << 14 | pair).to_be_bytes();
+        [b[1], b[2], b[3]]
+    }
+
+    /// A fresh folder for one test, removed by the test at its end.
+    fn folder(test: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("citizens-{}-{}", std::process::id(), test));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Writes a one-person citizens.csv and a two-day citizens.bin (see the table in issue #7).
+    fn tiny_file(dir: &Path) {
+        std::fs::write(dir.join("citizens.csv"), "jmbg,first_name,last_name\n0101990715557,Ana,Petrović\n").unwrap();
+        let regions = [71u8, 72];
+        let names = "Marko\nStefan\nAna\nŽivka\nJović\nČolić\nMitrović\n";
+        // pair = first * n_last + last, with n_last = 3.
+        let mut day0 = vec![2u8, 1]; // two people in region 71, one in 72
+        day0.extend(pack(10, 1 * 3 + 2)); // Stefan Mitrović
+        day0.extend(pack(555, 1 * 3 + 0)); // Živka Jović
+        day0.extend(pack(3, 0 * 3 + 1)); // Marko Čolić
+        let mut day1 = vec![0u8, 1];
+        day1.extend(pack(999, 1 * 3 + 2)); // Živka Mitrović
+        let mut f = b"GRD2".to_vec();
+        f.extend(7305i32.to_le_bytes()); // 1990-01-01
+        f.extend(2u32.to_le_bytes()); // n_days
+        f.extend(4u32.to_le_bytes()); // n_people
+        for n in [2u16, 2, 3] {
+            f.extend(n.to_le_bytes());
+        }
+        f.extend([regions.len() as u8, 0]);
+        f.extend((names.len() as u32).to_le_bytes());
+        f.extend(regions);
+        f.extend(names.as_bytes());
+        for at in [0, day0.len(), day0.len() + day1.len()] {
+            f.extend((at as u32).to_le_bytes());
+        }
+        f.extend(day0);
+        f.extend(day1);
+        std::fs::write(dir.join("citizens.bin"), f).unwrap();
+    }
+
+    fn names(first: &str, last: &str) -> Option<(String, String)> {
+        Some((first.to_string(), last.to_string()))
+    }
+
+    /// Opening must fail; returns the error text.
+    fn open_error(dir: &Path) -> String {
+        match Citizens::open(dir) {
+            Ok(_) => panic!("opened a bad file"),
+            Err(e) => e.to_string(),
+        }
+    }
+
     #[test]
-    fn packing_round_trip() {
-        let k = key(71, 4);
-        assert_eq!(unpack(&pack(k, 300, 5000)), (k, 300, 5000));
-        // Byte order follows key order.
-        assert!(pack(key(71, 4), 511, 8191) < pack(key(71, 5), 0, 0));
-        assert!(pack(key(71, 999), 0, 0) < pack(key(72, 0), 0, 0));
+    fn record_round_trip() {
+        assert_eq!(pack(4, 300), [0x01, 0x01, 0x2C]);
+        assert_eq!(pack(999, 104 * 144 + 143), [0xF9, 0xFB, 0x0F]);
+        // Byte order follows serial order.
+        assert!(pack(4, 0x3FFF) < pack(5, 0));
+        assert!(pack(499, 0x3FFF) < pack(500, 0));
+    }
+
+    #[test]
+    fn finds_everyone_in_a_tiny_file() {
+        let dir = folder("finds");
+        tiny_file(&dir);
+        let c = Citizens::open(&dir).unwrap();
+        assert_eq!(c.counts(), (1, 4));
+        assert_eq!(c.lookup("0101990710105"), names("Stefan", "Mitrović"));
+        assert_eq!(c.lookup("0101990720038"), names("Marko", "Čolić"));
+        assert_eq!(c.lookup("0201990729994"), names("Živka", "Mitrović"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn misses_are_none() {
+        let dir = folder("misses");
+        tiny_file(&dir);
+        let c = Citizens::open(&dir).unwrap();
+        let present = ["0101990710105", "0101990715557", "0101990720038", "0201990729994"];
+        for dm in ["0101", "0201"] {
+            for region in 70..=73 {
+                for serial in 0..1000 {
+                    let base = format!("{}990{}{:03}", dm, region, serial);
+                    let digits: Vec<u32> = base.bytes().map(|c| (c - b'0') as u32).collect();
+                    let j = format!("{}{}", base, jmbg::control_digit(&digits));
+                    if !present.contains(&j.as_str()) {
+                        assert_eq!(c.lookup(&j), None, "{}", j);
+                    }
+                }
+            }
+        }
+        assert_eq!(c.lookup("0301990710104"), None); // the day after the last one
+        assert_eq!(c.lookup("3112989710102"), None); // the day before the first one
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn csv_wins_over_the_big_file() {
+        let dir = folder("csv_wins");
+        tiny_file(&dir);
+        let c = Citizens::open(&dir).unwrap();
+        assert_eq!(c.lookup("0101990715557"), names("Ana", "Petrović"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn works_without_the_big_file() {
+        let dir = folder("no_big");
+        tiny_file(&dir);
+        std::fs::remove_file(dir.join("citizens.bin")).unwrap();
+        let c = Citizens::open(&dir).unwrap();
+        assert_eq!(c.counts(), (1, 0));
+        assert_eq!(c.lookup("0101990715557"), names("Ana", "Petrović"));
+        assert_eq!(c.lookup("0101990710105"), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rejects_another_version() {
+        let dir = folder("version");
+        tiny_file(&dir);
+        let mut f = std::fs::read(dir.join("citizens.bin")).unwrap();
+        f[3] = b'1';
+        std::fs::write(dir.join("citizens.bin"), f).unwrap();
+        let e = open_error(&dir);
+        assert!(e.contains("format version 1") && e.contains("gen_citizens.py"), "{}", e);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rejects_a_foreign_file() {
+        let dir = folder("foreign");
+        tiny_file(&dir);
+        let mut f = std::fs::read(dir.join("citizens.bin")).unwrap();
+        f[..4].copy_from_slice(b"XXXX");
+        std::fs::write(dir.join("citizens.bin"), f).unwrap();
+        assert!(open_error(&dir).contains("not a citizens file"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rejects_a_truncated_file() {
+        let dir = folder("truncated");
+        tiny_file(&dir);
+        let mut f = std::fs::read(dir.join("citizens.bin")).unwrap();
+        f.pop();
+        std::fs::write(dir.join("citizens.bin"), f).unwrap();
+        assert!(open_error(&dir).contains("damaged"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn damaged_index_is_a_miss_not_a_crash() {
+        let dir = folder("damaged_index");
+        tiny_file(&dir);
+        let mut f = std::fs::read(dir.join("citizens.bin")).unwrap();
+        // The index starts after the header, 2 region bytes and the name table.
+        let index_at = HEADER + 2 + u32::from_le_bytes([f[24], f[25], f[26], f[27]]) as usize;
+        for k in 0..4 {
+            f.swap(index_at + k, index_at + 4 + k);
+        }
+        std::fs::write(dir.join("citizens.bin"), f).unwrap();
+        let c = Citizens::open(&dir).unwrap(); // the last entry, and so the size check, is intact
+        assert_eq!(c.lookup("0101990710105"), None);
+        assert_eq!(c.lookup("0101990720038"), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A measurement on the real file: ./scripts/dev.sh test lookup_speed -- --ignored --nocapture
