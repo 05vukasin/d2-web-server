@@ -71,6 +71,11 @@ impl Race {
     pub fn first_number(self) -> u16 {
         (self.idx() as u16 + 1) * 100 + 1
     }
+
+    /// The last number of the race's block of 99: 199, 299, 399.
+    pub fn last_number(self) -> u16 {
+        self.first_number() + 98
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -222,5 +227,31 @@ mod tests {
         assert_eq!(reg.status(start - 49 * 3600), "open");
         assert_eq!(reg.status(start - 47 * 3600), "locked");
         assert_eq!(reg.status(start + 1), "finished");
+    }
+
+    /// A valid JMBG for a birth date: DDMMYYY, region 71, serial 000, then the control digit.
+    fn jmbg_born(d: u32, m: u32, y: u32) -> String {
+        let first12 = format!("{:02}{:02}{:03}71000", d, m, y % 1000);
+        let digits: Vec<u32> = first12.bytes().map(|c| (c - b'0') as u32).collect();
+        format!("{}{}", first12, jmbg::control_digit(&digits))
+    }
+
+    #[test]
+    fn fee_boundaries_on_race_day() {
+        // The half marathon is on 2027-04-17, the marathon on 2027-04-18.
+        assert!(sample(&jmbg_born(17, 4, 2009), Race::Half).pays_fee()); // 18 that day
+        assert!(!sample(&jmbg_born(18, 4, 2009), Race::Half).pays_fee()); // still 17
+        assert!(sample(&jmbg_born(18, 4, 2009), Race::Full).pays_fee()); // 18 on the marathon day
+        assert!(sample(&jmbg_born(18, 4, 1956), Race::Half).pays_fee()); // still 70
+        assert!(!sample(&jmbg_born(17, 4, 1956), Race::Half).pays_fee()); // 71 that day
+    }
+
+    #[test]
+    fn number_ranges_do_not_overlap() {
+        for pair in Race::ALL.windows(2) {
+            assert!(pair[0].first_number() <= pair[0].last_number());
+            assert!(pair[0].last_number() < pair[1].first_number());
+        }
+        assert_eq!(Race::Full.last_number(), 399);
     }
 }

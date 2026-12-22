@@ -8,6 +8,7 @@ and checks the whole API over HTTP.
 Every check prints one line. The exit code is 0 only if all of them pass.
 It needs nothing but the Python standard library.
 """
+import calendar
 import http.client
 import json
 import shutil
@@ -41,8 +42,11 @@ class Server:
             self.port = s.getsockname()[1]
         self.proc = None
 
-    def start(self):
-        env = {"ADDR": f"127.0.0.1:{self.port}", "DATA": str(self.data), "PATH": "/usr/bin:/bin"}
+    def env(self, extra_env=None):
+        return {"ADDR": f"127.0.0.1:{self.port}", "DATA": str(self.data), "PATH": "/usr/bin:/bin", **(extra_env or {})}
+
+    def start(self, extra_env=None):
+        env = self.env(extra_env)
         self.proc = subprocess.Popen([str(self.binary)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for _ in range(100):
             try:
@@ -119,6 +123,7 @@ def run(srv):
     status, h, s = srv.json("GET", "/api/state")
     check("three races with their capacities", [(r["km"], r["capacity"]) for r in s["races"]] == [("21", 30), ("10", 40), ("42", 20)], s["races"])
     check("races start empty", all(r["taken"] == 0 for r in s["races"]) and s["list"] == [])
+    check("state has no skew on the real clock", "skew" not in s, s.keys())
     check("local start time is given", s["races"][0]["local"] == "2027-04-17T09:00", s["races"][0])
     etag = h["etag"]
     status, h304, body = srv.request("GET", "/api/state", headers={"If-None-Match": etag})
@@ -194,6 +199,7 @@ def run(srv):
     check("state survives a restart", [r[0] for r in s["list"]] == [301] and s["races"][2]["taken"] == 1, s)
     status, _, d = srv.json("POST", "/api/register", {**PETAR, "race": "21", "shirt": "S"})
     check("start numbers are not reused after a restart", status == 201 and d["registration"]["num"] == 103, (status, d))
+    code_103 = d.get("code", "")
 
     print("race for the last places (30 people at once, 19 places left)")
     people = []
@@ -228,7 +234,45 @@ def run(srv):
     check("a few silent connections do not block other clients", ok and time.time() - t < 1.0, time.time() - t)
     [c.close() for c in silent]
 
+    section_clock(srv, code_103, people)
+
     loadgen_checks(srv, Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / ".bin" / "server").resolve().parent / "loadgen")
+
+
+def section_clock(srv, petar_code, people):
+    """The test clock (FAKE_NOW): the 48-hour rule and the statuses, which the real clock
+    cannot reach before April 2027. `petar_code` cancels PETAR's half-marathon number 103."""
+    print("clock")
+
+    def status_of(person, num):
+        found = srv.json("POST", "/api/lookup", {"jmbg": person["jmbg"], "email": person["email"]})[2]
+        return next((r.get("status") for r in found if r.get("num") == num), None)
+
+    srv.stop()
+    srv.start({"FAKE_NOW": "2027-04-15T09:00"})
+    # 2027-04-15 09:00 in Belgrade is summer time (+2h): 07:00 UTC.
+    expected = calendar.timegm((2027, 4, 15, 7, 0, 0)) - time.time()
+    s = srv.json("GET", "/api/state")[2]
+    check("state carries the clock skew", abs(s.get("skew", 0) - expected) < 60, (s.get("skew"), expected))
+    status, _, d = srv.json("POST", "/api/register", {**people[44], "race": "21", "shirt": "M"})
+    check("registration is refused from 48 hours before the start", (status, d.get("error")) == (409, "closed"), (status, d))
+    status, _, d = srv.json("POST", "/api/register", {**people[45], "race": "10", "shirt": "M"})
+    check("a race that is still open accepts", status == 201 and d["registration"]["num"] == 201, (status, d))
+    check("lookup shows locked in the last 48 hours", status_of(PETAR, 103) == "locked", status_of(PETAR, 103))
+    status, _, d = srv.json("POST", "/api/mine/cancel", {"num": 103, "code": petar_code})
+    check("cancelling is refused in the last 48 hours", (status, d.get("error")) == (409, "cancel_closed"), (status, d))
+
+    srv.stop()
+    srv.start({"FAKE_NOW": "2027-04-17T09:01"})
+    check("lookup shows finished after the start", status_of(PETAR, 103) == "finished", status_of(PETAR, 103))
+    check("lookup shows locked for tomorrow's race", status_of(ANA, 301) == "locked", status_of(ANA, 301))
+
+    srv.stop()
+    p = subprocess.run([str(srv.binary)], env=srv.env({"FAKE_NOW": "2027-04-15 09:00"}),
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+    check("a malformed FAKE_NOW stops the server with exit code 2", p.returncode == 2, p.returncode)
+
+    srv.start()
 
 
 def loadgen_checks(srv, binary):

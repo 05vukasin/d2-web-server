@@ -38,7 +38,7 @@ byte (`./.bin/server --page | sha256sum`).
 | `pixel.js` | banner "5x7 pixel font" | `G`, `cells`, `rect`, `textCells`, `runs`, `shape`, `svgShape`, `pixelButton` |
 | `logo.js` | banner "logo" | `word`, `logo`, `lit`, the sparkle timer |
 | `races.js` | banner "races as coins" | `races`, `coin`, `free`, `closed`, `coins`, `tokens`, `info`, `sel`, `days`, `drawTop`, `burst`, the click handler on the coins |
-| `state.js` | banner "participants" | `people`, `lastState`, `hasMine`, `load`, `post` |
+| `state.js` | banner "participants" | `people`, `lastState`, `skew`, `hasMine`, `load`, `post` |
 | `text.js` | the comment that starts `/* "2027-04-17T09:00" ->` | `DAYS`, `when`, `ERR`, `errText`, `norm`, `esc` |
 | `list.js` | `const list=$('people'),q=$('q');` | `list`, `q`, `fresh`, `show`, `X`, the cancel click handler |
 | `form.js` | banner "popup form" | `dlg`, `form`, `done`, `qrv`, `pick`, `sizes`, `err`, `race`, `size`, `go`, `submit`, `mineList`, `setGo`, `drawPick`, `frame`, `views`, `openForm` |

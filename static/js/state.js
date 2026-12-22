@@ -4,6 +4,8 @@ let people=[];
    Thanks to the ETag the server answers 304 with no body. Own registrations are fetched
    only if this device has some (or we do not know yet), and only when the state changed. */
 let lastState='';
+/* Seconds the server's clock is moved by (FAKE_NOW, testing only); 0 on the real clock. */
+let skew=0;
 const hasMine={
   get(){try{return localStorage.getItem('mine')!=='0'}catch{return true}},
   set(v){try{localStorage.setItem('mine',v?'1':'0')}catch{}}
@@ -15,6 +17,7 @@ async function load(){
     const own=hasMine.get()?await fetch('/api/mine').then(r=>r.json()):[];
     hasMine.set(own.length>0);
     const s=JSON.parse(st),m=new Map(own.map(x=>[x.num,x]));
+    skew=s.skew||0;
     s.races.forEach((t,i)=>Object.assign(races[i],{taken:t.taken,cap:t.capacity,day:when(t.local),start:new Date(t.start*1000)}));
     people=s.list.map(([num,n,r])=>{const x=m.get(num);return x?{num,n,r,mine:true,fee:x.fee,size:x.shirt,ref:x.ref}:{num,n,r}});
     lastState=st;

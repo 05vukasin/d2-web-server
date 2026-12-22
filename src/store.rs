@@ -23,7 +23,8 @@ pub struct Snapshot {
 
 struct State {
     regs: Vec<Registration>,
-    /// Next free start number per race. Numbers are never reused.
+    /// Where the search for the next start number begins, per race. Numbers go up inside the
+    /// race's block of 99 and wrap to its start; `next_number` skips numbers still in use.
     next: [u16; 3],
 }
 
@@ -135,7 +136,7 @@ impl App {
 
         let token = crypto::random_hex(16);
         let reg = Registration {
-            num: state.next[new.race.idx()],
+            num: state.next_number(new.race),
             race: new.race,
             shirt: new.shirt,
             jmbg: jmbg.to_string(),
@@ -203,9 +204,21 @@ impl State {
         self.regs.iter().filter(|r| r.race == race).count()
     }
 
+    /// The first number from the counter on, inside the race's block, that no live
+    /// registration holds. It always ends: a race has fewer than 99 places, so at most
+    /// 98 numbers of the block can be in use.
+    fn next_number(&self, race: Race) -> u16 {
+        let mut num = self.next[race.idx()];
+        while self.regs.iter().any(|r| r.num == num) {
+            num = after(race, num);
+        }
+        num
+    }
+
+    /// The counter moves to the number after the one just used, so replaying the journal
+    /// at start-up leaves it exactly where the running server had it.
     fn apply_add(&mut self, reg: Registration) {
-        let i = reg.race.idx();
-        self.next[i] = self.next[i].max(reg.num + 1);
+        self.next[reg.race.idx()] = after(reg.race, reg.num);
         self.regs.push(reg);
     }
 
@@ -234,10 +247,20 @@ impl State {
             .iter()
             .map(|r| format!(r#"[{},"{}",{}]"#, r.num, json_escape(&r.full_name()), r.race.idx()))
             .collect();
-        let json = format!(r#"{{"races":[{}],"list":[{}]}}"#, races.join(","), list.join(","));
+        let mut json = format!(r#"{{"races":[{}],"list":[{}]"#, races.join(","), list.join(","));
+        // Only when the clock is shifted for testing (FAKE_NOW): the page adds it to its own clock.
+        if date::shift() != 0 {
+            json.push_str(&format!(r#","skew":{}"#, date::shift()));
+        }
+        json.push('}');
         let etag = format!("\"{}\"", &crypto::sha256_hex(json.as_bytes())[..16]);
         Snapshot { json: json.into_bytes().into(), etag }
     }
+}
+
+/// The start number after `num` in the race's block: 102 after 101, 101 after 199.
+fn after(race: Race, num: u16) -> u16 {
+    if num >= race.last_number() { race.first_number() } else { num + 1 }
 }
 
 pub fn json_escape(s: &str) -> String {
@@ -280,6 +303,37 @@ mod tests {
         assert!(!valid_email("ana@@example.rs"));
         assert!(!valid_email("@example.rs"));
         assert!(!valid_email("ana petrovic@example.rs"));
+    }
+
+    fn reg(num: u16, race: Race) -> Registration {
+        Registration {
+            num,
+            race,
+            shirt: Shirt::M,
+            jmbg: String::new(),
+            first: String::new(),
+            last: String::new(),
+            email: String::new(),
+            created: 0,
+            token_hash: String::new(),
+            pay_ref: String::new(),
+        }
+    }
+
+    #[test]
+    fn start_numbers_wrap_and_skip_live_ones() {
+        let mut state = State { regs: Vec::new(), next: Race::ALL.map(Race::first_number) };
+        state.next[Race::Half.idx()] = 199;
+        assert_eq!(state.next_number(Race::Half), 199);
+        state.apply_add(reg(199, Race::Half));
+        assert_eq!(state.next_number(Race::Half), 101);
+        state.apply_add(reg(101, Race::Half));
+        assert_eq!(state.next_number(Race::Half), 102);
+        // 101 is still live: a counter that wrapped back to it skips it.
+        state.next[Race::Half.idx()] = 101;
+        assert_eq!(state.next_number(Race::Half), 102);
+        // The other races keep their own blocks.
+        assert_eq!(state.next_number(Race::Ten), 201);
     }
 
     #[test]
