@@ -254,4 +254,13 @@ mod tests {
         }
         assert_eq!(Race::Full.last_number(), 399);
     }
+
+    #[test]
+    fn every_race_fits_its_number_range() {
+        // Each race has a block of 99 numbers; more places than that would need a number twice.
+        for race in Race::ALL {
+            assert!(race.capacity() <= (race.last_number() - race.first_number() + 1) as usize);
+            assert!(race.capacity() <= 99);
+        }
+    }
 }
