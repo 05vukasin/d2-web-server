@@ -240,7 +240,9 @@ shows the handshake, the request, the answer and the two `FIN` in Wireshark.
     served by the server; whether that counts as two projects has not yet been asked of the staff.
 15. **How does the server notice a lost or damaged journal line?** Each line ends with a CRC-32
     and carries a sequence number one higher than the previous. A bad line in the middle stops the
-    start (exit 3) instead of guessing; only a torn last line is cut off.
+    start (exit 3) instead of guessing; only a torn last line is cut off. A person then runs
+    `d2-web-server salvage` once: it keeps every intact record, keeps the damaged file as
+    `registrations.log.damaged`, and names the lost lines by number and offset, never by content.
 16. **What protects against two servers on one data folder?** `Journal::open` takes an exclusive
     `flock` on the folder; the second server stops with "another server is already using". The
     kernel drops the lock when the process dies, even by `kill -9`.

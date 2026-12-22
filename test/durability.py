@@ -2,7 +2,8 @@
 of an unfinished last record, the refusal to start on damage or on an old format, one server per
 data folder, kill -9 in the middle of a burst of registrations, a write that fails half way
 as on a full disk, and the rewrite of the journal to its live content (at start, and after 256
-dead records while running) with a crash and a full disk at every point of it.
+dead records while running) with a crash and a full disk at every point of it, and the salvage
+command for a journal that is damaged in the middle.
 
 test/e2e.py calls `run(binary)`; every check here uses data folders of its own. The checksums
 are verified with `zlib.crc32`, an implementation independent of src/crc32.rs, so these checks
@@ -84,6 +85,7 @@ def run(binary):
         full_disk(binary, folders)
         print(f"  (lock, kill and full-disk checks took {time.monotonic() - started:.1f} s)")
         rewrite(binary, folders)
+        salvage(binary, folders)
     finally:
         for data in folders:
             shutil.rmtree(data, ignore_errors=True)
@@ -543,3 +545,191 @@ def while_running(binary, folders):
     check("rewrite: kill -9 right after a rewrite loses nothing",
           None not in acked and sorted(listed) == sorted(acked), (acked, listed))
     print(f"  (the 140 cycles and the kill took {time.monotonic() - started:.1f} s)")
+
+
+# ---- Salvage (#12) ------------------------------------------------------------------------------
+
+def run_salvage(binary, data):
+    """`DATA=<data> d2-web-server salvage`. Returns (exit status, standard output and error)."""
+    env = Server(binary, data).env()
+    p = subprocess.run([str(binary), "salvage"], env=env, capture_output=True, timeout=5)
+    return p.returncode, (p.stdout + p.stderr).decode(errors="replace")
+
+
+def damage(journal, n):
+    """The journal with one character of line n (counted from 1) changed: a digit of its seq."""
+    lines = journal.splitlines(keepends=True)
+    line = bytearray(lines[n - 1])
+    line[2] = ord("9") if line[2] != ord("9") else ord("8")
+    lines[n - 1] = bytes(line)
+    return b"".join(lines)
+
+
+def replay(journal):
+    """What a salvage must keep, computed here independently of the server: every line with a
+    correct CRC-32, replayed in file order. Returns ({start number: (name, race)}, usernames)."""
+    regs, users = {}, set()
+    for line in journal.splitlines(keepends=True):
+        if not crc_ok(line):
+            continue
+        f = line[:-1].decode().split("\t")
+        if f[0] == "R" and int(f[2]) not in regs:
+            regs[int(f[2])] = (f"{f[6]} {f[7]}", int(f[3]))
+        elif f[0] == "C":
+            regs.pop(int(f[2]), None)
+        elif f[0] == "E" and int(f[2]) in regs and (f[2] == f[3] or int(f[3]) not in regs):
+            regs[int(f[3])] = (regs.pop(int(f[2]))[0], int(f[4]))
+        elif f[0] == "A":
+            users.add(f[3])
+    return regs, users
+
+
+def private_values(journal):
+    """Every JMBG, e-mail address and password hash in a journal: none may appear in a report."""
+    values = set()
+    for line in journal.splitlines(keepends=True):
+        f = line.split(b"\t")
+        if f[0] == b"R" and len(f) > 8:
+            values |= {f[5], f[8]}
+        elif f[0] == b"A" and len(f) > 10:
+            values |= {f[6], f[7], f[10]}
+    return values
+
+
+def salvage(binary, folders):
+    print("journal salvage")
+    started = time.monotonic()
+    data = fresh(folders)
+    path = data / JOURNAL
+    srv = Server(binary, data)
+    srv.start()
+    try:
+        made = [register(srv, p)[2] for p in PEOPLE + [LATER]]
+        gone = made[3]["registration"]["num"]
+        cancel_status = srv.json("POST", "/api/mine/cancel", {"num": gone, "code": made[3]["code"]})[0]
+    finally:
+        srv.stop()
+    intact = path.read_bytes()
+    lines = read_journal(path)
+    check("salvage: the journal holds five registrations and one cancellation",
+          cancel_status == 200 and [l[:1] for l in lines] == [b"H"] + [b"R"] * 5 + [b"C"], [l[:12] for l in lines])
+    broken = damage(intact, 3)
+    path.write_bytes(broken)
+    reports = []
+
+    code, err = refused(binary, data)
+    check("the server refuses the damaged journal and names the salvage command",
+          code == 3 and "line 3" in err and f'"{binary} salvage"' in err, (code, err))
+
+    code, out = run_salvage(binary, data)
+    reports.append(out)
+    check("salvage reports the lost line",
+          code == 0 and f"line 3, offset {len(lines[0]) + len(lines[1])}, {len(lines[2])} bytes" in out
+          and "lost     1 lines" in out and "kept     5 records" in out, (code, out))
+    check("salvage keeps the damaged original", (data / (JOURNAL + ".damaged")).read_bytes() == broken)
+
+    new = read_journal(path)
+    old_seq = max(int(fields(l)[1]) for l in lines[1:])
+    check("salvage gives the journal a new id and keeps the version",
+          all(crc_ok(l) for l in new) and fields(new[0])[2] != fields(lines[0])[2]
+          and int(fields(new[0])[3]) == old_seq == 6, (new[0], lines[0]))
+
+    expected, _ = replay(broken)
+    srv.start()
+    try:
+        rows = srv.json("GET", "/api/state")[2]["list"]
+        lost_person = PEOPLE[1]  # line 3 is the second registration
+        status, _, d = register(srv, lost_person)
+        later = d.get("registration", {}).get("num") if d else None
+    finally:
+        srv.stop()
+    check("the server starts after salvage and lists the registrations of the intact records",
+          {r[0]: (r[1], r[2]) for r in rows} == expected and len(expected) == 3, (rows, expected))
+    half = [int(fields(l)[2]) for l in lines if l.startswith(b"R\t")]
+    check("start numbers continue after salvage",
+          status == 201 and later is not None and all(later > n for n in half), (status, later, half))
+
+    data2 = fresh(folders)
+    (data2 / JOURNAL).write_bytes(intact)
+    code, out = run_salvage(binary, data2)
+    reports.append(out)
+    check("salvage on an intact journal changes nothing",
+          code == 0 and "nothing to salvage" in out and (data2 / JOURNAL).read_bytes() == intact
+          and sorted(p.name for p in data2.iterdir()) == ["citizens.csv", JOURNAL], (code, out))
+
+    srv = Server(binary, data2)
+    srv.start()
+    try:
+        code, out = run_salvage(binary, data2)
+    finally:
+        srv.stop()
+    check("salvage refuses while a server is running",
+          code == 1 and "another server is already using" in out and not (data2 / (JOURNAL + ".damaged")).exists(),
+          (code, out))
+    print(f"  (the salvage checks of the issue took {time.monotonic() - started:.1f} s)")
+
+    journal = every_kind(binary, folders, reports)
+    secrets = private_values(broken) | private_values(journal)
+    check("no salvage report holds a JMBG, an e-mail address or a password hash",
+          secrets and not any(v.decode() in r for v in secrets for r in reports),
+          [v for v in secrets for r in reports if v.decode() in r])
+
+
+def every_kind(binary, folders, reports):
+    """A journal with every record kind: snapshot records (an account and registrations, one a VIP
+    place) written by a rewrite at start, then a registration, an account, an edit and a
+    cancellation. It is damaged in three places, one at a time; after each salvage the server
+    starts and every kept registration and account is there."""
+    data = fresh(folders)
+    path = data / JOURNAL
+    srv = Server(binary, data)
+    srv.start()
+    try:
+        codes = {}
+        for p in PEOPLE[:3]:
+            d = register(srv, p)[2]
+            codes[d["registration"]["num"]] = d["code"]
+        cookie = session_cookie(srv.json("POST", "/api/account/register",
+                                         {**LATER, "username": "nikola_79", "password": PASSWORD})[1])
+        vip = srv.json("POST", "/api/account/reg", {"race": "10", "shirt": "M", "package": "vip"}, cookie)[2]
+        first = min(codes)
+        srv.json("POST", "/api/mine/cancel", {"num": first, "code": codes.pop(first)})
+        srv.stop()
+        srv.start()  # the rewrite at start: snapshot records
+        # Sessions live in memory only: log in again after the restart.
+        cookie = session_cookie(srv.json("POST", "/api/account/login",
+                                         {"username": "nikola_79", "password": PASSWORD})[1])
+        d = register(srv, PEOPLE[3])[2]
+        srv.json("POST", "/api/account/register", {**PEOPLE[0], "username": "ana_90", "password": PASSWORD})
+        srv.json("POST", "/api/account/reg/edit", {"num": vip["registration"]["num"], "race": "42", "shirt": "XL"},
+                 cookie)
+        srv.json("POST", "/api/mine/cancel", {"num": d["registration"]["num"], "code": d["code"]})
+    finally:
+        srv.stop()
+    journal = path.read_bytes()
+    kinds = [l[:1] for l in read_journal(path)]
+    base = int(fields(read_journal(path)[0])[3])
+    check("salvage: the journal holds snapshot records and every record kind",
+          kinds == [b"H", b"A", b"R", b"R", b"R", b"R", b"A", b"E", b"C"] and base > 0
+          and [int(fields(l)[1]) for l in read_journal(path)[1:5]] == [base] * 4, (kinds, base))
+
+    for name, n in [("in the middle, an edit", 8), ("at a snapshot record", 3), ("in an account record", 7)]:
+        data = fresh(folders)
+        broken = damage(journal, n)
+        (data / JOURNAL).write_bytes(broken)
+        code, out = run_salvage(binary, data)
+        reports.append(out)
+        expected, users = replay(broken)
+        srv = Server(binary, data)
+        srv.start()
+        try:
+            rows = srv.json("GET", "/api/state")[2]["list"]
+            logins = {u: srv.json("POST", "/api/account/login", {"username": u, "password": PASSWORD})[0]
+                      for u in ("nikola_79", "ana_90")}
+        finally:
+            srv.stop()
+        check(f"salvage, damage {name}: every kept registration and account is there",
+              code == 0 and f"line {n}," in out and {r[0]: (r[1], r[2]) for r in rows} == expected
+              and {u for u, s in logins.items() if s == 200} == users and len(users) == (1 if n == 7 else 2),
+              (code, out, rows, expected, logins, users))
+    return journal

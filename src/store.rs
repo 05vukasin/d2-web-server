@@ -9,7 +9,7 @@ use std::sync::{Mutex, RwLock};
 
 use crate::accounts::{self, Account};
 use crate::citizens::Citizens;
-use crate::journal::{Event, Journal, Opened};
+use crate::journal::{self, Event, Header, Journal, Opened, Verdict};
 use crate::model::{Race, Registration, Shirt, VIP_PLACES};
 use crate::prepared::{Entry, Published, Set, Wire};
 use crate::sessions::Sessions;
@@ -715,6 +715,102 @@ impl State {
         }
         out
     }
+}
+
+/// `d2-web-server salvage`, a command a person types once when the server refuses to start on a
+/// journal that is damaged in the middle (exit status 3). It keeps every record whose checksum is
+/// correct, writes a clean journal in place of the damaged one and keeps the damaged one under a
+/// second name (`Journal::replace_with`). What it lost is reported by line number and byte
+/// offset only: the report never holds a name, a JMBG, an e-mail address or a password hash.
+///
+/// A journal that is intact, or has only an unfinished last record (which the server cuts off
+/// by itself), is not touched. A foreign one gets the server's own refusal, kind InvalidData
+/// (exit status 3): salvage is for damage, not for files of another version. Any other error,
+/// such as a server holding the folder, is returned as it is (exit status 1) with nothing changed.
+///
+/// The state is rebuilt by `State::apply`, as at start, with relaxed rules: a registration, or
+/// an edit to another number, whose start number a kept registration already holds is dropped
+/// (a lost cancellation had freed that number); a cancellation or an edit of a number that is
+/// not there changes nothing (that is `apply`'s own rule).
+pub fn salvage(dir: &str) -> io::Result<()> {
+    let (mut journal, bytes, found) = Journal::open_for_salvage(Path::new(dir))?;
+    let path = Path::new(dir).join(journal::FILE_NAME);
+    if !matches!(found.verdict, Verdict::Damaged { .. }) {
+        if let Some(e) = journal::refusal(&path, &found.verdict) {
+            return Err(e);
+        }
+        println!("journal: nothing to salvage, the server can start");
+        return Ok(());
+    }
+    let (header, records, lost) = journal::scan_lenient(&bytes);
+
+    // Next start numbers, per race: the highest of the header's value (if line 1 is kept), the
+    // race's first number, and one more than any number a kept record gave out in that race,
+    // cancelled ones included, so that a number a lost registration may hold is not handed out
+    // soon again. Past the end of the block it wraps, as `after` does.
+    let mut next = header.as_ref().map_or(Race::ALL.map(Race::first_number), |h| h.next);
+    let mut version = header.as_ref().map_or(0, |h| h.base_seq);
+    let mut state = State { regs: Vec::new(), next, accounts: Vec::new(), recent: VecDeque::new() };
+    let mut dropped = 0;
+    for record in &records {
+        version = version.max(record.seq);
+        let given = match &record.event {
+            Event::Registered(reg) => Some((reg.race, reg.num, true)),
+            Event::Edited { old, new, race, .. } => Some((*race, *new, new != old)),
+            _ => None,
+        };
+        if let Some((race, num, new_number)) = given {
+            let i = race.idx();
+            next[i] = next[i].max(num + 1);
+            if new_number && state.regs.iter().any(|r| r.num == num) {
+                dropped += 1;
+                continue;
+            }
+        }
+        state.apply(&record.event);
+    }
+    for race in Race::ALL {
+        let i = race.idx();
+        if next[i] > race.last_number() {
+            next[i] = race.first_number();
+        }
+    }
+    state.next = next;
+
+    // A new id: the content of a version may now differ from what clients were told.
+    let header = Header { id: crypto::random_hex(8)?, base_seq: version, next };
+    let damaged = journal.replace_with(&header, &state.to_events())?;
+
+    // One print call for the whole report: every call site of `println!` costs code.
+    let mut lines = String::new();
+    for l in &lost {
+        lines.push_str(&format!("\n             line {}, offset {}, {} bytes", l.line, l.offset, l.len));
+    }
+    let count = Race::ALL.map(|r| state.taken(r, false) + state.taken(r, true));
+    print!(
+        "journal: salvage of {}\n  kept     {} records\n  lost     {} lines:{}\n  dropped  {} duplicate registrations\n  \
+         result   {} + {} + {} registrations (21 km, 10 km, 42 km), {} accounts, version {}, next start numbers {}, {}, {}\n  \
+         the damaged original is kept as {}\n\
+         A lost line was a registration, a cancellation, an edit or an account; the program cannot tell which.\n\
+         Compare the result with {} before starting the server.\n\
+         Pages left open in a browser must be reloaded after the server starts.\n",
+        path.display(),
+        records.len(),
+        lost.len(),
+        lines,
+        dropped,
+        count[0],
+        count[1],
+        count[2],
+        state.accounts.len(),
+        version,
+        next[0],
+        next[1],
+        next[2],
+        damaged.display(),
+        damaged.display()
+    );
+    Ok(())
 }
 
 /// Every prepared response that belongs to this state. Called once at start and after every
