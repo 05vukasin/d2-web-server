@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Connection checks of the event loop (docs/EVENT_LOOP.md): silent, slow, broken and greedy clients.
+"""Connection checks of the event loop (docs/EVENT_LOOP.md): silent, slow, broken and greedy clients,
+and the helper threads that keep registrations and log-ins from stopping everybody else.
 
   ./scripts/dev.sh e2e                      (builds, runs test/e2e.py, then this)
   python3 test/conns.py path/to/server-binary
@@ -16,6 +17,7 @@ import os
 import resource
 import shutil
 import socket
+import struct
 import sys
 import tempfile
 import threading
@@ -26,7 +28,12 @@ from pathlib import Path
 import e2e
 from e2e import ANA, ROOT, Server, check
 
+THREADS = "3"       # the loop and the two helpers of src/helpers.rs
+
 GENEROUS = 1.0      # seconds: "at once", for a loop that answers in about a millisecond
+# Seconds a read may take while 30 registrations run. The issue asked for 0.1 s; this file's 31
+# Python threads share one interpreter lock on a busy laptop, so the bound leaves room for that.
+REGISTRATION_BOUND = 0.25
 DEADLINE = 5        # DEADLINE_SECS of src/event_loop.rs; a connection is closed between 5 and 6 s
 SILENT = 5000       # silent connections for the memory and delay checks
 
@@ -121,6 +128,7 @@ def main():
     pid = srv.proc.pid
     try:
         section_silent(srv, pid, n_silent)
+        section_helpers(srv, pid)
         section_deadlines(srv, pid)
         section_pieces_and_limits(srv, pid)
     finally:
@@ -137,7 +145,7 @@ def main():
 
 def section_silent(srv, pid, n_silent):
     print("silent connections")
-    check("the server runs one thread", proc_status(pid).get("Threads") == "1", proc_status(pid).get("Threads"))
+    check("the server runs three threads", proc_status(pid).get("Threads") == THREADS, proc_status(pid).get("Threads"))
     base_fds = fds(pid)
 
     # The thread pool has 16 workers: 32 silent connections held all of them and the next
@@ -168,9 +176,95 @@ def section_silent(srv, pid, n_silent):
     growth = rss_after - rss_before
     check(f"{n_silent} silent connections cost under 2 MB of the server's memory (VmRSS +{growth} kB)",
           growth < 2048, growth)
-    check("the server still runs one thread", proc_status(pid).get("Threads") == "1", proc_status(pid).get("Threads"))
+    check("the server still runs three threads", proc_status(pid).get("Threads") == THREADS, proc_status(pid).get("Threads"))
     [c.close() for c in held]
     check("closed connections give their descriptors back", wait_for_fds(pid, base_fds, 3), (fds(pid), base_fds))
+
+
+def keep_reading(srv, path, stop):
+    """GET `path` again and again until `stop` is set. Returns the list of (status, seconds)."""
+    times = []
+    while not stop.is_set():
+        t = time.time()
+        try:
+            status = srv.request("GET", path)[0]
+        except OSError as e:
+            status = repr(e)
+        times.append((status, time.time() - t))
+    return times
+
+
+def while_reading(srv, path, work):
+    """Runs every function of `work` in a thread of its own, all at once, while another thread
+    reads `path` without a pause. Returns the reads, (status, seconds) each."""
+    stop = threading.Event()
+    reads = []
+    reader = threading.Thread(target=lambda: reads.extend(keep_reading(srv, path, stop)))
+    reader.start()
+    time.sleep(0.1)  # the reader is going before the work starts
+    threads = [threading.Thread(target=w) for w in work]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    stop.set()
+    reader.join()
+    return reads
+
+
+def section_helpers(srv, pid):
+    """The work that can wait runs on the helper threads, and the loop keeps answering meanwhile."""
+    print("helper threads")
+    # A log-in hashes the password for about half a second, also for an unknown user (the same
+    # work, so the timing tells nothing). On the loop thread that stopped every other client.
+    login = {"username": "nobody_here", "password": "correct horse 1"}
+    t = time.time()
+    alone = srv.json("POST", "/api/account/login", login)[0]
+    one_login = time.time() - t
+    # `/s/<current version>` is a prepared 204: the cheapest answer the loop gives.
+    version = srv.request("GET", "/s")[2].split(b"\n")[0][2:].decode()
+    results = []
+    reads = while_reading(srv, f"/s/{version}",
+                          [lambda: results.append(srv.json("POST", "/api/account/login", login)[0])] * 4)
+    slowest = max(w for _, w in reads)
+    # Half a log-in: on the loop thread, a read that arrives during a hash waits for the rest of it.
+    bound = one_login / 2
+    check(f"four log-ins at once do not delay readers ({len(reads)} GET /s/{version}, slowest {slowest:.3f} s, "
+          f"one log-in {one_login:.3f} s)",
+          alone == 403 and results == [403] * 4 and len(reads) >= 5
+          and all(s == 204 for s, _ in reads) and slowest < bound, (alone, results, slowest, bound, reads[:5]))
+
+    # Registrations write the journal and wait for its fsync. 30 at once for the marathon's 20
+    # places, the same people as the race for the last places in e2e.py: exactly 20 get them.
+    people = []
+    with open(ROOT / "data" / "citizens.csv", encoding="utf-8") as f:
+        for line in list(f)[1:]:
+            j, first, last = line.strip().split(",")
+            if j != ANA["jmbg"]:
+                people.append({"name": f"{first} {last}", "jmbg": j, "email": "x@example.rs"})
+    results = []
+    reads = while_reading(srv, "/api/state", [
+        (lambda p=p: results.append(srv.json("POST", "/api/register", {**p, "race": "42", "shirt": "M"})[0]))
+        for p in people[:30]])
+    slowest = max(w for _, w in reads)
+    check(f"registrations do not delay readers (30 at once, {len(reads)} GET /api/state, slowest {slowest:.3f} s)",
+          (results.count(201), results.count(409)) == (20, 10) and all(s == 200 for s, _ in reads)
+          and slowest < REGISTRATION_BOUND, (results, slowest, reads[:5]))
+
+    # A client that sends a request for a helper and leaves at once, 200 times: half close
+    # normally, half reset the connection (SO_LINGER 0). The helper's answer finds no connection.
+    base_fds = fds(pid)
+    body = urllib.parse.urlencode({"jmbg": ANA["jmbg"], "email": ANA["email"]}).encode()
+    lookup = (b"POST /api/lookup HTTP/1.1\r\nHost: x\r\nContent-Type: application/x-www-form-urlencoded\r\n"
+              b"Content-Length: %d\r\n\r\n%s" % (len(body), body))
+    for i in range(200):
+        s = socket.create_connection(("127.0.0.1", srv.port), timeout=10)
+        if i % 2:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        s.sendall(lookup)
+        s.close()
+    status, d = srv.json("POST", "/api/lookup", {"jmbg": ANA["jmbg"], "email": ANA["email"]})[::2]
+    check("a client that leaves while a helper works does no harm (200 left, the next lookup answered)",
+          status == 200 and isinstance(d, list) and proc_status(pid).get("Threads") == THREADS
+          and wait_for_fds(pid, base_fds, 3), (status, d, proc_status(pid).get("Threads"), fds(pid), base_fds))
 
 
 def section_deadlines(srv, pid):

@@ -31,6 +31,43 @@ pub fn route(req: &Request, app: &App) -> Reply {
     }
 }
 
+/// Whether the event loop must hand this request to a helper thread (src/helpers.rs). The loop
+/// asks only about a request that `http::answer_prepared` did not answer. This function is the
+/// one place where a route is classified: a new route that reaches `App` must be added here.
+///
+/// The rule is behaviour, not a list of favourites: a request goes to a helper when answering it
+/// calls into `App`, because there it can wait. A registration writes the journal and waits for
+/// its fsync while holding the state write lock; a sign-up or a log-in hashes a password for
+/// about half a second; `App::mine` and `App::by_person` only read, but take the state read lock,
+/// which waits while a registration holds the write lock across its fsync. On the loop, any of
+/// these would stop every other client.
+///
+/// What stays on the loop is only chosen, never computed from the state: `/s/<N>` without a
+/// prepared answer (`state_since`), and the fixed 404 and 405 answers. Keeping those here matters:
+/// a scanner's flood of unknown paths must not fill the helpers' queue.
+pub fn needs_helper(req: &Request) -> bool {
+    // A HEAD is answered as the GET (`http::answer_dynamic`), so it is classified as one.
+    let method = if req.method == Method::Head { Method::Get } else { req.method };
+    match (method, req.path) {
+        (
+            Method::Post,
+            "/api/register"
+            | "/api/lookup"
+            | "/api/mine/cancel"
+            | "/api/account/register"
+            | "/api/account/login"
+            | "/api/account/logout"
+            | "/api/account/reg"
+            | "/api/account/reg/edit"
+            | "/api/account/reg/cancel",
+        ) => true,
+        (Method::Get, "/api/mine" | "/api/account/me") => true,
+        (Method::Get, path) => path.starts_with("/api/mine/receipt/") || path.starts_with("/api/account/receipt/"),
+        // A wrong method (405) or an unknown target (404).
+        _ => false,
+    }
+}
+
 /// `GET /s/<N>` for an N that has no prepared answer: `prepare` publishes `/s/<V>` and the
 /// versions just before it that have a list of changes shorter than the full state. Every other
 /// well-formed N (too old, from the future, above `u32::MAX`, with leading zeros) gets the full
@@ -184,5 +221,67 @@ fn receipt_file(req: &Request, app: &App, path: &str) -> Reply {
         )
         .with_header("Content-Disposition", format!("attachment; filename=\"potvrda-{}.txt\"", reg.num))
         .with_header("Cache-Control", "no-store".to_string())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::request::{self, Parsed};
+
+    /// Every route of the API table in README.md, with its wrong methods and some unknown
+    /// targets: which ones leave the loop. Only those that call into `App` do.
+    #[test]
+    fn prepared_routes_stay_on_the_loop() {
+        let cases = [
+            // Prepared, or only chosen: the loop answers them.
+            ("GET", "/", false),
+            ("HEAD", "/", false),
+            ("GET", "/api/state", false),
+            ("HEAD", "/api/state", false),
+            ("GET", "/s", false),
+            ("GET", "/s/7", false),
+            ("GET", "/s/12345678901", false), // 404: eleven digits
+            ("GET", "/qr.js", false),         // 404: no such file any more
+            ("GET", "/nothing", false),
+            ("GET", "/api/account/nothing", false),
+            // A wrong method: 405 from a fixed answer.
+            ("POST", "/", false),
+            ("POST", "/api/state", false),
+            ("POST", "/s", false),
+            ("POST", "/api/mine", false),
+            ("GET", "/api/register", false),
+            ("GET", "/api/lookup", false),
+            ("GET", "/api/mine/cancel", false),
+            ("GET", "/api/account/register", false),
+            ("GET", "/api/account/login", false),
+            ("GET", "/api/account/logout", false),
+            ("POST", "/api/account/me", false),
+            ("GET", "/api/account/reg", false),
+            ("GET", "/api/account/reg/edit", false),
+            ("GET", "/api/account/reg/cancel", false),
+            // They call into `App`: a helper answers them.
+            ("POST", "/api/register", true),
+            ("GET", "/api/mine", true),
+            ("HEAD", "/api/mine", true),
+            ("POST", "/api/mine/cancel", true),
+            ("GET", "/api/mine/receipt/101", true),
+            ("POST", "/api/lookup", true),
+            ("POST", "/api/account/register", true),
+            ("POST", "/api/account/login", true),
+            ("POST", "/api/account/logout", true),
+            ("GET", "/api/account/me", true),
+            ("POST", "/api/account/reg", true),
+            ("POST", "/api/account/reg/edit", true),
+            ("POST", "/api/account/reg/cancel", true),
+            ("GET", "/api/account/receipt/101", true),
+        ];
+        for (method, target, helper) in cases {
+            let raw = format!("{} {} HTTP/1.1\r\nHost: x\r\n\r\n", method, target);
+            let Parsed::Complete(req) = request::parse(raw.as_bytes()) else {
+                panic!("{} {} does not parse", method, target);
+            };
+            assert_eq!(needs_helper(&req), helper, "{} {}", method, target);
+        }
     }
 }

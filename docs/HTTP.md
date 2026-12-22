@@ -5,7 +5,8 @@
 By default one thread serves every connection with epoll (`src/event_loop.rs`,
 [EVENT_LOOP.md](EVENT_LOOP.md)): it accepts, reads into its one buffer of `REQUEST_BUFFER` = 6,144
 bytes, parses with the same `request::parse`, answers with the same `answer_prepared` and
-`answer_dynamic` and closes, never waiting for a single client. A request that arrives in pieces is
+`answer_dynamic` and closes, never waiting for a single client; the requests that call into the
+store go to two helper threads, which run `answer_dynamic` for them. A request that arrives in pieces is
 copied into a buffer of its connection; the deadline of the whole request is 5 s (closed between 5
 and 6 s). With `IO=threads` the steps below, the thread pool, serve instead; both paths stay until
 one of them is deleted after the comparison (#32).

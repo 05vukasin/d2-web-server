@@ -49,7 +49,8 @@ The server prints which mode is active; a value that is not one IP address stops
 code 2. The address is what the rate limits will count by (`src/client.rs`).
 
 `IO` chooses how connections are served. Unset (or `loop`), one thread serves all of them with
-epoll ([docs/EVENT_LOOP.md](docs/EVENT_LOOP.md)); `IO=threads` runs the earlier pool of 16 worker
+epoll and hands what may wait (a registration's fsync, a log-in's password hash) to two helper
+threads ([docs/EVENT_LOOP.md](docs/EVENT_LOOP.md)); `IO=threads` runs the earlier pool of 16 worker
 threads. Both are kept until a measured comparison decides which one stays (#32); the tests pass
 `IO` on (`IO=threads ./scripts/dev.sh e2e`). `MAX_CONNS` (default 16,384) is the most connections
 the event loop holds at once: it raises its descriptor limit to `MAX_CONNS` + 64 if the hard limit
@@ -119,6 +120,7 @@ python3 test/fill.py empty    # cancel what the script registered
 |---|---|
 | `src/main.rs` | start-up: load data, listen, then the event loop or (`IO=threads`) the pool |
 | `src/event_loop.rs`, [docs/EVENT_LOOP.md](docs/EVENT_LOOP.md) | the default: one thread serves every connection with epoll, a state per connection, absolute deadlines |
+| `src/helpers.rs` | two helper threads for the event loop: registrations, log-ins and every other request that may wait for the disk, a password hash or a lock |
 | `src/pool.rs` | fixed thread pool (`IO=threads`) |
 | `src/conns.rs` | connection table: slots with generations, deadline queue |
 | `src/http.rs`, `src/request.rs`, [docs/HTTP.md](docs/HTTP.md) | HTTP/1.1 over TCP: each worker reads a request into its fixed buffer, parses it without copying within fixed limits, and writes the response |
@@ -174,6 +176,7 @@ python3 test/fill.py empty    # cancel what the script registered
 | `POST /api/account/reg/cancel` (`num`) | `200 {"ok":true}`; `401 no_session`, `400 missing_num`, `404 no_registration`, `409 cancel_closed` |
 | `GET /api/account/receipt/<num>` | the receipt as the file `potvrda-<num>.txt`, without a cancellation code; `401 no_session`, `404 no_registration` |
 | `HEAD` of any path | the status line and headers of the `GET` answer, `Content-Length` included, and no body: `HEAD /api/state` with its `ETag` is `304`, `HEAD /api/mine` is `200`, an unknown path `404`, `HEAD /api/register` `405` |
+| any request above from `POST /api/register` on | `503 {"error":"busy"}` with `Retry-After: 1` when 1,024 such requests already wait for the two helper threads (event loop only, docs/EVENT_LOOP.md) |
 
 Every answer under `/api/account/` carries `Cache-Control: no-store`, except the bodiless `404` and
 `405`.

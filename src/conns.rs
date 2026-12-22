@@ -29,8 +29,6 @@ pub enum State {
     /// Waiting for (the rest of) a request.
     Reading,
     /// A helper thread is working on the request.
-    // First used by #29, which moves blocking work off the loop.
-    #[allow(dead_code)]
     Handling,
     /// The response is being sent.
     Writing,
@@ -160,8 +158,6 @@ impl Conns {
     }
 
     /// Takes it out of the queue: no deadline while a helper thread works on it.
-    // First used by #29.
-    #[allow(dead_code)]
     pub fn disarm(&mut self, token: u64) {
         if let Some(index) = self.find(token) {
             self.unlink(index);
