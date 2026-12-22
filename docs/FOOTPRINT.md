@@ -9,6 +9,7 @@ command, so that every claim about memory in this project is a number anyone can
 ```
 ./scripts/dev.sh footprint           # build, then report on .bin/server
 ./scripts/dev.sh footprint symbols   # build an unstripped copy, then group its symbols
+./scripts/dev.sh footprint matrix    # build eight release profiles, print bytes and seconds of each
 ```
 
 `footprint` (also `footprint report`) runs `scripts/footprint.py report .bin/server` under the
@@ -156,6 +157,96 @@ warm.map.stacks                  140 kB
   buffer and a copy of the 35 KB page. Stacks did not grow. It is a high-water mark per thread,
   not a leak.
 
+## Compiler profile
+
+`Cargo.toml` sets the release profile explicitly (#46). Every line was measured with
+`./scripts/dev.sh footprint matrix`, which builds eight variants one after another under the build
+lock, sets all five profile keys on the command line of every build (so the result does not depend
+on `Cargo.toml`), and does not touch `.bin/server`.
+
+### The matrix (measured)
+
+rustc 1.100.1, on the commit before the profile was added. Seconds are the wall time of each
+build of the whole crate (there are no dependencies), from the first run of the matrix, while
+other work may have been running on the laptop; they are a rough guide, not a benchmark.
+
+| Row | opt-level | strip | codegen-units | lto | panic | Executable | Seconds |
+|---|---|---|---|---|---|---|---|
+| A, Cargo's default | 3 | debuginfo | 16 | false | unwind | 818,776 B | 3 |
+| B | 3 | symbols | 16 | false | unwind | 621,824 B | 2 |
+| C | 3 | symbols | 1 | false | unwind | 598,984 B | 5 |
+| D | 3 | symbols | 1 | thin | unwind | 579,784 B | 5 |
+| E, adopted | 3 | symbols | 1 | fat | unwind | 552,232 B | 7 |
+| F | s | symbols | 1 | fat | unwind | 514,744 B | 7 |
+| G | z | symbols | 1 | fat | unwind | 506,448 B | 5 |
+| H | 3 | symbols | 1 | fat | abort | 529,696 B | 7 |
+
+Row A is what the project built before this profile existed. Cargo's default for a release build
+without debug information is `strip = "debuginfo"`, not `"none"`: with `strip = "none"` the file
+keeps the debug information of the precompiled standard library and measured 4,872,240 B. The
+plain build of the same commit (`./scripts/dev.sh footprint` before the change) gave 818,768 B,
+8 B less than row A. The cause was not investigated; row A still carries the symbol tables,
+whose names depend on the build settings, and rows B onwards remove them.
+`docs/BASELINE.md` gives 819,392 B for an older commit.
+
+What each step saves:
+
+| Step | Saves |
+|---|---|
+| `strip = true` (A to B) | 196,952 B, all of it never loaded into memory |
+| `codegen-units = 1` (B to C) | 22,840 B |
+| `lto = "thin"` (C to D) | 19,200 B |
+| `lto = true`, that is fat (C to E) | 46,752 B |
+| `opt-level = "s"` (E to F), rejected | 37,488 B |
+| `opt-level = "z"` (E to G), rejected | 45,784 B |
+| `panic = "abort"` (E to H), rejected | 22,536 B |
+
+### Decisions
+
+- `strip = true` and `codegen-units = 1` are adopted unconditionally. The cost of stripping: a
+  backtrace printed with `RUST_BACKTRACE=1` shows addresses instead of function names. The panic
+  message and its `file:line` are unaffected, because they are string data, not symbols. A
+  profiler needs symbols: `./scripts/dev.sh footprint symbols` builds an unstripped copy.
+- The gate for link-time optimisation was: adopt `lto = true` only if row E is at least 30,000 B
+  smaller than row C. It is 46,752 B smaller, so `lto = true` is adopted. The second gate, a
+  build after touching `src/main.rs` under 60 seconds, also passes (table below).
+- `opt-level` stays 3. Our own code is under a fifth of the machine code, so optimising for size
+  mostly shrinks the standard library, and it slows the request path (parsing, SHA-256). The
+  price of this decision is 37,488 B (`"s"`) or 45,784 B (`"z"`).
+- `panic` stays `"unwind"`: a panic in one request ends that request, not every connection in
+  progress. The price is 22,536 B. Unit tests always unwind, so row H changes only the server.
+
+### Build and test time (measured)
+
+Wall time of `./scripts/dev.sh build` and `./scripts/dev.sh test` right after `touch src/main.rs`,
+with the shell's `time`, one run each, on the same laptop. `cargo test --release` pays for
+link-time optimisation too.
+
+| Command | Before the profile | After |
+|---|---|---|
+| `./scripts/dev.sh build` | 2.3 s | 10.0 s |
+| `./scripts/dev.sh test` | 6.3 s | 21.2 s |
+
+### The report before and after
+
+| Key | Before | After |
+|---|---|---|
+| `exe.file` | 818,768 B | 552,232 B |
+| `exe.loaded` | 618,462 B | 548,861 B |
+| `exe.text` | 405,739 B | 378,186 B |
+| `exe.rodata` | 92,340 B | 91,866 B |
+| `exe.unwind` | 71,720 B | 46,520 B |
+| `exe.reloc` | 25,632 B | 14,112 B |
+| `exe.other` | 23,031 B | 18,177 B |
+| `exe.not_loaded` | 200,306 B | 3,371 B |
+| `proc.rss` | 3,060 kB | 2,964 kB |
+| `proc.pss` | 1,008 kB | 901 kB |
+| `map.exe` | 612 kB | 516 kB |
+| `warm.proc.rss` | 3,848 kB | 3,756 kB |
+
+Stripping changes only the file. Link-time optimisation also shrinks what is loaded, by
+69,601 B, and the executable's resident pages by 96 kB.
+
 ## What is not worth doing, with the numbers
 
 From the planning of this topic (#51). Numbers marked as estimates are not measured yet.
@@ -165,8 +256,8 @@ From the planning of this topic (#51). Numbers marked as estimates are not measu
 | Smaller thread stacks | 0 kB resident; 31 MB of address space | Each worker touches 8 kB of its 2 MiB (measured, unchanged after 3,200 requests). A panic that prints a backtrace needs far more stack than a request. `event-loop` reduces the threads anyway. |
 | Limiting allocator arenas in code | up to 0.7 MB resident after load, 983 MB of address space | The call is glibc-only and does not exist in musl. The cause disappears with `event-loop` (fewer threads) and `http-core` (no per-request page copy). If needed before then, `MALLOC_ARENA_MAX=2` in the service environment does it with no code. |
 | Packing `Registration` | about 25 kB in total | One registration is 136 B inline plus 240 B of heap for its six strings, 376 B (computed from the struct and a sample of 90). Times 105 that is 38.6 kB. |
-| `opt-level = "s"` or `"z"` | 15 to 25 KB (estimate; measured in the matrix) | Slows the request path for 3% of the file. |
-| `panic = "abort"` | 15 to 35 KB (estimate; measured in the matrix) | One panic would stop everything. |
+| `opt-level = "s"` or `"z"` | 37,488 B or 45,784 B (measured, see "Compiler profile") | Slows the request path for 7 to 8% of the file. |
+| `panic = "abort"` | 22,536 B (measured, see "Compiler profile") | One panic would stop everything. |
 | Removing the backtrace symbolizer | 171 KB | Needs a nightly compiler and a rebuilt standard library; breaks "a plain Rust installation builds it". |
 | An executable packer | file only | It unpacks into anonymous memory, so resident memory that the kernel could drop becomes memory it cannot. |
 | Static glibc | nothing over musl | Its name resolution loads shared libraries at run time. |

@@ -5,3 +5,11 @@ edition = "2024"
 default-run = "d2-web-server"
 
 [dependencies]
+
+# Measured with `./scripts/dev.sh footprint matrix`; the numbers are in docs/FOOTPRINT.md.
+[profile.release]
+opt-level = 3        # speed over size: "s" would save only 37,488 B and slows parsing and SHA-256
+strip = true         # drop the symbol tables: a quarter of the file, never loaded into memory
+codegen-units = 1    # compile the crate as one unit so the optimiser sees all of it (22,840 B less)
+lto = true           # optimise our code and the standard library together (46,752 B less than without)
+panic = "unwind"     # a panic ends one request, not the server: see docs/FOOTPRINT.md

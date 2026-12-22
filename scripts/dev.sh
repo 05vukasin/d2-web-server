@@ -17,6 +17,7 @@
 #   ./scripts/dev.sh size             sizes that matter: binary, page, page gzipped
 #   ./scripts/dev.sh footprint        build, then break down the executable and resident memory
 #   ./scripts/dev.sh footprint symbols   code and data per part of the program (docs/FOOTPRINT.md)
+#   ./scripts/dev.sh footprint matrix    build eight release profiles, print bytes and seconds of each
 #   ./.bin/server --page              print the front end as served (joined by build.rs) and exit
 #   .bin/loadgen is the load generator (docs/LOADGEN.md)
 set -euo pipefail
@@ -70,8 +71,40 @@ case "${1:-}" in
           python3 scripts/footprint.py symbols "$CARGO_TARGET_DIR/release/d2-web-server"
         '
         ;;
-      *) echo "usage: ./scripts/dev.sh footprint [report|symbols]"; exit 1 ;;
+      # Eight builds, one after another under one lock. Every row sets all five profile keys,
+      # so the result does not depend on what Cargo.toml says. Row A is Cargo's default release
+      # profile: its strip default is "debuginfo", not "none" (which keeps the standard library's
+      # debug information and gives a file six times larger). Nothing is copied to .bin/server;
+      # run `./scripts/dev.sh build` afterwards to get the real binary back.
+      matrix)
+        locked bash -c '
+          set -euo pipefail
+          #    name opt strip     cgu lto   panic
+          rows="A    3   debuginfo 16 false unwind
+                B    3   symbols 16  false unwind
+                C    3   symbols 1   false unwind
+                D    3   symbols 1   thin  unwind
+                E    3   symbols 1   fat   unwind
+                F    s   symbols 1   fat   unwind
+                G    z   symbols 1   fat   unwind
+                H    3   symbols 1   fat   abort"
+          printf "%-4s %-3s %-9s %-3s %-5s %-6s %10s %8s\n" row opt strip cgu lto panic bytes seconds
+          while read -r name opt strip cgu lto panic; do
+            start=$SECONDS
+            nice cargo build --release --quiet \
+              --config "profile.release.opt-level=$( [ "$opt" = 3 ] && echo 3 || echo "\"$opt\"" )" \
+              --config "profile.release.strip=\"$strip\"" \
+              --config "profile.release.codegen-units=$cgu" \
+              --config "profile.release.lto=$( [ "$lto" = false ] && echo false || echo "\"$lto\"" )" \
+              --config "profile.release.panic=\"$panic\""
+            bytes=$(stat -c %s "$CARGO_TARGET_DIR/release/d2-web-server")
+            printf "%-4s %-3s %-9s %-3s %-5s %-6s %10d %8d\n" \
+              "$name" "$opt" "$strip" "$cgu" "$lto" "$panic" "$bytes" $((SECONDS - start))
+          done <<< "$rows"
+        '
+        ;;
+      *) echo "usage: ./scripts/dev.sh footprint [report|symbols|matrix]"; exit 1 ;;
     esac
     ;;
-  *) sed -n '2,21p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 1 ;;
+  *) sed -n '2,22p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac
