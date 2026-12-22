@@ -12,16 +12,15 @@ function showQR(p){
     <p class="small">REF ${p.ref}</p>
     <p class="small">${p.fee?'Pokaži kod na kasi i plati startninu.':'Bez startnine. Kod pokaži pri preuzimanju startnog paketa.'}</p>
     <div class="center"><button type="button" class="chip px" id="again">NOVA PRIJAVA</button></div>`;
-  frame();
 }
 qrv.addEventListener('click',e=>{
   const c=e.target.closest('[data-num]');if(c){showQR(people.find(p=>p.num===+c.dataset.num));return}
-  if(e.target.closest('#again')){openForm();frame()}
+  if(e.target.closest('#again'))openForm();
 });
 go.addEventListener('click',()=>{
   const m=mineList();burst(go,m.length?'#ffd400':'#ff2e88');
   if(m.length)showQR(m.at(-1));else openForm();
-  if(!dlg.open)dlg.showModal();frame();sync();
+  if(!dlg.open)dlg.showModal();sync();
 });
 $('close').addEventListener('click',()=>dlg.close());
 /* the popup can be opened from the keyboard while the first screen is scrolled away (clock.js) */

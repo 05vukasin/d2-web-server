@@ -37,9 +37,9 @@ function shape(wc,hc,seed,inside,erode=.14){
   const both=fill.map((v,i)=>v|line[i]);
   return {m,W,H,fill:runs(fill,W,H,-m,-m),line:runs(line,W,H,-m,-m),both:runs(both,W,H,-m,-m),deb:runs(deb,W,H,-m,-m)};
 }
-const svgShape=(s,o)=>`<svg viewBox="${-s.m} ${-s.m} ${s.W} ${s.H}" shape-rendering="crispEdges" ${o.size||''} aria-hidden="true">
+const svgShape=(s,o)=>`<svg viewBox="${-s.m} ${-s.m} ${s.W} ${s.H}" shape-rendering="crispEdges" ${o.size} aria-hidden="true">
   <path d="${s.both}" fill="${o.shadow}" transform="translate(1 1)"/><path d="${s.line}" fill="${o.line}"/><path d="${s.fill}" fill="${o.fill}"/>${o.inner||''}
-  <path d="${s.deb}" fill="${o.deb}" class="free"/></svg>`;
+  <path d="${s.deb}" fill="${o.deb}"/></svg>`;
 
 /* capsule button with pixel text */
 /* The shine strip is white at 40 % over the button colour. It used to be a group of cells with

@@ -7,7 +7,6 @@ function jmbg(v){
   const dd=+v.slice(0,2),mm=+v.slice(2,4),yyy=+v.slice(4,7),y=yyy>=900?1000+yyy:2000+yyy,b=new Date(y,mm-1,dd);
   return b.getMonth()===mm-1&&b.getDate()===dd?b:null;
 }
-const age=(b,on)=>on.getFullYear()-b.getFullYear()-((on.getMonth()<b.getMonth()||(on.getMonth()===b.getMonth()&&on.getDate()<b.getDate()))?1:0);
 /* A bad field: its label turns pink, and its input says so to a screen reader. */
 const mark=(id,bad)=>{const l=$(id);l.classList.toggle('bad',bad);l.lastChild.setAttribute('aria-invalid',bad)};
 /* What is wrong with a marked input, told by its kind: e-mail, digits (JMBG), password, user name, name. */
@@ -16,7 +15,7 @@ const why=i=>i.type==='email'?ERR.bad_email:i.inputMode?ERR.bad_jmbg:i.type==='p
    what must be fixed (f), and the button b shakes. */
 function fail(e,msg,f,b){say(e,msg);f?.focus();if(b)shake(b)}
 /* the field a rejection of the server is about */
-const FIELD={name_mismatch:'l-name',unknown_citizen:'l-jmbg',bad_jmbg:'l-jmbg',bad_email:'l-mail'};
+const FIELD={bad_jmbg:'l-jmbg',bad_email:'l-mail'};
 /* A pasted JMBG often brings a space or a quote. A length limit on the field would cut the last
    digit off instead, so the field has none: keep the digits, at most 13, as the visitor types. */
 for(const id of['f-jmbg','m-jmbg','a-j'])$(id).oninput=e=>{const t=e.target,v=t.value.replace(/\D/g,'').slice(0,13);if(v!==t.value)t.value=v};
@@ -34,7 +33,7 @@ form.addEventListener('submit',async e=>{
   const rs={race:races[race].km,shirt:size},v=editing?editing.vip:acct&&vip;
   try{res=await post(editing?'/api/account/reg/edit':acct?'/api/account/reg':'/api/register',
     editing?{num:editing.num,...rs}:acct?{...rs,package:vip?'vip':''}:{name,jmbg:j,email:mail,...rs});d=await res.json()}
-  catch{return fail(err,'Nema veze sa serverom.',0,submit)}
+  catch{return fail(err,OFFLINE+'.',0,submit)}
   if(res.status===401){gone(ERR.no_session);return}
   if(!res.ok){const f=FIELD[d.error];if(f)mark(f,true);return fail(err,v&&d.error==='full'?'Nema više slobodnih VIP mesta.':errText(d.error),f&&$(f).lastChild,submit)}
   /* The answer is everything the page needs: the registration with its QR matrix goes to the
@@ -56,6 +55,6 @@ form.addEventListener('submit',async e=>{
     <p class="small">${acct?'Prijava je sačuvana na tvom nalogu. Pronađi je pod MOJE PRIJAVE.':'Ovaj uređaj pamti prijavu: možeš je otkazati iz liste do 48 h pre starta. Kod za otkazivanje sa drugog uređaja je u potvrdi. QR za kasu je na dugmetu MOJ QR.'}</p>`;
   views('done',`Prijava je uspela. Startni broj ${p.num}. ${st}.`);burst(dlg,r.c);
   form.reset();setSize('');
-  sel=race;q.value='';await own(d.v,moved&&(()=>{if(old)entries.delete(old);put(p)}));frame();
+  sel=race;q.value='';await own(d.v,moved&&(()=>{if(old)entries.delete(old);put(p)}));
 });
 
