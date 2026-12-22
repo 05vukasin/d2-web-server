@@ -21,7 +21,9 @@ WorkingDirectory=/var/lib/d2
 # A symbolic link to the active release; an update swaps the link and restarts.
 ExecStart=/opt/d2/current/d2-web-server
 
-# Come back after a crash or a kill, but not after a clean stop.
+# Come back after a crash or a kill, but not after a clean stop. This includes the deliberate abort
+# after a panic that poisoned shared state (docs/FOOTPRINT.md, "Panic strategy"): the journal
+# rebuilds the state on the next start.
 Restart=on-failure
 # Wait one second between a crash and the next start.
 RestartSec=1

@@ -114,6 +114,20 @@ impl App {
         })
     }
 
+    /// True when a thread panicked while holding one of our locks. The data behind a poisoned
+    /// lock may be half-updated, so the caller must stop the process, not serve from it
+    /// (`pool::serve_guarded`). Every lock the server takes while serving is here: the state,
+    /// the journal, the password-hash gate, the sessions and the current set of prepared
+    /// responses. (The limiter and the connection table hold no lock.) A lock added to `App`
+    /// later joins this list.
+    pub fn poisoned(&self) -> bool {
+        self.state.is_poisoned()
+            || self.journal.is_poisoned()
+            || self.hash_gate.is_poisoned()
+            || self.sessions.poisoned()
+            || self.published.poisoned()
+    }
+
     /// A change goes to disk first (one write, then fdatasync) and only then takes effect.
     /// Returns the change's sequence number, the new version of the state.
     fn log(&self, event: &Event) -> io::Result<u64> {
@@ -968,6 +982,118 @@ mod tests {
         drop(app);
         assert_eq!(seen(&App::open(path).unwrap()), running);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    /// `poisoned()` sees a panic under each lock `App` holds itself; the sessions and the
+    /// prepared responses have the same test in their own modules.
+    #[test]
+    fn a_panic_under_a_lock_is_detected() {
+        let dir = std::env::temp_dir().join(format!("d2-store-{}-poison", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        crypto::init().unwrap(); // a new journal's id is random; every Linux has /dev/urandom
+        let app = App::open(dir.to_str().unwrap()).unwrap(); // temp_dir is valid UTF-8 here
+        assert!(!app.poisoned());
+
+        // Each thread takes one lock and panics while holding it. `join` returns the panic as
+        // an error, which is ignored: the poisoned lock is what is checked.
+        std::thread::scope(|scope| {
+            let _ = scope.spawn(|| {
+                let _state = app.state.write().unwrap();
+                panic!("a test panics while holding the state lock");
+            }).join();
+        });
+        assert!(app.poisoned(), "state");
+        app.state.clear_poison();
+        assert!(!app.poisoned());
+
+        std::thread::scope(|scope| {
+            let _ = scope.spawn(|| {
+                let _journal = app.journal.lock().unwrap();
+                panic!("a test panics while holding the journal lock");
+            }).join();
+        });
+        assert!(app.poisoned(), "journal");
+        app.journal.clear_poison();
+        assert!(!app.poisoned());
+
+        std::thread::scope(|scope| {
+            let _ = scope.spawn(|| {
+                let _gate = app.hash_gate.lock().unwrap();
+                panic!("a test panics while holding the password-hash gate");
+            }).join();
+        });
+        assert!(app.poisoned(), "hash gate");
+        drop(app);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// Where the child process of the next test keeps its data. Read only by this test module;
+    /// the server itself has no way to make a request panic.
+    const CHILD_DIR: &str = "D2_TEST_POISON_DIR";
+
+    /// The panic policy for a poisoned lock, end to end in a separate process (an abort would end
+    /// the test run itself): the child registers three people, then a "request" panics between
+    /// writing a journal line and changing the state, with the state lock held. The child must
+    /// die of SIGABRT after printing the fatal line, and a restart on the same folder must bring
+    /// back every acknowledged registration.
+    #[test]
+    fn a_panic_under_a_lock_stops_the_server_and_the_journal_brings_it_back() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let dir = std::env::temp_dir().join(format!("d2-store-{}-abort", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        // The test executable runs only the ignored child test below. `ulimit -c 0` keeps the
+        // abort from leaving a core dump behind.
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("ulimit -c 0; exec \"$0\" \"$@\"")
+            .arg(std::env::current_exe().unwrap()) // the test executable exists while it runs
+            .args(["--exact", "store::tests::poisoned_child", "--ignored", "--nocapture", "--test-threads=1"])
+            .env(CHILD_DIR, &dir)
+            .output()
+            .unwrap(); // `sh` exists on every Linux machine
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.signal(), Some(6), "the child must end with SIGABRT: {:?}\n{}", out.status, stderr);
+        assert!(stderr.contains("a test request panics with the state lock held"), "{}", stderr);
+        assert!(
+            stderr.contains("fatal: a request panicked while changing shared state; stopping so that a restart replays the journal"),
+            "{}",
+            stderr
+        );
+
+        let app = App::open(dir.to_str().unwrap()).unwrap(); // temp_dir is valid UTF-8 here
+        assert!(!app.poisoned());
+        let state = app.state.read().unwrap();
+        let nums: Vec<u16> = state.regs.iter().map(|r| r.num).collect();
+        // 101 to 103 were acknowledged. 104 was synced to the journal before the panic, so the
+        // replay applies it too: the journal, not the half-changed memory, is the truth.
+        assert_eq!(nums, [101, 102, 103, 104]);
+        drop(state);
+        drop(app);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// The child of the test above. Ignored in a normal run, and without `CHILD_DIR` it does
+    /// nothing, so `--include-ignored` is harmless.
+    #[test]
+    #[ignore]
+    fn poisoned_child() {
+        let Ok(dir) = std::env::var(CHILD_DIR) else { return };
+        crypto::init().unwrap(); // a new journal's id is random; every Linux has /dev/urandom
+        let app = App::open(&dir).unwrap();
+        {
+            let mut state = app.state.write().unwrap();
+            for num in [101, 102, 103] {
+                app.commit(&mut state, &Event::Registered(reg(num, Race::Half))).unwrap();
+            }
+        }
+        // What a worker does with a request, with a handler that panics half-way through a change.
+        crate::pool::serve_guarded(&app, || {
+            let _state = app.state.write().unwrap();
+            app.log(&Event::Registered(reg(104, Race::Half)))?;
+            panic!("a test request panics with the state lock held");
+        });
+        // Reached only if the policy failed to stop the process; the parent sees exit status 0.
     }
 
     #[test]

@@ -305,6 +305,50 @@ What each step saves:
   price of this decision is 37,488 B (`"s"`) or 45,784 B (`"z"`).
 - `panic` stays `"unwind"`: a panic in one request ends that request, not every connection in
   progress. The price is 22,536 B. Unit tests always unwind, so row H changes only the server.
+  What the server does after a panic is the next section.
+
+## Panic strategy
+
+Rust can either unwind the stack on a panic or abort the process. The choice above is to unwind,
+and `src/pool.rs` (`serve_guarded`) turns it into one rule: **one request dies, the server stops
+only if shared state is poisoned.**
+
+| | `panic = "abort"` (row H) | unwinding without a policy (before #49) | unwinding with the policy (now) |
+|---|---|---|---|
+| Executable | 529,696 B, 22,536 B less | 552,232 B | 552,232 B (row E) |
+| A panic with no lock held | the process ends, with every connection in progress | the connection is dropped, the server carries on | the connection is dropped, the server carries on |
+| A panic while a lock is held | the process ends | the lock is poisoned; every later `unwrap()` on it panics, so the process stays alive and answers nobody, and a supervisor sees a healthy process. Memory and the journal may disagree until a restart | the process aborts at once; the supervisor restarts it and the journal rebuilds the state |
+| One input that panics, repeated | keeps the whole site down | costs one connection each time | costs one connection each time |
+
+What happens, step by step:
+
+- A panic while serving a request, with every lock clean: the stream lived inside the handler,
+  so unwinding drops it and closes the connection. The worker prints
+  `a request handler panicked; its connection was dropped, the server carries on` and takes the
+  next connection.
+- A panic that leaves a lock poisoned (the state, the journal, the password-hash gate, the
+  sessions or the current set of prepared responses; `App::poisoned` lists them all; the limiter
+  and the connection table hold no lock): the data behind it may be half-changed, for example a
+  journal line written and the state not yet updated. The worker prints
+  `fatal: a request panicked while changing shared state; stopping so that a restart replays the journal`
+  and calls `std::process::abort()`. The systemd unit (`deploy/guest/d2.service`) restarts the
+  service after an abort; without a supervisor (on the laptop) the process simply ends with the
+  fatal line, which is better than a server that answers nothing.
+- In both cases the standard panic hook prints the panic message and its `file:line` first.
+- `abort()` skips destructors. Nothing is lost by that: every journal line is written and synced
+  before the change it describes takes effect, so the restart replays every acknowledged change.
+- Running out of memory does not unwind in Rust: the allocation failure aborts the process,
+  whatever the panic strategy is. The same restart and replay apply.
+
+Both halves are proven by unit tests, not by `test/e2e.py`: the server has no route, setting or
+other way to make a request panic, and must not have one. `pool::tests::a_panic_with_no_lock_held_costs_one_connection`
+panics in a handler and then has the same worker answer a real request.
+`store::tests::a_panic_under_a_lock_stops_the_server_and_the_journal_brings_it_back` runs the
+test executable again as a child that registers three people and then panics with the state lock
+held, between the journal write and the state change; the child must die of `SIGABRT` after the
+fatal line, and opening the same folder again must give back all the registrations. The variable
+that tells the child where its folder is exists only in the test code.
+`store::tests::a_panic_under_a_lock_is_detected` checks `poisoned()` lock by lock.
 
 ### Build and test time (measured)
 
