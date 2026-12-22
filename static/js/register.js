@@ -20,21 +20,23 @@ form.addEventListener('submit',async e=>{
   const msg=race<0?'Izaberi trku.':!size?'Izaberi majicu.':form.querySelector('.bad')?'Proveri obeležena polja.':'';
   err.textContent=msg;if(msg){shake();return}
   let res,d;
-  const rs={race:races[race].km,shirt:size};
-  try{res=await post(acct?'/api/account/reg':'/api/register',acct?rs:{name,jmbg:j,email:mail,...rs});d=await res.json()}
+  /* three requests: change an account registration, a new one on the account, a guest's */
+  const rs={race:races[race].km,shirt:size},v=editing?editing.vip:acct&&vip;
+  try{res=await post(editing?'/api/account/reg/edit':acct?'/api/account/reg':'/api/register',
+    editing?{num:editing.num,...rs}:acct?{...rs,package:vip?'vip':''}:{name,jmbg:j,email:mail,...rs});d=await res.json()}
   catch{err.textContent='Nema veze sa serverom.';shake();return}
   if(res.status===401){gone(ERR.no_session);return}
-  if(!res.ok){err.textContent=errText(d.error);shake();return}
+  if(!res.ok){err.textContent=v&&d.error==='full'?'Nema više slobodnih VIP mesta.':errText(d.error);shake();return}
   const p=d.registration,r=races[race];fresh=p.num;if(!acct)hasMine.set(true);
   const digits=cellPath(textCells(String(p.num),0,0),String(p.num).length*6,8);
   done.innerHTML=`<svg viewBox="0 0 ${String(p.num).length*6} 8" shape-rendering="crispEdges" role="img" aria-label="Startni broj ${p.num}">
     <path d="${digits}" fill="var(--shade)" transform="translate(1 1)"/><path d="${digits}" fill="${r.c}"/></svg>
-    <p>${esc(p.name).toUpperCase()}</p><p>${r.km} KM · ${r.day} · MAJICA ${p.shirt}</p>
-    <p>${p.fee?'STARTNINA SE PLAĆA':'BEZ STARTNINE'}</p>
+    <p>${esc(p.name).toUpperCase()}</p><p>${r.km} KM · ${r.day} · MAJICA ${p.shirt}${p.vip?' · VIP':''}</p>
+    <p>${editing?'IZMENJENO':p.fee?'STARTNINA SE PLAĆA':'BEZ STARTNINE'}</p>
     <div class="center"><a class="chip px" id="txt" download="potvrda-${p.num}.txt" href="data:text/plain;charset=utf-8,${encodeURIComponent(d.receipt)}">POTVRDA .TXT</a></div>
     <p class="small">${acct?'Prijava je sačuvana na tvom nalogu. Pronađi je pod MOJE PRIJAVE.':'Ovaj uređaj pamti prijavu: možeš je otkazati iz liste do 48 h pre starta. Kod za otkazivanje sa drugog uređaja je u potvrdi. QR za kasu je na dugmetu MOJ QR.'}</p>`;
   views('done');burst(dlg,r.c);
-  form.reset();size='';sizes.querySelectorAll('.chip').forEach(c=>c.setAttribute('aria-pressed','false'));
+  form.reset();setSize('');
   sel=race;q.value='';await load();frame();
 });
 

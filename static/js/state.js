@@ -21,8 +21,9 @@ async function load(){
        can be cancelled from the list (acct marks the others). */
     const s=JSON.parse(st),m=new Map(acctRegs.map(x=>[x.num,{...x,acct:1}]));own.forEach(x=>m.set(x.num,x));
     skew=s.skew||0;
-    s.races.forEach((t,i)=>Object.assign(races[i],{taken:t.taken,cap:t.capacity,day:when(t.local),start:new Date(t.start*1000)}));
-    people=s.list.map(([num,n,r])=>{const x=m.get(num);return x?{num,n,r,mine:true,acct:x.acct,fee:x.fee,size:x.shirt,ref:x.ref,qr:x.qr}:{num,n,r}});
+    s.races.forEach((t,i)=>Object.assign(races[i],{taken:t.taken,cap:t.capacity,vcap:s.vip,vtaken:0,day:when(t.local),start:new Date(t.start*1000)}));
+    /* a fourth element 1: a VIP registration; the page counts each race's taken VIP places here */
+    people=s.list.map(([num,n,r,v])=>{if(v)races[r].vtaken++;const x=m.get(num);return x?{num,n,r,v,mine:true,acct:x.acct,fee:x.fee,size:x.shirt,ref:x.ref,qr:x.qr}:{num,n,r,v}});
     lastState=st;
     drawTop();show();setGo();drawMy();if(dlg.open&&!form.hidden)drawPick();
   }catch{info.textContent='NEMA VEZE SA SERVEROM'}

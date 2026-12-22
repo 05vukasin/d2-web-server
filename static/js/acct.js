@@ -25,13 +25,15 @@ function gone(msg){
   flag.set('');acct=null;acctRegs=[];drawMy();
   if(msg){if(dlg.open)openAcct(false,msg);else relog=msg}
 }
-/* The label of #me and the view #my, for a guest and for a logged-in visitor. */
+const chip=(a,t)=>`<button class="chip px" type="button" data-a="${a}">${t}</button>`;
+/* The label of #me and the view #my, for a guest and for a logged-in visitor. Under each of the
+   account's registrations: QR, the receipt, and while it is open IZMENI and OTKAŽI. */
 function drawMy(){
   const u=acct&&acct.username.toUpperCase();
   me.textContent=(acct?u+' · ':'')+'MOJE PRIJAVE';
   $('m-l').hidden=!!acct;
   $('m-a').innerHTML=acct?`<p class="who">${esc(u+' · '+acct.name.toUpperCase())}<button class="chip px" type="button" data-a="o">ODJAVA</button></p>
-    ${acctRegs.map(ticketRow).join('')||'<p class="none">Još nemaš prijava.</p>'}
+    ${acctRegs.map(x=>ticketRow(x,`<p data-num="${x.num}">${chip('q','QR')}<a class="chip px" href="/api/account/receipt/${x.num}" download="potvrda-${x.num}.txt">.TXT</a>${x.status==='open'?chip('e','IZMENI')+chip('c','OTKAŽI'):''}</p>`)).join('')||'<p class="none">Još nemaš prijava.</p>'}
     <div class="center"><button class="chip px" type="button" data-a="f">NOVA PRIJAVA</button></div>`:'';
 }
 /* n=false: log in; n=true: new account */
@@ -49,11 +51,15 @@ async function logout(){
 }
 /* every chip with data-a inside the popup */
 dlg.addEventListener('click',e=>{
-  const a=e.target.closest('[data-a]')?.dataset.a;
+  const b=e.target.closest('[data-a]'),a=b?.dataset.a,n=+e.target.closest('[data-num]')?.dataset.num,p=people.find(p=>p.num===n);
   if(a==='l'||a==='n')openAcct(a==='n');
   if(a==='b')openMy();
   if(a==='o')logout();
   if(a==='f'){openForm();frame()}
+  /* the registration by its number now: after an edit it may have a new one (load) */
+  if(a==='q')showQR(p);
+  if(a==='e'){openForm(acctRegs.find(x=>x.num===n));frame()}
+  if(a==='c')drop(b,p,'OTKAŽI');
 });
 auth.addEventListener('submit',async e=>{
   e.preventDefault();

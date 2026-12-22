@@ -18,8 +18,8 @@ function show(){
     if(!li){li=document.createElement('li');rows.set(p.num,li);list.append(li);li.style.animationDelay=Math.min(made++,12)*18+'ms'}
     // Refill first, then decide about the cancel button: refilling removes the button.
     if(li.dataset.k!==key){li.dataset.k=key;li.style.setProperty('--c',races[p.r].c);li.innerHTML=`<i></i><b>${p.num}</b><span>${esc(p.n)}</span>`}
-    li.className=(p.num===fresh?'new ':'')+(p.mine?'mine':'');
-    const can=p.mine&&!p.acct&&days(races[p.r].start)>0,btn=li.querySelector('.cx');
+    li.className=(p.num===fresh?'new ':'')+(p.mine?'mine':'')+(p.v?' v':'');
+    const can=p.mine&&days(races[p.r].start)>0,btn=li.querySelector('.cx');
     if(can&&!btn)li.insertAdjacentHTML('beforeend',`<button class="cx" type="button" data-num="${p.num}" aria-pressed="false" aria-label="Otkaži prijavu ${p.num}">${X}</button>`);
     else if(!can&&btn)btn.remove();
     const on=(sel<0||p.r===sel)&&(!t||norm(p.n).includes(t)||String(p.num).startsWith(t));
@@ -34,16 +34,18 @@ function show(){
 }
 q.addEventListener('input',show);
 const X=$('close').innerHTML;
-list.addEventListener('click',async e=>{
-  const b=e.target.closest('.cx');if(!b)return;
+/* Cancel p with two presses of b: the first arms it for 3 s, then it shows idle again. Used by
+   the list's button and by OTKAŽI in "my registrations" (acct.js). A registration this device
+   holds by its cookie goes to /api/mine, one known only through the account to the account. */
+async function drop(b,p,idle){
   if(b.getAttribute('aria-pressed')!=='true'){
     b.setAttribute('aria-pressed','true');b.innerHTML='OTKAŽI?';
-    setTimeout(()=>{if(b.isConnected){b.setAttribute('aria-pressed','false');b.innerHTML=X}},3000);return;
+    setTimeout(()=>{if(b.isConnected){b.setAttribute('aria-pressed','false');b.innerHTML=idle}},3000);return;
   }
-  const p=people.find(p=>p.num===+b.dataset.num);if(!p)return;
   burst(b,races[p.r].c);
-  const res=await post('/api/mine/cancel',{num:p.num}).catch(()=>null);
+  const res=await post(p.acct?'/api/account/reg/cancel':'/api/mine/cancel',{num:p.num}).catch(()=>null);
   if(!res||!res.ok)info.textContent=res?errText((await res.json()).error).toUpperCase():'NEMA VEZE SA SERVEROM';
   load();
-});
+}
+list.addEventListener('click',e=>{const b=e.target.closest('.cx'),p=b&&people.find(p=>p.num===+b.dataset.num);if(p)drop(b,p,X)});
 

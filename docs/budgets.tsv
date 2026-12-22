@@ -1,6 +1,6 @@
 key	max	comment
 page_head_bytes	206	the gzip answer: Content-Encoding, Vary, a weak ETag and Cache-Control (#69)
-page_body_bytes	15700	the page as gzip -9 (15667 with the account views of #20; 14195 before them), rounded up to 100. With its 206 B of headers the page is 1393 B over the first flight of 14480: accepted by the owner for the homework's account requirement
+page_body_bytes	16500	the page as gzip -9 (16443 with VIP, editing and cancelling of #22, +776; 15667 with the account views of #20; 14195 before them), rounded up to 100. With its 206 B of headers the page is 2169 B over the first flight of 14480: accepted by the owner for the homework's account requirement
 state_304_bytes	74	the whole "nothing new" answer
 state_body_bytes	2631	all regular places taken; +8 B for "vip":5, the VIP places per race (#21). Every VIP registration adds 2 B (",1") to its list entry
 syscalls_state_304	11	10.0 in CI; one above, because futex moves with scheduling

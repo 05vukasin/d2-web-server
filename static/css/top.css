@@ -15,9 +15,9 @@
 @media (hover:hover){.tok:hover .ring{animation:spin 2.4s steps(20) infinite}.tok:hover,.pbtn:hover{transform:scale(1.06)}}
 .tok:active{transform:scale(.94)}
 .tok:focus-visible,.pbtn:focus-visible,.x:focus-visible{outline:var(--p) solid var(--yel);outline-offset:2px}
-.tokens.sel .tok[aria-pressed=false],.pick.has .tok[aria-pressed=false],.tok:disabled{opacity:.5}
+.tokens.sel .tok[aria-pressed=false],.pick.has .tok[aria-pressed=false],.tok:disabled,.chip:disabled{opacity:.5}
 dialog:focus{outline:none}
-.tok:disabled{cursor:not-allowed}
+.tok:disabled,.chip:disabled{cursor:not-allowed}
 .tok .free{animation:twk 1.8s steps(1) infinite}
 #info{margin:0;font-size:12px;letter-spacing:.06em;padding:6px 10px;background:var(--shade);color:#fff}
 
