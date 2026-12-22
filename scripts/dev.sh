@@ -15,6 +15,7 @@
 #   ./scripts/dev.sh shot URL OUT.png [WIDTH,HEIGHT]   screenshot with headless Chromium
 #   ./scripts/dev.sh size             sizes that matter: binary, page, page gzipped
 #   ./.bin/server --page              print the front end as served (joined by build.rs) and exit
+#   .bin/loadgen is the load generator (docs/LOADGEN.md)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -33,6 +34,7 @@ build() {
     nice cargo build --release --quiet
     # The shared target directory is overwritten by whoever builds next, so keep our own copy.
     cp "$CARGO_TARGET_DIR/release/d2-web-server" "'"$ROOT"'/.bin/server"
+    cp "$CARGO_TARGET_DIR/release/loadgen" "'"$ROOT"'/.bin/loadgen"
   '
 }
 
@@ -54,5 +56,5 @@ case "${1:-}" in
     printf 'page              %8d bytes\n' "$(.bin/server --page | wc -c)"
     printf 'page, gzip -9     %8d bytes\n' "$(.bin/server --page | gzip -9c | wc -c)"
     ;;
-  *) sed -n '2,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 1 ;;
+  *) sed -n '2,18p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac
