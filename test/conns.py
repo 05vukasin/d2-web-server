@@ -1,0 +1,306 @@
+#!/usr/bin/env python3
+"""Connection checks of the event loop (docs/EVENT_LOOP.md): silent, slow, broken and greedy clients.
+
+  ./scripts/dev.sh e2e                      (builds, runs test/e2e.py, then this)
+  python3 test/conns.py path/to/server-binary
+
+Starts its own servers on free ports with temporary data folders, prints one line per check and
+exits with 0 only if all of them pass. Standard library only. The timing bounds are generous on
+purpose (a second where the loop needs milliseconds): they separate "answered at once" from
+"waited for a worker", which took 2.6 s with the thread pool, and they hold on a busy laptop.
+
+With IO=threads the checks are skipped: they describe the event loop, and the pool fails the
+first of them by design (that is why the loop exists).
+"""
+import os
+import resource
+import shutil
+import socket
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+from pathlib import Path
+
+import e2e
+from e2e import ANA, ROOT, Server, check
+
+GENEROUS = 1.0      # seconds: "at once", for a loop that answers in about a millisecond
+DEADLINE = 5        # DEADLINE_SECS of src/event_loop.rs; a connection is closed between 5 and 6 s
+SILENT = 5000       # silent connections for the memory and delay checks
+
+
+def proc_status(pid):
+    """{field: first word} of /proc/PID/status, e.g. {"Threads": "1", "VmRSS": "1234"} (kB)."""
+    out = {}
+    for line in Path(f"/proc/{pid}/status").read_text().splitlines():
+        name, _, value = line.partition(":")
+        words = value.split()
+        if words:
+            out[name] = words[0]
+    return out
+
+
+def fds(pid):
+    """How many descriptors the server has open right now."""
+    return len(os.listdir(f"/proc/{pid}/fd"))
+
+
+def wait_for_fds(pid, target, limit):
+    """Waits up to `limit` seconds until the server holds at most `target` descriptors."""
+    deadline = time.time() + limit
+    while time.time() < deadline:
+        if fds(pid) <= target:
+            return True
+        time.sleep(0.05)
+    return fds(pid) <= target
+
+
+def silent(port, n):
+    """`n` connections that send nothing."""
+    return [socket.create_connection(("127.0.0.1", port), timeout=10) for _ in range(n)]
+
+
+def status_line(port, payload, nodelay=False, pieces=None, pause=0.0):
+    """Sends `payload` (whole, or in `pieces` with `pause` between them) and returns the first
+    line of the answer, or the error text."""
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as s:
+        if nodelay:
+            s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        try:
+            for piece in pieces or [payload]:
+                s.sendall(piece)
+                time.sleep(pause)
+            return s.recv(4096).split(b"\r\n")[0]
+        except OSError as e:
+            return repr(e).encode()
+
+
+def registration(person, race="10"):
+    body = urllib.parse.urlencode({**person, "race": race, "shirt": "M"}).encode()
+    return (b"POST /api/register HTTP/1.1\r\nHost: x\r\nContent-Type: application/x-www-form-urlencoded\r\n"
+            b"Content-Length: %d\r\n\r\n%s" % (len(body), body))
+
+
+def timed_get(srv):
+    t = time.time()
+    try:
+        status = srv.request("GET", "/api/state")[0]
+    except OSError as e:
+        status = repr(e)
+    return status, time.time() - t
+
+
+def closed_after(sock):
+    """Seconds until the server closes `sock` (recv returns b""), measured from now."""
+    t = time.time()
+    try:
+        data = sock.recv(4096)
+    except OSError as e:
+        data = repr(e).encode()
+    return data, time.time() - t
+
+
+def main():
+    binary = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / ".bin" / "server").resolve()
+    if e2e.IO_THREADS:
+        print("conns.py: skipped, IO=threads selects the thread pool; these checks are for the event loop")
+        return
+    # This process holds thousands of sockets; raise its own soft limit (the server raises its own).
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
+    n_silent = SILENT if hard == resource.RLIM_INFINITY or hard >= SILENT + 1000 else hard - 500
+    if n_silent != SILENT:
+        print(f"note: the open file limit is {hard}, so {n_silent} silent connections instead of {SILENT}")
+
+    data = Path(tempfile.mkdtemp(prefix="marathon-conns-"))
+    shutil.copy(ROOT / "data" / "citizens.csv", data / "citizens.csv")
+    srv = Server(binary, data)
+    srv.start()
+    pid = srv.proc.pid
+    try:
+        section_silent(srv, pid, n_silent)
+        section_deadlines(srv, pid)
+        section_pieces_and_limits(srv, pid)
+    finally:
+        srv.stop()
+        shutil.rmtree(data, ignore_errors=True)
+    section_full_table(binary)
+
+    print()
+    if e2e.failures:
+        print(f"{len(e2e.failures)} check(s) failed")
+        sys.exit(1)
+    print("all connection checks passed")
+
+
+def section_silent(srv, pid, n_silent):
+    print("silent connections")
+    check("the server runs one thread", proc_status(pid).get("Threads") == "1", proc_status(pid).get("Threads"))
+    base_fds = fds(pid)
+
+    # The thread pool has 16 workers: 32 silent connections held all of them and the next
+    # client waited about 2.6 s for a worker (docs/BASELINE.md).
+    held = silent(srv.port, 32)
+    time.sleep(0.2)
+    t = time.time()
+    status, d = srv.json("POST", "/api/register", {**ANA, "race": "10", "shirt": "M"})[::2]
+    waited = time.time() - t
+    check(f"32 silent connections do not delay a client that registers (201 in {waited:.3f} s)",
+          status == 201 and waited < GENEROUS, (status, d, waited))
+    [c.close() for c in held]
+    # The server notices each close on its next read; wait until it has, so the count below is exact.
+    wait_for_fds(pid, base_fds, 3)
+
+    rss_before = int(proc_status(pid)["VmRSS"])
+    held = silent(srv.port, n_silent)
+    # Wait until the server has accepted every one of them.
+    deadline = time.time() + 5
+    while fds(pid) < base_fds + n_silent and time.time() < deadline:
+        time.sleep(0.02)
+    accepted = fds(pid) - base_fds
+    rss_after = int(proc_status(pid)["VmRSS"])
+    times = [timed_get(srv) for _ in range(20)]
+    slowest = max(w for _, w in times)
+    check(f"{n_silent} silent connections do not delay real requests (20 GET, slowest {slowest:.3f} s)",
+          accepted >= n_silent and all(s == 200 for s, _ in times) and slowest < GENEROUS, (accepted, times))
+    growth = rss_after - rss_before
+    check(f"{n_silent} silent connections cost under 2 MB of the server's memory (VmRSS +{growth} kB)",
+          growth < 2048, growth)
+    check("the server still runs one thread", proc_status(pid).get("Threads") == "1", proc_status(pid).get("Threads"))
+    [c.close() for c in held]
+    check("closed connections give their descriptors back", wait_for_fds(pid, base_fds, 3), (fds(pid), base_fds))
+
+
+def section_deadlines(srv, pid):
+    """Every client here waits for the same deadline, so they share one waiting period."""
+    print("deadlines and broken clients")
+    base_fds = fds(pid)
+    results = {}
+
+    def quiet():
+        with socket.create_connection(("127.0.0.1", srv.port), timeout=10) as s:
+            results["silent"] = closed_after(s)
+
+    def dribble():
+        # `GET / HT`, then one byte per second: partial data must not extend the deadline.
+        with socket.create_connection(("127.0.0.1", srv.port), timeout=10) as s:
+            s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            t = time.time()
+            s.sendall(b"GET / HT")
+            for b in b"TP/1.1\r\nHost: x\r\nX-Slow: aaaaaaaaaaaa":
+                try:
+                    s.sendall(bytes([b]))
+                except OSError:
+                    break  # the server closed and the kernel answered with a reset
+                s.settimeout(1.0)
+                try:
+                    if s.recv(4096) == b"":
+                        break
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+            results["dribble"] = time.time() - t
+
+    def never_reads():
+        # Asks for the plain page with a tiny receive buffer and never reads the answer.
+        s = socket.socket()
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024)
+        s.connect(("127.0.0.1", srv.port))
+        s.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+        results["never_reads_socket"] = s  # closed at the end of the section
+
+    def half_and_close():
+        with socket.create_connection(("127.0.0.1", srv.port), timeout=10) as s:
+            s.sendall(b"POST /api/register HTTP/1.1\r\nContent-Length: 100\r\n\r\nname=Ana")
+
+    threads = [threading.Thread(target=f) for f in (quiet, dribble, never_reads, half_and_close)]
+    [t.start() for t in threads]
+    time.sleep(0.3)
+    times = [timed_get(srv) for _ in range(5)]
+    check("a client that never reads its answer and one that closes mid-request do not delay others",
+          all(s == 200 and w < GENEROUS for s, w in times), times)
+    [t.join() for t in threads]
+
+    data, waited = results["silent"]
+    check(f"a silent connection is closed after the deadline ({waited:.2f} s)",
+          data == b"" and DEADLINE - 0.5 <= waited <= DEADLINE + 2, (data, waited))
+    check(f"a dribbling client is closed at the same deadline ({results['dribble']:.2f} s)",
+          results["dribble"] <= DEADLINE + 2, results["dribble"])
+    # The one that never reads still holds its socket on our side; every other connection of this
+    # section is gone, so the server is back to its starting descriptors plus at most that one.
+    check("the server keeps no descriptor of a client that closed mid-request or ran out of time",
+          wait_for_fds(pid, base_fds + 1, 3), (fds(pid), base_fds))
+    results["never_reads_socket"].close()
+    check("nor of the client that never read its answer, once it is gone", wait_for_fds(pid, base_fds, 3),
+          (fds(pid), base_fds))
+
+
+def section_pieces_and_limits(srv, pid):
+    print("requests in pieces and over the limits")
+    request = b"GET /api/state HTTP/1.1\r\nHost: x\r\n\r\n"
+    half = len(request) // 2
+    first = status_line(srv.port, request, nodelay=True, pieces=[request[:half], request[half:]], pause=0.3)
+    check("a request split across two packets is answered", first.startswith(b"HTTP/1.1 200"), first)
+    first = status_line(srv.port, request, nodelay=True, pieces=[bytes([b]) for b in request], pause=0.005)
+    check("a request sent one byte at a time is answered", first.startswith(b"HTTP/1.1 200"), first)
+    body = registration({"name": "Petar Simić", "jmbg": "1503950712045", "email": "petar@example.rs"}, race="21")
+    first = status_line(srv.port, body, nodelay=True, pieces=[bytes([b]) for b in body], pause=0.001)
+    check("a registration sent one byte at a time gets 201", first.startswith(b"HTTP/1.1 201"), first)
+
+    # 9,000 bytes of header plus 4,000 more: the server answers 431 while input is still arriving.
+    # Closing with unread input would make the kernel reset the connection and could destroy the
+    # answer; draining keeps it. Fifty times, because a reset is a race.
+    oversized = b"GET / HTTP/1.1\r\nX: " + b"a" * 9000 + b"\r\n" + b"b" * 4000
+    answers = [status_line(srv.port, oversized) for _ in range(50)]
+    check("the answer to an oversized header survives unread input (431, 50 of 50)",
+          all(a.startswith(b"HTTP/1.1 431") for a in answers), [a for a in answers if not a.startswith(b"HTTP/1.1 431")][:3])
+    huge = b"POST /api/register HTTP/1.1\r\nContent-Length: 999999\r\n\r\n" + b"x" * 20000
+    answers = [status_line(srv.port, huge) for _ in range(20)]
+    check("a body over the limit gets 413 while it is still being sent (20 of 20)",
+          all(a.startswith(b"HTTP/1.1 413") for a in answers), [a for a in answers if not a.startswith(b"HTTP/1.1 413")][:3])
+
+
+def section_full_table(binary):
+    """A second server with a table of 200: 300 silent connections push out the first 100."""
+    print("full table")
+    data = Path(tempfile.mkdtemp(prefix="marathon-conns-full-"))
+    shutil.copy(ROOT / "data" / "citizens.csv", data / "citizens.csv")
+    srv = Server(binary, data)
+    srv.start({"MAX_CONNS": "200"})
+    held = []
+    try:
+        # `start` itself connected once; that connection is closed already.
+        held = silent(srv.port, 300)
+        time.sleep(0.3)
+        closed = 0
+        for s in held[:100]:
+            s.settimeout(3)
+            try:
+                closed += s.recv(1) == b""
+            except OSError:
+                closed += 1  # a reset is a close too
+        still_open = 0
+        for s in held[100:]:
+            s.setblocking(False)
+            try:
+                still_open += s.recv(1) != b""
+            except BlockingIOError:
+                still_open += 1  # nothing to read and not closed: still open
+            except OSError:
+                pass
+        status, waited = timed_get(srv)
+        check(f"a full table closes the oldest silent connections ({closed} of the first 100 closed, "
+              f"{still_open} of the other 200 open)", closed == 100 and still_open == 200, (closed, still_open))
+        check(f"with a full table a real request is answered at once ({waited:.3f} s)",
+              status == 200 and waited < GENEROUS, (status, waited))
+    finally:
+        [s.close() for s in held]
+        srv.stop()
+        shutil.rmtree(data, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()

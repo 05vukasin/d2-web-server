@@ -29,7 +29,8 @@ CITIZENS = ROOT / "data" / "citizens.csv"
 
 # The one place where environment variables for a measured server are set. A setting that would
 # distort a measurement (for example rate limiting) is switched off here, for every script at once.
-SERVER_ENV = {}
+# `IO=threads ./scripts/dev.sh counters` measures the thread pool instead of the event loop.
+SERVER_ENV = {"IO": os.environ["IO"]} if "IO" in os.environ else {}
 
 # Two races share Saturday: one person may enter only one of them (the same rule as test/fill.py).
 SATURDAY = {"21", "10"}

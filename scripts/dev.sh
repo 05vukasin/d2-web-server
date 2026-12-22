@@ -10,7 +10,7 @@
 #
 #   ./scripts/dev.sh build            compile (release) and copy the binary to ./.bin/server
 #   ./scripts/dev.sh test [args]      unit tests (release profile), e.g. `test jmbg`
-#   ./scripts/dev.sh e2e              build, then run the end-to-end API test
+#   ./scripts/dev.sh e2e              build, then run the end-to-end tests (test/e2e.py, test/conns.py)
 #   ./scripts/dev.sh check            build + test + e2e + size + footprint check: run this before a pull request
 #   ./scripts/dev.sh run              build, then run the server (ADDR and DATA are respected)
 #   ./scripts/dev.sh build-small      optional smallest server, nightly + rebuilt std, to ./.bin/server-small
@@ -95,8 +95,8 @@ export -f small_cargo
 case "${1:-}" in
   build) build ;;
   test)  shift; locked nice cargo test --release --quiet "$@" ;;
-  e2e)   build; python3 test/e2e.py "$ROOT/.bin/server" ;;
-  check) build; locked nice cargo test --release --quiet; python3 test/e2e.py "$ROOT/.bin/server"; python3 test/size.py "$ROOT/.bin/server"
+  e2e)   build; python3 test/e2e.py "$ROOT/.bin/server"; python3 test/conns.py "$ROOT/.bin/server" ;;
+  check) build; locked nice cargo test --release --quiet; python3 test/e2e.py "$ROOT/.bin/server"; python3 test/conns.py "$ROOT/.bin/server"; python3 test/size.py "$ROOT/.bin/server"
          locked python3 scripts/footprint.py check "$ROOT/.bin/server" ;;
   run)   build; exec "$ROOT/.bin/server" ;;
   # Row N8 of `footprint small`, the settings that pay (docs/FOOTPRINT.md). Never touches .bin/server.

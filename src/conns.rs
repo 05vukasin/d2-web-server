@@ -11,7 +11,7 @@
 //! list keeps it sorted by deadline: only the front ever needs checking. The same list, walked
 //! from the front, gives the oldest connection when the table is full and room must be made.
 //!
-//! This module makes no system calls of its own; the loop (#28) does all the I/O.
+//! This module makes no system calls of its own; the loop (src/event_loop.rs) does all the I/O.
 
 use std::net::TcpStream;
 use std::sync::Arc;
@@ -29,6 +29,8 @@ pub enum State {
     /// Waiting for (the rest of) a request.
     Reading,
     /// A helper thread is working on the request.
+    // First used by #29, which moves blocking work off the loop.
+    #[allow(dead_code)]
     Handling,
     /// The response is being sent.
     Writing,
@@ -99,6 +101,8 @@ impl Conns {
         Conns { slots: Vec::new(), free: Vec::new(), head: NONE, tail: NONE, live: 0, max }
     }
 
+    // Only the tests read it.
+    #[allow(dead_code)]
     pub fn len(&self) -> usize {
         self.live
     }
@@ -156,6 +160,8 @@ impl Conns {
     }
 
     /// Takes it out of the queue: no deadline while a helper thread works on it.
+    // First used by #29.
+    #[allow(dead_code)]
     pub fn disarm(&mut self, token: u64) {
         if let Some(index) = self.find(token) {
             self.unlink(index);
@@ -197,6 +203,8 @@ impl Conns {
     }
 
     /// Tokens of every live connection, for shutdown.
+    // First used by #30 (signals).
+    #[allow(dead_code)]
     pub fn tokens(&self) -> Vec<u64> {
         let mut out = Vec::with_capacity(self.live);
         for (index, slot) in self.slots.iter().enumerate() {

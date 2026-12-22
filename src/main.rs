@@ -1,6 +1,6 @@
 //! Marathon 2027: the whole service in one program (HTTP server, API, front end and data).
 //!
-//! Suggested reading order: main.rs -> pool.rs -> http.rs -> router.rs -> assets.rs
+//! Suggested reading order: main.rs -> event_loop.rs -> conns.rs -> http.rs -> router.rs -> assets.rs
 //! -> store.rs -> citizens.rs -> model.rs -> receipt.rs -> qr.rs -> jmbg.rs -> date.rs -> crypto.rs
 
 // `unsafe` is allowed in exactly one module, `sys`, where the hand-written system calls live.
@@ -16,13 +16,12 @@ mod alloc_count;
 mod assets;
 mod citizens;
 mod client;
-// Used by the readiness loop (#28); until then only its unit tests use it.
-#[allow(dead_code)]
 mod conns;
 mod crc32;
 mod crypto;
 mod date;
 mod errors;
+mod event_loop;
 mod http;
 mod jmbg;
 mod journal;
@@ -50,10 +49,16 @@ use store::App;
 #[global_allocator]
 static COUNTING: alloc_count::Counting = alloc_count::Counting;
 
+/// `IO=threads` only: the pool's workers.
 const WORKERS: usize = 16;
 // How many finished handshakes the kernel queues before we accept them. `std` hard-codes 128;
 // the kernel silently caps this at /proc/sys/net/core/somaxconn (4096 by default since Linux 5.4).
 const BACKLOG: i32 = 4096;
+/// How many connections the event loop holds at most, unless `MAX_CONNS` says otherwise.
+const DEFAULT_MAX_CONNS: usize = 16_384;
+/// Descriptors kept for everything that is not a connection: the listener, epoll, the journal and
+/// its lock, /dev/urandom, the standard streams, and the files a journal rewrite opens.
+const SPARE_DESCRIPTORS: u64 = 64;
 
 fn main() -> std::io::Result<()> {
     // `--page` prints the joined front end and exits, so its size and hash can be checked
@@ -79,6 +84,29 @@ fn main() -> std::io::Result<()> {
 
     // TRUSTED_PROXY: whose CF-Connecting-IP header is believed (src/client.rs). Exit code 2 if malformed.
     client::configure();
+
+    // IO chooses how connections are served (docs/EVENT_LOOP.md): one event loop (the default)
+    // or the pool of 16 threads (`IO=threads`). Both live in one program so that they can be
+    // compared on the same build; after that comparison one of them is deleted (#32).
+    let threads = match std::env::var("IO").as_deref() {
+        Err(_) | Ok("loop") => false,
+        Ok("threads") => true,
+        Ok(_) => {
+            eprintln!("IO must be loop or threads");
+            std::process::exit(2);
+        }
+    };
+    // MAX_CONNS: the size of the event loop's connection table. Exit code 2 if malformed.
+    let max_conns = match std::env::var("MAX_CONNS") {
+        Err(_) => DEFAULT_MAX_CONNS,
+        Ok(text) => match text.parse::<usize>() {
+            Ok(n) if n > 0 => n,
+            _ => {
+                eprintln!("MAX_CONNS must be a whole number above 0");
+                std::process::exit(2);
+            }
+        },
+    };
 
     // Open /dev/urandom once, now, so that tokens never need a free file descriptor later.
     if let Err(e) = crypto::init() {
@@ -114,6 +142,28 @@ fn main() -> std::io::Result<()> {
     sys::set_backlog(&listener, BACKLOG)?;
     println!("Marathon server listening on http://{}", addr);
 
+    if threads {
+        serve_with_threads(listener, app)
+    } else {
+        let max_conns = connection_limit(max_conns)?;
+        event_loop::run(listener, app, max_conns)
+    }
+}
+
+/// Every connection is a file descriptor, and the usual soft limit (1,024) is far below the
+/// table. The soft limit is raised to `wanted` plus the spare descriptors if the hard limit
+/// allows; otherwise the table shrinks to what the limit leaves. A tiny limit (a test sets 40)
+/// keeps half of it spare. Prints the result in one line.
+fn connection_limit(wanted: usize) -> std::io::Result<usize> {
+    let limit = sys::raise_descriptor_limit(wanted as u64 + SPARE_DESCRIPTORS)?;
+    let spare = SPARE_DESCRIPTORS.min(limit / 2);
+    let max_conns = wanted.min((limit - spare) as usize);
+    println!("Connections: at most {} at a time (descriptor limit {})", max_conns, limit);
+    Ok(max_conns)
+}
+
+/// `IO=threads`: the accept loop and the pool of 16 workers, unchanged from before the event loop.
+fn serve_with_threads(listener: TcpListener, app: Arc<App>) -> std::io::Result<()> {
     // Each worker takes one connection, answers one request and closes it.
     let pool = ThreadPool::new(WORKERS, app);
 

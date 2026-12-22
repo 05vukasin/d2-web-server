@@ -194,7 +194,7 @@ value next to its limit.
 | `exe.loaded` | 570,833 B | 585,728 B | the same |
 | `map.exe` | 544 kB (504 to 556 kB) | 580 kB | the executable's mappings, 572 kB, plus 8 kB |
 | `proc.rss_anon` | 448 kB (440 to 448 kB) | 560 kB | measured times 1.25, rounded up to a multiple of 4 kB |
-| `proc.threads` | 17 | 17 | exactly the measured value: the main thread and 16 workers |
+| `proc.threads` | 17 | 17 | exactly the measured value: the main thread and 16 workers. Since the event loop (#28) the default server runs 1 thread and the limit is 1; `IO=threads` still gives 17 |
 
 Ranges are from 12 more runs of the report on the same executable.
 

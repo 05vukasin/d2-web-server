@@ -1,0 +1,580 @@
+//! The readiness loop: one thread serves every connection (docs/EVENT_LOOP.md).
+//!
+//! The thread pool (`IO=threads`, src/pool.rs) parks one thread inside `read` per connection, so
+//! 16 clients that connect and say nothing hold all 16 workers. Here one thread sleeps in
+//! `epoll_wait` on all sockets at once, and the kernel wakes it only for those that have something
+//! to do. A silent connection is then one entry in the connection table (src/conns.rs), not a
+//! thread.
+//!
+//! Each connection is in one of these states (`conns::State`):
+//!
+//! ```text
+//! accept -> Reading --request complete--> answer -> write --all sent--> close
+//!             |   \                                     \--would block--> Writing --all sent--> close
+//!             |    \--request invalid--> fixed error answer, shut down our side -> Draining -> close
+//!             \--client closed, error or deadline--> close
+//! ```
+//!
+//! Reading it from the top: `run` sets up, `turn` is one sleep and everything that follows it,
+//! `accept_some` takes new connections, `advance` moves one connection as far as it can go
+//! without waiting, and `write_some` is the one place that writes to a socket.
+//!
+//! Level-triggered epoll, chosen on purpose: the kernel reports a socket on every `epoll_wait`
+//! for as long as it is ready, so the loop may read once per wake-up and never lose an event.
+//! (Edge-triggered would report only the change and force reading until `WouldBlock` every time,
+//! with a lost connection as the price of one forgotten read.) The price of level triggering is
+//! that the interest must always match the state: a connection that is not being read must not
+//! be watched for "readable", or `epoll_wait` returns at once, for ever (`interest` below).
+//!
+//! Nothing on this thread may wait, except `epoll_wait` itself. A registration's `fsync` and the
+//! password hash of a log-in still run here (`http::answer_dynamic`) and stop every other client
+//! while they last; moving them to helper threads is #29 (`State::Handling` is for that).
+
+use std::io::{self, ErrorKind, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, TcpListener, TcpStream};
+use std::os::fd::AsFd;
+use std::panic::{self, AssertUnwindSafe};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crate::conns::{Conns, Output, State};
+use crate::prepared::Reader;
+use crate::request::{self, Parsed};
+use crate::store::App;
+use crate::{client, errors, http, sys};
+
+/// The whole request must arrive within this many seconds of accept; partial data does not
+/// extend it. While an answer is being written, each write the client accepts gives this much
+/// again, and a connection that is draining gets it once.
+pub const DEADLINE_SECS: u32 = 5;
+/// The most connections taken per wake-up of the listener. The rest are reported again by the
+/// next `epoll_wait` (level-triggered), so the loop also serves the connections it already has.
+const ACCEPT_BATCH: usize = 64;
+/// The token of the listening socket. The table never hands out tokens this high (conns.rs,
+/// `RESERVED`). #29 adds TOKEN_WAKER = MAX - 1, #30 TOKEN_SIGNAL = MAX - 2.
+const TOKEN_LISTENER: u64 = u64::MAX;
+/// The output buffer keeps its memory between requests up to this much, and starts with the
+/// smaller amount: the same rule as the workers' buffer in src/http.rs.
+const OUT_KEEP: usize = 16 * 1024;
+const OUT_START: usize = 4 * 1024;
+
+/// Serves `listener` for ever. Returns only if `epoll` itself fails, which means a bug.
+pub fn run(listener: TcpListener, app: Arc<App>, max_conns: usize) -> io::Result<()> {
+    // `accept` must answer "nobody is waiting" instead of waiting itself.
+    listener.set_nonblocking(true)?;
+    let mut server = Loop::new(app, max_conns)?;
+    server.epoll.add(listener.as_fd(), sys::READABLE, TOKEN_LISTENER)?;
+    loop {
+        server.turn(&listener)?;
+    }
+}
+
+/// Everything the loop owns. Every buffer is made once, here; serving a prepared answer
+/// allocates nothing (`a_prepared_answer_on_the_loop_allocates_nothing` below).
+struct Loop {
+    epoll: sys::Epoll,
+    conns: Conns,
+    app: Arc<App>,
+    /// The loop's own pointer to the current prepared responses (src/prepared.rs).
+    reader: Reader,
+    /// Every read lands here first. A request that arrives whole (nearly all) is parsed and
+    /// answered straight from this buffer and never copied.
+    scratch: Box<[u8]>,
+    /// An answer built for one request (`http::answer_dynamic`).
+    out: Vec<u8>,
+    /// `TRUSTED_PROXY`, read once (src/client.rs).
+    proxy: Option<IpAddr>,
+    /// The clock of the deadlines: whole seconds since `start`, read once per wake-up.
+    start: Instant,
+    now: u32,
+    /// Trouble is counted, not printed per connection: a write to the terminal can block, and a
+    /// flood would turn into a flood of lines. `report` prints one line at most once per second.
+    accept_failures: u64,
+    refused: u64,
+    panics: u64,
+    reported_at: u32,
+}
+
+impl Loop {
+    fn new(app: Arc<App>, max_conns: usize) -> io::Result<Loop> {
+        Ok(Loop {
+            epoll: sys::Epoll::new()?,
+            conns: Conns::new(max_conns),
+            reader: Reader::new(&app.published),
+            app,
+            scratch: vec![0u8; request::REQUEST_BUFFER].into_boxed_slice(),
+            out: Vec::with_capacity(OUT_START),
+            proxy: client::trusted_proxy(),
+            start: Instant::now(),
+            now: 0,
+            accept_failures: 0,
+            refused: 0,
+            panics: 0,
+            reported_at: 0,
+        })
+    }
+
+    /// One round: sleep until a socket is ready or the earliest deadline is due, handle what is
+    /// ready, close what has expired.
+    fn turn(&mut self, listener: &TcpListener) -> io::Result<()> {
+        let timeout = self.timeout_ms();
+        let ready = self.epoll.wait(timeout)?;
+        self.now = self.start.elapsed().as_secs() as u32;
+        for i in 0..ready {
+            let event = self.epoll.event(i);
+            if event.token == TOKEN_LISTENER {
+                self.accept_some(listener);
+            } else {
+                self.on_event(event);
+            }
+        }
+        // The deadline queue is sorted (every connection waits the same number of seconds), so
+        // only its front is ever looked at, and an idle server checks nothing at all.
+        // Dropping a connection closes its socket, which also removes it from epoll.
+        while let Some(conn) = self.conns.pop_expired(self.now) {
+            drop(conn);
+        }
+        self.report();
+        Ok(())
+    }
+
+    /// How long `epoll_wait` may sleep: until the earliest deadline, or for ever (-1) when no
+    /// connection has one, so an idle server does not wake up at all.
+    fn timeout_ms(&self) -> i32 {
+        let Some(deadline) = self.conns.next_deadline() else { return -1 };
+        let due = Duration::from_secs(deadline as u64);
+        let left = due.saturating_sub(self.start.elapsed());
+        // At most DEADLINE_SECS + 1 seconds, so it fits an i32. The extra millisecond makes up for
+        // `as_millis` rounding down: waking a moment early would only mean sleeping again.
+        left.as_millis() as i32 + 1
+    }
+
+    /// The deadline of a connection that starts waiting now. `now` is rounded down to whole
+    /// seconds, so one second is added: the connection gets between DEADLINE_SECS and
+    /// DEADLINE_SECS + 1 seconds, never less than promised.
+    fn deadline(&self) -> u32 {
+        self.now + DEADLINE_SECS + 1
+    }
+
+    /// Takes up to ACCEPT_BATCH waiting connections and tries to serve each at once.
+    fn accept_some(&mut self, listener: &TcpListener) {
+        for _ in 0..ACCEPT_BATCH {
+            match sys::accept(listener) {
+                Ok(None) => return, // nobody else is waiting
+                Ok(Some((stream, peer))) => self.admit(stream, peer.ip()),
+                Err(_) => {
+                    // Out of descriptors (EMFILE) or kernel memory. The connection stays in the
+                    // kernel's queue and the listener stays readable, so with level triggering
+                    // the next `epoll_wait` would return at once and the loop would spin. Free a
+                    // descriptor by closing the oldest connection that has not sent a request;
+                    // if there is none, pause for 10 ms: the only sleep on this thread.
+                    self.accept_failures += 1;
+                    if self.conns.evict_oldest_reading().is_none() {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    /// A new connection: into the table, then served as far as it can go right now.
+    fn admit(&mut self, stream: TcpStream, peer: IpAddr) {
+        // A full table makes room by closing the oldest connection that has not yet sent a whole
+        // request: whoever holds a slot without asking for anything loses it first. If every
+        // connection is already being answered, the new one is closed at once (dropped here).
+        if self.conns.is_full() && self.conns.evict_oldest_reading().is_none() {
+            self.refused += 1;
+            return;
+        }
+        let token = self.conns.insert(stream, self.deadline());
+        // Most clients send their request right behind the handshake, so it is usually here
+        // already: read it now. A request answered by this call never touches epoll at all, and
+        // the whole connection is accept, read, write, close. Otherwise the connection starts
+        // being watched, for whatever its state now waits for.
+        let Some(state) = self.advance_guarded(token, Some(peer)) else { return };
+        let Some(conn) = self.conns.get(token) else { return };
+        let added = self.epoll.add(conn.stream.as_fd(), interest(state), token).is_ok();
+        if !added {
+            self.conns.remove(token);
+        }
+    }
+
+    /// A socket in the table is ready.
+    fn on_event(&mut self, event: sys::Event) {
+        let token = event.token;
+        // A stale token: the connection was closed earlier in this round (evicted, or expired
+        // and its slot reused). The generation in the token makes the lookup fail.
+        let Some(conn) = self.conns.get(token) else { return };
+        let before = conn.state;
+        // An error or a hang-up is reported whatever the interest. While reading, the read below
+        // sees it (0 or an error) and closes; in any other state nothing is left to do but close,
+        // and leaving the socket open would make `epoll_wait` report it again at once, for ever.
+        if event.failed && before != State::Reading {
+            self.conns.remove(token);
+            return;
+        }
+        let Some(after) = self.advance_guarded(token, None) else { return };
+        if interest(after) != interest(before) {
+            let Some(conn) = self.conns.get(token) else { return };
+            let changed = self.epoll.modify(conn.stream.as_fd(), interest(after), token).is_ok();
+            if !changed {
+                self.conns.remove(token);
+            }
+        }
+    }
+
+    /// `advance` with the panic policy of `pool::serve_guarded`: a panic costs its one
+    /// connection, which gets the fixed 500 if nothing was sent to it yet; then, if the panic
+    /// left a lock of the shared state poisoned, the server stops so that a restart replays the
+    /// journal. Without this catch a panic would end the only thread, which is the whole server.
+    fn advance_guarded(&mut self, token: u64, peer: Option<IpAddr>) -> Option<State> {
+        match panic::catch_unwind(AssertUnwindSafe(|| self.advance(token, peer))) {
+            Ok(next) => next,
+            Err(_) => {
+                self.panics += 1;
+                if let Some(conn) = self.conns.remove(token) {
+                    if conn.state == State::Reading {
+                        // One try: 52 bytes always fit an empty send buffer.
+                        let _ = (&conn.stream).write(errors::for_status(500));
+                    }
+                }
+                if self.app.poisoned() {
+                    eprintln!("fatal: a request panicked while changing shared state; stopping so that a restart replays the journal");
+                    std::process::abort();
+                }
+                None
+            }
+        }
+    }
+
+    /// Takes every step the connection can take now without waiting. Returns the state it now
+    /// waits in, or None when it is finished: then it has been removed and its socket closed.
+    /// `peer` is the client's address when the connection was accepted in this same call.
+    fn advance(&mut self, token: u64, peer: Option<IpAddr>) -> Option<State> {
+        let state = self.conns.get(token)?.state;
+        let next = match state {
+            State::Reading => self.read_request(token, peer),
+            State::Writing => self.write_rest(token),
+            State::Draining => self.drain(token),
+            // A helper thread holds the request (#29); nothing to do until it hands it back.
+            State::Handling => Some(State::Handling),
+        };
+        if next.is_none() {
+            self.conns.remove(token); // dropping the connection closes the socket
+        }
+        next
+    }
+
+    /// Reading: one read, then the parser decides. Level-triggered, so one read per wake-up is
+    /// enough: if more is waiting, the next `epoll_wait` says so again.
+    fn read_request(&mut self, token: u64, peer: Option<IpAddr>) -> Option<State> {
+        let conn = self.conns.get(token)?;
+        // `parse` answers Incomplete only while fewer than REQUEST_BUFFER bytes have arrived
+        // (src/request.rs), so `room` is never 0 and a read of 0 bytes always means "closed".
+        let room = request::REQUEST_BUFFER - conn.input.len();
+        let n = match (&conn.stream).read(&mut self.scratch[..room]) {
+            Ok(0) => return None, // the client closed before finishing its request
+            Ok(n) => n,
+            // Nothing yet (a connection tried right after accept), or a signal: wait for epoll.
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
+                return Some(State::Reading);
+            }
+            Err(_) => return None, // reset by the client
+        };
+
+        // A short read is the normal case for a request in pieces: the bytes so far are kept in
+        // `conn.input` and the parser runs again over all of them. Re-parsing from the start is
+        // deliberate: one pass over at most 6 KB per packet, and the deadline bounds the packets.
+        let pieces = !conn.input.is_empty();
+        if pieces {
+            conn.input.extend_from_slice(&self.scratch[..n]);
+        }
+        let parsed = if pieces { request::parse(&conn.input) } else { request::parse(&self.scratch[..n]) };
+
+        match parsed {
+            Parsed::Incomplete => {
+                // The first piece of a request that did not arrive whole. This copy is the only
+                // allocation on the loop, and only for such a request. The deadline stays.
+                if !pieces {
+                    conn.input = self.scratch[..n].to_vec();
+                }
+                Some(State::Reading)
+            }
+            Parsed::Invalid(status) => {
+                let reply = errors::for_status(status);
+                match write_some(&conn.stream, reply, &mut conn.sent) {
+                    Ok(Progress::Done) => {
+                        // The client may still be sending (a 13 KB header, a huge body). Closing a
+                        // socket with unread input makes the kernel send a reset, which can
+                        // destroy our answer on its way. So: tell the client we are done sending
+                        // (FIN after the answer), then read and discard until it closes or the
+                        // deadline passes.
+                        let _ = conn.stream.shutdown(Shutdown::Write);
+                        conn.input = Vec::new();
+                        conn.state = State::Draining;
+                        let deadline = self.deadline();
+                        self.conns.rearm(token, deadline);
+                        Some(State::Draining)
+                    }
+                    // Practically impossible for an answer of about 50 bytes. It is sent like any
+                    // other answer then, and the connection closes without draining.
+                    Ok(Progress::Blocked) => {
+                        conn.output = Output::Static(reply);
+                        conn.input = Vec::new();
+                        conn.state = State::Writing;
+                        let deadline = self.deadline();
+                        self.conns.rearm(token, deadline);
+                        Some(State::Writing)
+                    }
+                    Err(_) => None,
+                }
+            }
+            Parsed::Complete(req) => {
+                // Who is asking (src/client.rs). Right after accept the address is known; later it
+                // costs one `getpeername`, only for a request that did not arrive at once. If the
+                // client is already gone, the address does not matter.
+                let ip = match peer {
+                    Some(ip) => ip,
+                    None => conn.stream.peer_addr().map(|a| a.ip()).unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+                };
+                let _client = client::key(client::address(&req, ip, self.proxy));
+                // rate-limit (#61): the limiter is asked here with `_client`, as in src/http.rs.
+
+                // The answer, exactly as a worker of the pool chooses it: a prepared one first
+                // (shared bytes, never copied), else one built in `out`.
+                let set = self.reader.current(&self.app.published);
+                let hot = http::answer_prepared(&req, set);
+                let bytes: &[u8] = match &hot {
+                    Some(hot) => hot.bytes(),
+                    None => {
+                        http::answer_dynamic(&req, &self.app, set, &mut self.out);
+                        &self.out
+                    }
+                };
+
+                // The first write is tried at once, without waiting for "writable": a new
+                // connection's send buffer is empty, and on this kernel the first write took
+                // 110,048 B over a network and 2.6 MB on loopback, so nearly every answer
+                // leaves in this one call.
+                let mut sent = 0;
+                let progress = write_some(&conn.stream, bytes, &mut sent);
+                let next = match progress {
+                    Ok(Progress::Done) => None, // answered: close
+                    Ok(Progress::Blocked) => {
+                        // The rest must outlive this function. A prepared answer is shared by
+                        // copying a pointer; anything else (a built answer, the head of a HEAD
+                        // answer) is copied once.
+                        conn.output = match hot {
+                            Some(hot) if hot.len == hot.wire.bytes().len() => Output::Shared(hot.wire.shared()),
+                            _ => Output::Owned(bytes.into()),
+                        };
+                        conn.sent = sent;
+                        conn.input = Vec::new();
+                        conn.state = State::Writing;
+                        Some(State::Writing)
+                    }
+                    Err(_) => None, // the client is gone
+                };
+                // One larger answer (a long list) gives its memory back instead of pinning it.
+                if self.out.capacity() > OUT_KEEP {
+                    self.out = Vec::new();
+                }
+                if next.is_some() {
+                    let deadline = self.deadline();
+                    self.conns.rearm(token, deadline);
+                }
+                next
+            }
+        }
+    }
+
+    /// Writing: the client's receive window has room again. Each write it accepts gives it
+    /// another DEADLINE_SECS; a client that accepts nothing is closed when they run out.
+    fn write_rest(&mut self, token: u64) -> Option<State> {
+        let conn = self.conns.get(token)?;
+        let before = conn.sent;
+        match write_some(&conn.stream, conn.output.bytes(), &mut conn.sent) {
+            Ok(Progress::Done) => None,
+            Ok(Progress::Blocked) => {
+                if conn.sent != before {
+                    let deadline = self.deadline();
+                    self.conns.rearm(token, deadline);
+                }
+                Some(State::Writing)
+            }
+            Err(_) => None,
+        }
+    }
+
+    /// Draining: the answer is sent and our side is shut down; whatever still comes is read and
+    /// thrown away until the client closes. The deadline set on entering bounds it.
+    fn drain(&mut self, token: u64) -> Option<State> {
+        let conn = self.conns.get(token)?;
+        match (&conn.stream).read(&mut self.scratch[..]) {
+            Ok(0) => None,
+            Ok(_) => Some(State::Draining),
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => Some(State::Draining),
+            Err(_) => None,
+        }
+    }
+
+    /// One line on standard error, at most once per second, and only when something happened.
+    fn report(&mut self) {
+        if self.now == self.reported_at || self.accept_failures + self.refused + self.panics == 0 {
+            return;
+        }
+        eprintln!(
+            "event loop: {} failed accepts, {} connections refused with a full table, {} handler panics",
+            self.accept_failures, self.refused, self.panics
+        );
+        self.accept_failures = 0;
+        self.refused = 0;
+        self.panics = 0;
+        self.reported_at = self.now;
+    }
+}
+
+/// What a connection in `state` is watched for. Level-triggered epoll repeats a ready event until
+/// it is dealt with, so the interest must be exactly what the state waits for: "readable" while
+/// reading or draining, "writable" while writing, nothing while a helper thread holds it.
+fn interest(state: State) -> u32 {
+    match state {
+        State::Reading | State::Draining => sys::READABLE,
+        State::Writing => sys::WRITABLE,
+        State::Handling => 0,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Progress {
+    /// Every byte is with the kernel.
+    Done,
+    /// The kernel's send buffer is full; wait for "writable" and call again.
+    Blocked,
+}
+
+/// Writes as much of `bytes[*sent..]` as the kernel takes right now and advances `sent`.
+///
+/// A short write is normal on a non-blocking socket: the kernel took what fitted, so the loop
+/// tries the rest at once, and only `WouldBlock` (no room at all) means waiting. `std` ignores
+/// SIGPIPE and sends with MSG_NOSIGNAL, so a client that vanished is an ordinary error.
+fn write_some(stream: &TcpStream, bytes: &[u8], sent: &mut u32) -> io::Result<Progress> {
+    while (*sent as usize) < bytes.len() {
+        match (&*stream).write(&bytes[*sent as usize..]) {
+            Ok(0) => return Err(io::Error::from(ErrorKind::WriteZero)),
+            // Answers are at most a few hundred kilobytes, so the count fits a u32.
+            Ok(n) => *sent += n as u32,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(Progress::Blocked),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(Progress::Done)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::alloc_count::snapshot;
+
+    fn pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap(); // a free port on loopback
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        server.set_nonblocking(true).unwrap();
+        (server, client)
+    }
+
+    #[test]
+    fn write_some_done_in_one_call_for_a_small_reply() {
+        let (server, mut client) = pair();
+        let reply = errors::for_status(431);
+        let mut sent = 0;
+        assert_eq!(write_some(&server, reply, &mut sent).unwrap(), Progress::Done);
+        assert_eq!(sent as usize, reply.len());
+        drop(server);
+        let mut got = Vec::new();
+        client.read_to_end(&mut got).unwrap();
+        assert_eq!(got, reply);
+    }
+
+    /// 16 MB is far more than the kernel buffers of a connection whose reader does nothing, so the
+    /// first call must stop with Blocked. Then the reader starts, the writer waits for WRITABLE
+    /// through epoll as the loop does, and every byte must arrive in order.
+    #[test]
+    fn write_some_reports_blocked_and_resumes() {
+        let (server, client) = pair();
+        let body: Arc<[u8]> = (0..16 * 1024 * 1024).map(|i| (i % 251) as u8).collect::<Vec<u8>>().into();
+        let mut sent = 0;
+        assert_eq!(write_some(&server, &body, &mut sent).unwrap(), Progress::Blocked);
+        assert!(sent > 0 && (sent as usize) < body.len(), "sent {}", sent);
+
+        let reader = std::thread::spawn(move || {
+            let mut client = client;
+            let mut got = Vec::new();
+            client.read_to_end(&mut got).unwrap();
+            got
+        });
+        let mut epoll = sys::Epoll::new().unwrap();
+        epoll.add(server.as_fd(), sys::WRITABLE, 1).unwrap();
+        let mut waits = 0;
+        loop {
+            match write_some(&server, &body, &mut sent).unwrap() {
+                Progress::Done => break,
+                Progress::Blocked => {
+                    assert_eq!(epoll.wait(5000).unwrap(), 1, "no WRITABLE within 5 s");
+                    assert!(epoll.event(0).writable);
+                    waits += 1;
+                }
+            }
+        }
+        assert!(waits > 0);
+        drop(server);
+        let got = reader.join().unwrap();
+        assert_eq!(got.len(), body.len());
+        assert!(got[..] == body[..], "the bytes differ");
+    }
+
+    /// The whole loop, socket included: `turn` accepts, reads, answers, writes and closes. A
+    /// prepared answer must allocate nothing there either, the connection table included. The
+    /// first round warms up the table (its slot vector and free list grow once).
+    #[test]
+    fn a_prepared_answer_on_the_loop_allocates_nothing() {
+        let dir = std::env::temp_dir().join(format!("d2-loop-{}-alloc", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::crypto::init().unwrap(); // a new journal's id is random; every Linux has /dev/urandom
+        let app = Arc::new(App::open(dir.to_str().unwrap()).unwrap()); // temp_dir is valid UTF-8 here
+        let mut server = Loop::new(app, 16).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        server.epoll.add(listener.as_fd(), sys::READABLE, TOKEN_LISTENER).unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        for (name, request) in [
+            ("loop-state-200", &b"GET /api/state HTTP/1.1\r\nHost: x\r\n\r\n"[..]),
+            ("loop-page-200", &b"GET / HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\n"[..]),
+        ] {
+            let mut counts = (0, 0);
+            for _round in 0..2 {
+                let mut client = TcpStream::connect(addr).unwrap();
+                client.write_all(request).unwrap();
+                let before = snapshot();
+                // The connection is in the listen queue, so the first turn returns at once. If
+                // the request was not there yet at accept, later turns read it.
+                server.turn(&listener).unwrap();
+                while server.conns.len() > 0 {
+                    server.turn(&listener).unwrap();
+                }
+                let after = snapshot();
+                counts = (after.0 - before.0, after.1 - before.1);
+                let mut response = Vec::new();
+                client.read_to_end(&mut response).unwrap();
+                assert!(response.starts_with(b"HTTP/1.1 200 "), "{}", String::from_utf8_lossy(&response));
+            }
+            println!("alloc request={} allocs={} bytes={}", name, counts.0, counts.1);
+            assert_eq!(counts.0, 0, "{} allocated on the loop", name);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
