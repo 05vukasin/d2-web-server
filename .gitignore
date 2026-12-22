@@ -6,3 +6,5 @@
 /data/sample.csv
 /test/tokens.json
 __pycache__/
+*.pcap
+*.pcapng
