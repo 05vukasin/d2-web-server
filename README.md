@@ -66,7 +66,7 @@ python3 test/fill.py empty    # cancel what the script registered
 | `src/router.rs` | routes and the JSON API |
 | `src/assets.rs` | the front end, compiled into the binary |
 | `src/store.rs` | in-memory state, journal, the rules that need a lock |
-| `src/citizens.rs` | citizens database: small CSV plus a 5-bytes-per-person binary file |
+| `src/citizens.rs` | citizens database: small CSV plus a 3-bytes-per-person binary file |
 | `src/model.rs` | races, shirts, a registration |
 | `src/receipt.rs` | the text receipt (Serbian) |
 | `src/qr.rs` | the QR code for the cash desk: one fixed symbol, encoder and tests |
@@ -101,10 +101,12 @@ into Serbian text. The user interface is in Serbian; code, comments and document
 ## Data
 
 `data/citizens.csv` is a small hand-made list and is checked first. `data/citizens.bin` holds
-8,104,195 made-up citizens born 1962 to 2008, in 40.6 MB (40,592,540 bytes). It is not in git;
-rebuild it with `python3 test/gen_citizens.py` (needs numpy, about 10 to 25 seconds). Every person
-is a pure function of their JMBG and a fixed seed, so the file always comes out identical, with
-SHA-256 `840acfd636cb1eacf0db3d2472f890acccc3c8d8840f9073c87be797537c28b2`.
+8,104,195 made-up citizens born 1962 to 2008, at 3 bytes per person, in 24.8 MB (24,813,360 bytes).
+It is not in git; rebuild it with `python3 test/gen_citizens.py` (needs numpy, about 10 to 25
+seconds). Every person is a pure function of their JMBG and a fixed seed, so the file always comes
+out identical, with SHA-256 `f9b369d2f79b48888a06fd31b6740f561d31097efb43096723fd077db79d78cf`.
+The file carries a format version: a file of another format version stops the server with a
+message that says how to rebuild it. A missing `citizens.bin` is fine: only `citizens.csv` is used.
 `data/registrations.log` is the journal.
 
 Third-party code: see [THIRD_PARTY.md](THIRD_PARTY.md).
