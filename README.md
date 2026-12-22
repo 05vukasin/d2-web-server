@@ -153,6 +153,7 @@ python3 test/fill.py empty    # cancel what the script registered
 | `src/citizens.rs` | citizens database: small CSV plus a 3-bytes-per-person binary file |
 | `src/journal.rs` | the journal: record format, scanner, opening with repair of an unfinished last record, appending |
 | `src/crc32.rs` | CRC-32, the checksum at the end of every journal line |
+| [docs/DURABILITY.md](docs/DURABILITY.md), `test/fsync_time.py`, `test/powercut_client.py` | what "an acknowledged registration is never lost" means, the measured cost of a synced write, the failures and their tests, the power-cut procedure |
 | `src/model.rs` | races, shirts, a registration |
 | `src/receipt.rs` | the text receipt (Serbian) |
 | `src/qr.rs` | the QR code for the cash desk: one fixed symbol, encoder and tests |
