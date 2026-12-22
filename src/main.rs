@@ -17,10 +17,12 @@ mod citizens;
 // Used by the readiness loop (#28); until then only its unit tests use it.
 #[allow(dead_code)]
 mod conns;
+mod crc32;
 mod crypto;
 mod date;
 mod http;
 mod jmbg;
+mod journal;
 mod limit;
 mod model;
 mod pool;
