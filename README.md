@@ -139,7 +139,7 @@ python3 test/fill.py empty    # cancel what the script registered
 | `src/errors.rs` | the fixed error answers (400, 403, 404, 405 with `Allow`, 413, 431, 500, 501, 505): no body, built once, only copied |
 | `src/wire.rs`, `docs/STATE-PROTOCOL.md`, `test/state_vectors.txt` | the state line format served at `GET /s`: encoder, its one description, shared test vectors |
 | `src/router.rs` | routes and the JSON API |
-| `src/assets.rs` | the front end, compiled into the binary |
+| `src/assets.rs`, `src/assets/gzip.rs`, [docs/PAGE.md](docs/PAGE.md) | the front end, compiled into the binary; the page with the current state inside it, its gzip variant assembled per change from a stored block and the tail compressed at build time |
 | `src/store.rs` | in-memory state, journal, the rules that need a lock |
 | `src/accounts.rs`, `src/sessions.rs`, `src/account_api.rs` | user accounts and password hashing, log-in sessions in memory, the `/api/account/` endpoints |
 | `src/citizens.rs` | citizens database: small CSV plus a 3-bytes-per-person binary file |
@@ -169,10 +169,10 @@ python3 test/fill.py empty    # cancel what the script registered
 
 | Request | Answer |
 |---|---|
-| `GET /` | the page; gzip-compressed (compressed once at build time) when `Accept-Encoding` lists `gzip`, plain otherwise; `Vary: Accept-Encoding`, a weak `ETag` shared by both and `304` |
+| `GET /` | the page with the current state (the body of `GET /s`) in `<script id="s0" type="text/plain">`, so a first visit is one request (docs/PAGE.md); gzip-compressed when `Accept-Encoding` lists `gzip` (the page is compressed once at build time, the state joined in front of it as a stored block), plain otherwise; `Vary: Accept-Encoding`, a weak `ETag` shared by both that changes with the state, and `304` |
 | `GET /api/state` | races and the public start list; `ETag` and `304` when nothing changed; with `FAKE_NOW` it ends with `"skew":<seconds>`. `taken` counts regular places; `"vip":5` is the number of VIP places per race, and a VIP entry of the list has a fourth element `1` (`[104,"Ana Petrović",0,1]`) |
 | `GET /s` | the same public state as short lines of text (`docs/STATE-PROTOCOL.md`): a header `11<version>`, one line of races, then one line per runner (`1010Ana Petrović`: number, code, name); `Cache-Control: max-age=5`. `POST /s` answers `405` |
-| `GET /s/<N>` | what changed since version N, in the same format: `204` with no body when nothing did; `200` with header `10<version>` and the `put` / `remove` records of the changes when N is at most 32 changes back and they are shorter than the full state; otherwise the full state of `GET /s`. `404` unless N is 1 to 10 digits. The page asks `GET /s` once and then this, 15 s after a change and up to 300 s apart while nothing changes, never from a hidden tab (`static/js/state.js`, docs/STATE-PROTOCOL.md "When the page asks") |
+| `GET /s/<N>` | what changed since version N, in the same format: `204` with no body when nothing did; `200` with header `10<version>` and the `put` / `remove` records of the changes when N is at most 32 changes back and they are shorter than the full state; otherwise the full state of `GET /s`. `404` unless N is 1 to 10 digits. The page takes its first state from the page itself (or asks `GET /s` when the slot is empty) and then asks this, 15 s after a change and up to 300 s apart while nothing changes, never from a hidden tab (`static/js/state.js`, docs/STATE-PROTOCOL.md "When the page asks") |
 | `POST /api/register` (`name, jmbg, email, race, shirt`) | `201` with the registration with its QR matrix (`qr`: 21 rows as 6 hex digits each), the cancellation code and the receipt; sets the cookie |
 | `GET /api/mine` | registrations this device holds a cookie for, each with its QR matrix (`qr`: 21 rows as 6 hex digits each) |
 | `POST /api/mine/cancel` (`num`, optional `code`) | cancels a registration; after an edit by an account the code on the receipt works with the new number |

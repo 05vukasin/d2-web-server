@@ -83,8 +83,8 @@ edits. An edit of the shirt only keeps the number and changes nothing public: no
 
 - **Names cannot break the framing.** The encoder writes every byte below 0x20 (tab, line feed,
   any control character) as a space. All bytes of a multi-byte UTF-8 letter are 0x80 or above,
-  so "ć" passes unchanged. `<` and `&` are sent as they are; only the page escapes them if it
-  embeds the state in its HTML.
+  so "ć" passes unchanged. `<` and `&` are sent as they are. The page embeds the state in its HTML
+  unescaped (#71, docs/PAGE.md), so a state with a `<` is not embedded and the page asks `GET /s`.
 - **Start numbers stay at or below 999.** They are 101 to 399 today. Three digits are then always
   enough, and the name starts at a fixed position (the fifth byte), so a decoder needs no
   separator.

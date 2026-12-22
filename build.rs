@@ -5,8 +5,11 @@
 //! The rule never looks inside a line, so it cannot change what a string, a regular expression,
 //! a template literal or a CSS value means; it only decides which whole lines are sent.
 //!
-//! Then it compresses the page once with the system `gzip` tool (`page.html.gz`), so the server
-//! can send the smaller variant to every browser that accepts it without spending CPU per request.
+//! The page has a slot for the current state (`<script id="s0" type="text/plain"></script>`,
+//! docs/PAGE.md). Everything after the slot's opening tag, the TAIL, is compressed once with the
+//! system `gzip` tool and kept as a raw deflate stream (`page_tail.deflate`). The server puts the
+//! state in front of it as an uncompressed block each time the state changes, so it never runs a
+//! compressor itself.
 use std::{env, fs, path::Path, process::Command};
 
 /// Which comment syntax a file uses.
@@ -51,35 +54,58 @@ fn main() {
         panic!("static/index.html: a comment is opened and never closed");
     }
     let out = env::var("OUT_DIR").expect("cargo sets OUT_DIR");
-    let page_path = Path::new(&out).join("page.html");
-    fs::write(&page_path, page).expect("write page.html");
+    // The page with an empty slot: what `--page` prints and what a client gets when no state is
+    // embedded. src/assets.rs splits it at the same place again.
+    fs::write(Path::new(&out).join("page.html"), &page).expect("write page.html");
 
-    // An empty page.html.gz means "no compressed variant": the server then serves only the plain
-    // page. That way the build never fails just because gzip is missing.
-    let gz = compress(&page_path).unwrap_or_else(|| {
+    // The cut: HEAD ends with the slot's opening tag, TAIL starts with its `</script>`.
+    let marker = format!("{}{}", SLOT_OPEN, "</script>");
+    let found: Vec<usize> = page.match_indices(&marker).map(|(i, _)| i).collect();
+    if found.len() != 1 {
+        panic!("static/index.html: the state slot {} must occur exactly once, found {}", marker, found.len());
+    }
+    let at = found[0] + SLOT_OPEN.len();
+    let tail_path = Path::new(&out).join("page_tail.html");
+    fs::write(&tail_path, &page[at..]).expect("write page_tail.html");
+
+    // An empty page_tail.deflate means "no compressed variant": the server then serves only the
+    // plain page. That way the build never fails just because gzip is missing.
+    let deflate = compress(&tail_path, page.len() - at).unwrap_or_else(|| {
         println!("cargo:warning=gzip not found: the page will be served uncompressed");
         Vec::new()
     });
-    fs::write(Path::new(&out).join("page.html.gz"), gz).expect("write page.html.gz");
+    fs::write(Path::new(&out).join("page_tail.deflate"), deflate).expect("write page_tail.deflate");
 }
 
-/// `gzip -9 -n -c <file>`, or `None` when it is switched off (`PAGE_GZIP=off`), missing or failed.
+/// The opening tag of the state slot. The same text is `SLOT_OPEN` in src/assets.rs.
+const SLOT_OPEN: &str = "<script id=\"s0\" type=\"text/plain\">";
+
+/// The raw deflate stream of a file: `gzip -9 -n -c <file>` without its 10-byte header and
+/// 8-byte trailer, or `None` when gzip is switched off (`PAGE_GZIP=off`), missing or failed.
 ///
 /// The file is passed as an argument rather than piped to standard input, so nothing can block on
 /// a full pipe. `-n` leaves the file name and time stamp out of the header, which keeps the build
-/// reproducible. The output is accepted only if it starts with the gzip magic bytes `1f 8b`, the
-/// method byte `08` (deflate) and a zero flags byte (no name, comment or extra field).
-fn compress(file: &Path) -> Option<Vec<u8>> {
+/// reproducible and the header exactly 10 bytes. The output is accepted only if it starts with
+/// the gzip magic bytes `1f 8b`, the method byte `08` (deflate) and a zero flags byte (no name,
+/// comment or extra field), and if its trailer gives the length of the file (`len`).
+///
+/// What is left is a deflate stream whose last block is marked final. It was compressed on its
+/// own, so none of its back-references reaches before its first byte: it can follow any other
+/// complete blocks (docs/PAGE.md).
+fn compress(file: &Path, len: usize) -> Option<Vec<u8>> {
     if env::var("PAGE_GZIP").as_deref() == Ok("off") {
         return None;
     }
     let output = Command::new("gzip").args(["-9", "-n", "-c"]).arg(file).output().ok()?;
     let bytes = output.stdout;
-    if output.status.success() && bytes.len() > 18 && bytes[..4] == [0x1f, 0x8b, 0x08, 0x00] {
-        Some(bytes)
-    } else {
-        None
+    let n = bytes.len();
+    if !output.status.success() || n <= 18 || bytes[..4] != [0x1f, 0x8b, 0x08, 0x00] {
+        return None;
     }
+    if bytes[n - 4..] != (len as u32).to_le_bytes() {
+        return None;
+    }
+    Some(bytes[10..n - 8].to_vec())
 }
 
 /// `<!--include css/base.css-->` -> `css/base.css`

@@ -820,7 +820,6 @@ pub fn salvage(dir: &str) -> io::Result<()> {
 fn prepare(state: &State, version: u64) -> Set {
     let mut set = Set::new();
     set.version = version;
-    assets::add_prepared(&mut set);
 
     let (json, etag) = state.public_json();
     let ok = Wire::build(
@@ -837,6 +836,9 @@ fn prepare(state: &State, version: u64) -> Set {
     let cache = [("Cache-Control", wire::CACHE_CONTROL)];
     let full = state.public_lines(version);
     set.add("/s", Entry::new(Wire::build(200, &cache, &full)));
+    // `GET /`: the page with this same full state inside it (#71, docs/PAGE.md), so a first
+    // visit needs no second request.
+    assets::add_prepared(&mut set, &full);
 
     // `GET /s/<N>`, "what changed since version N?". One prepared answer per N that has a short
     // one: N = version is "nothing new", a 204 with no body; N = version - d is the changes of
@@ -980,6 +982,27 @@ mod tests {
         let wire = set.find(target.as_bytes())?.pick(None, None);
         let status = std::str::from_utf8(&wire.bytes()[9..12]).unwrap().parse().unwrap(); // "HTTP/1.1 204"
         Some((status, wire.bytes()[wire.head_len()..].to_vec()))
+    }
+
+    /// The page of every version carries exactly the full state of `GET /s` of that version
+    /// (#71), and nothing else differs from the page with an empty slot.
+    #[test]
+    fn page_carries_the_full_state() {
+        let mut state = empty_state();
+        for (version, num) in [(0, None), (1, Some(101)), (2, Some(102))] {
+            if let Some(num) = num {
+                state.apply(&Event::Registered(reg(num, Race::Half)));
+            }
+            let set = prepare(&state, version);
+            let (_, full) = answer(&set, "/s").unwrap();
+            let (status, page) = answer(&set, "/").unwrap();
+            let slot = b"<script id=\"s0\" type=\"text/plain\">";
+            let at = page.windows(slot.len()).position(|w| w == slot).unwrap() + slot.len();
+            let mut empty = page[..at].to_vec();
+            empty.extend_from_slice(&page[at + full.len()..]);
+            assert_eq!((status, &page[at..at + full.len()]), (200, &full[..]));
+            assert_eq!(empty, assets::INDEX);
+        }
     }
 
     /// Every prepared "changes since N" is shorter than the full state, there are at most `LOG`

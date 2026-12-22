@@ -33,7 +33,7 @@ BROWSER = "gzip, deflate, br, zstd"
 # Rules: the measured value rounded up to the next multiple of 100. A pull request that lowers the
 # page lowers this number too; one that raises it says in its description how many bytes it added
 # and why.
-PLAIN_BUDGET = 47900
+PLAIN_BUDGET = 49900  # 49838 at full state with the state embedded (#71), 48023 at empty state
 
 
 def fetch(port, path, accept=None):
@@ -123,7 +123,7 @@ def main():
     state_total = row("GET /s", "", "full", state)
     page = gzip.decompress(gz[1])
     # The page needs the state as a second request unless it carries the state inside (#71).
-    requests = 1 if b'id="s0"' in page and b'id="s0"></' not in page else 2
+    requests = 1 if b'<script id="s0" type="text/plain">1' in page else 2
     print(f"first visit, full state: {requests} requests, {worst + (state_total if requests == 2 else 0)} bytes")
     if worst <= FIRST_FLIGHT:
         print(f"first flight (10 x 1448 = {FIRST_FLIGHT}): page fits with {FIRST_FLIGHT - worst} to spare")
