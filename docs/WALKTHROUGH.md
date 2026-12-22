@@ -105,7 +105,7 @@ The comment on `Worker::serve` gives the reason: the page loads once and afterwa
 new?" every 15 s. A kept-alive connection would hold a worker doing nothing between two questions;
 with 16 workers, 16 idle visitors would block everyone else. Closing after each answer keeps every
 worker free for the next client. The price is a TCP handshake and close per request (about ten
-packets around a 74-byte "nothing new" answer, [CAPTURE.md](CAPTURE.md)). The server says so in
+packets around a 60-byte "nothing new" answer, 74 bytes when [CAPTURE.md](CAPTURE.md) was recorded). The server says so in
 every answer with `Connection: close`.
 
 ## 4. Threads and locks

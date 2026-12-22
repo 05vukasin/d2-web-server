@@ -729,7 +729,7 @@ fn prepare(state: &State, version: u64) -> Set {
     let (json, etag) = state.public_json();
     let ok = Wire::build(
         200,
-        &[("Content-Type", "application/json; charset=utf-8"), ("ETag", &etag), ("Cache-Control", "no-cache")],
+        &[("Content-Type", "application/json"), ("ETag", &etag), ("Cache-Control", "no-cache")],
         json.as_bytes(),
     );
     let not_modified = Wire::build(304, &[("ETag", &etag)], b"");

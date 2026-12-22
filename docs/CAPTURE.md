@@ -35,7 +35,7 @@ Four things, each visible in a single capture of two or three requests. Start
 
 ```
 curl -s -o /dev/null http://10.77.0.2:8080/api/state http://10.77.0.2:8080/api/state
-TAG=$(curl -s -D - -o /dev/null http://10.77.0.2:8080/api/state | tr -d '\r' | sed -n 's/^ETag: //p')
+TAG=$(curl -s -D - -o /dev/null http://10.77.0.2:8080/api/state | tr -d '\r' | sed -n 's/^ETag: *//p')
 curl -s -D - -H "If-None-Match: $TAG" http://10.77.0.2:8080/api/state
 ```
 
@@ -46,11 +46,11 @@ curl -s -D - -H "If-None-Match: $TAG" http://10.77.0.2:8080/api/state
 | The three-way handshake | `tcp.flags.syn == 1` | per connection two packets: `SYN` from the laptop, `SYN, ACK` from the guest; the third packet, the `ACK`, follows in the full list. Open the `SYN` and read the options: MSS, window scale, SACK permitted, timestamps |
 | One request per connection | `tcp.flags.syn == 1 && tcp.flags.ack == 0`, then `http.request` | both filters show the same number of packets: every request opened its own connection. curl's two requests above asked, as HTTP/1.1 clients do, to keep the connection; the server answered with `Connection: close` and closed it anyway, so curl had to connect a second time. Statistics, Conversations, TCP: one row per request |
 | The close | `tcp.flags.fin == 1` | two `FIN` per connection, and the first comes from port 8080: the server closes right after its answer. Then the client's `FIN` and the server's last `ACK`. `tcp.flags.reset == 1` shows nothing: no connection is torn down with a reset |
-| A 304 without a body | `http.response.code == 304`, then `http.response.code == 304 && !http.file_data` | one packet whose TCP payload is 74 bytes: the status line, `Connection: close`, the `ETag` and the blank line. No `Content-Length` and no body: a `304` never has one (RFC 9110, section 15.4.5). The second filter still finds it, because the packet has no "File Data" part. Right click, Follow, TCP Stream shows the whole conversation as text |
+| A 304 without a body | `http.response.code == 304`, then `http.response.code == 304 && !http.file_data` | one packet whose TCP payload is 60 bytes (74 before #99 dropped the reason phrase and the spaces after the colons): the status line, `Connection:close`, the `ETag` and the blank line. No `Content-Length` and no body: a `304` never has one (RFC 9110, section 15.4.5). The second filter still finds it, because the packet has no "File Data" part. Right click, Follow, TCP Stream shows the whole conversation as text |
 
 The answer is what the server is built to do: it answers one request per connection and closes.
 It holds no idle connections at all, and the capture shows the price: about ten packets around a
-74-byte answer (exercise 1).
+60-byte answer (exercise 1).
 
 ## How to read a capture
 
@@ -97,22 +97,22 @@ numbers. Expected values are estimates, to be checked, not trusted.
 
 ### 1. One "nothing new" poll, packet by packet
 
-Purpose: the real wire cost of the 74-byte answer that `docs/BASELINE.md` counts.
+Purpose: the real wire cost of the "nothing new" answer, 60 bytes since #99 (74 in `docs/BASELINE.md`).
 
 ```
-TAG=$(curl -s -D - -o /dev/null http://10.77.0.2:8080/api/state | tr -d '\r' | sed -n 's/^ETag: //p')
+TAG=$(curl -s -D - -o /dev/null http://10.77.0.2:8080/api/state | tr -d '\r' | sed -n 's/^ETag: *//p')
 deploy/capture.sh one /api/state -H "If-None-Match: $TAG"
 ```
 
 `one` starts tshark in the background, sends the request with curl (the options after the path go
 to curl), waits for tshark to finish and prints one line per packet: number, time, sender, TCP
 flags, frame length, TCP payload length, then the totals. Look at the direction of each packet,
-the flags, and which packet carries the 74 bytes. Display filter in Wireshark: `tcp.len > 0` for
+the flags, and which packet carries the 60 bytes. Display filter in Wireshark: `tcp.len > 0` for
 the two packets with data.
 
 Expected (estimate): `SYN` 74 bytes, `SYN, ACK` 74, `ACK` 66, request 66 plus the request, `ACK`
-66, answer 66 plus 74, then `FIN` and `ACK` packets of 66 each: about 10 packets and roughly 600
-bytes of TCP/IP and Ethernet around the 74-byte answer. A frame of 66 bytes is 14 of Ethernet, 20
+66, answer 66 plus 60, then `FIN` and `ACK` packets of 66 each: about 10 packets and roughly 600
+bytes of TCP/IP and Ethernet around the 60-byte answer. A frame of 66 bytes is 14 of Ethernet, 20
 of IPv4 and 32 of TCP (20 plus 12 of the timestamp option).
 
 | no | from | flags | frame bytes | payload bytes |
@@ -225,6 +225,8 @@ on the laptop on a free port with a temporary data folder, captured on `lo` with
 Both ends are the laptop, so both addresses are `127.0.0.1` and only the ports tell the sides
 apart (the server's port was 37867). Linux gives `lo` frames a 14-byte Ethernet header, so the
 frame sizes are those of a real link; the times are not (microseconds instead of a link's RTT).
+It was taken before #99: the answer in packet 6 was then 74 bytes with the reason phrase
+`Not Modified`; the same capture today carries the 60-byte answer, 14 bytes fewer in that packet.
 
 ```
 no   time       from                  flags         frame  payload

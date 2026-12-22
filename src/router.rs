@@ -3,31 +3,31 @@
 //! The API speaks in codes (`"error":"full"`, `"status":"open"`); the front end turns
 //! them into Serbian text for the visitor.
 
-use crate::http::{Body, Response};
+use crate::http::{Body, Reply, Response};
 use crate::model::{Race, Registration, Shirt};
 use crate::prepared::{Set, Wire};
 use crate::request::{Method, Request};
 use crate::store::{json_escape, valid_email, App, NewRegistration, Rejection};
-use crate::{account_api, date, jmbg, qr, receipt};
+use crate::{account_api, date, errors, jmbg, qr, receipt};
 
 /// Answers one request that is not a prepared answer, built for this request alone. The
 /// prepared targets (`/`, `/api/state`, `/s`, `/s/<N>`) are answered before this, by
 /// `http::answer_prepared`, and any other well-formed `/s/<N>` by `state_since`; a HEAD arrives
 /// here as a GET (`http::answer_dynamic`).
-pub fn route(req: &Request, app: &App) -> Response {
+pub fn route(req: &Request, app: &App) -> Reply {
     match (req.method, req.path) {
         // Everything about user accounts lives in its own module.
         (_, path) if path.starts_with("/api/account/") => account_api::route(req, app, path),
-        (Method::Post, "/api/register") => register(req, app),
-        (Method::Post, "/api/lookup") => lookup(req, app),
-        (Method::Get, "/api/mine") => mine(req, app),
-        (Method::Post, "/api/mine/cancel") => cancel(req, app),
+        (Method::Post, "/api/register") => register(req, app).into(),
+        (Method::Post, "/api/lookup") => lookup(req, app).into(),
+        (Method::Get, "/api/mine") => mine(req, app).into(),
+        (Method::Post, "/api/mine/cancel") => cancel(req, app).into(),
         (Method::Get, path) if path.starts_with("/api/mine/receipt/") => receipt_file(req, app, path),
-        // `/`, `/api/state` and `/s` stay in the list: a POST to them must still answer 405.
-        (_, "/" | "/api/state" | "/s" | "/api/register" | "/api/lookup" | "/api/mine" | "/api/mine/cancel") => {
-            Response::text(405, "method not allowed\n")
-        }
-        _ => Response::text(404, "not found\n"),
+        // A wrong method answers 405 with the methods the target takes (`Allow`). `/`,
+        // `/api/state` and `/s` stay in the list: a POST to them must still answer 405.
+        (_, "/" | "/api/state" | "/s" | "/api/mine") => Reply::Fixed(errors::get_only()),
+        (_, "/api/register" | "/api/lookup" | "/api/mine/cancel") => Reply::Fixed(errors::post_only()),
+        _ => Reply::Fixed(errors::not_found()),
     }
 }
 
@@ -169,20 +169,20 @@ fn cancel(req: &Request, app: &App) -> Response {
 }
 
 /// `GET /api/mine/receipt/<num>`: the text receipt as a file download.
-fn receipt_file(req: &Request, app: &App, path: &str) -> Response {
+fn receipt_file(req: &Request, app: &App, path: &str) -> Reply {
     let num: Option<u16> = path.rsplit('/').next().and_then(|n| n.parse().ok());
     let owned = tokens(req);
     let Some((num, token)) = owned.iter().find(|(n, _)| Some(*n) == num) else {
-        return Response::text(403, "no access to this receipt\n");
+        return Reply::Fixed(errors::forbidden());
     };
     match app.mine(&[(*num, token)]).first() {
-        None => Response::text(404, "no such registration\n"),
-        Some(reg) => Response::new(
+        None => Reply::Fixed(errors::not_found()),
+        Some(reg) => Reply::Built(Response::new(
             200,
             "text/plain; charset=utf-8",
             Body::Owned(receipt::text(reg, Some(token)).into_bytes()),
         )
         .with_header("Content-Disposition", format!("attachment; filename=\"potvrda-{}.txt\"", reg.num))
-        .with_header("Cache-Control", "no-store".to_string()),
+        .with_header("Cache-Control", "no-store".to_string())),
     }
 }

@@ -138,7 +138,7 @@ connection" lead to opposite conclusions.
 One line per request, fields separated by one space:
 
 ```
-probe request=state-304 status=304 req_bytes=439 head_bytes=74 body_bytes=0 total_bytes=74 micros=212
+probe request=state-304 status=304 req_bytes=439 head_bytes=60 body_bytes=0 total_bytes=60 micros=212
 ```
 
 `total_bytes` is `head_bytes + body_bytes`. `micros` is the time from just before connect to the

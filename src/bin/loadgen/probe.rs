@@ -1,6 +1,6 @@
 //! `loadgen probe`: one exchange per named request, one line of exact byte counts each.
 //!
-//!   probe request=state-304 status=304 req_bytes=439 head_bytes=74 body_bytes=0 total_bytes=74 micros=212
+//!   probe request=state-304 status=304 req_bytes=439 head_bytes=60 body_bytes=0 total_bytes=60 micros=212
 //!   probe request=state-304 error=timeout
 //!
 //! Everything on a success line is deterministic except `micros`.

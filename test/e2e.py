@@ -138,15 +138,16 @@ def raw(port, payload, read=True):
         return s.recv(4096).split(b"\r\n")[0]
 
 
-# The head of a `GET /s` answer as the response writer produces it today: status line with its
-# reason phrase, `Connection: close`, `Cache-Control: max-age=5` and a two-digit Content-Length,
-# each header with a space after the colon. Only this constant changes when the head is shortened
-# (#99): the body bytes below are fixed by docs/STATE-PROTOCOL.md.
-S_HEAD_BYTES = len(b"HTTP/1.1 200 OK\r\nConnection: close\r\nCache-Control: max-age=5\r\nContent-Length: 64\r\n\r\n")
+# The head of a `GET /s` answer as the response writer produces it: a status line without a
+# reason phrase, `Connection`, `Cache-Control: max-age=5` and a two-digit Content-Length, each
+# header with no space after the colon (#99; the two switches at the top of src/prepared.rs).
+# Only this constant changes when the head style changes: the body bytes below are fixed by
+# docs/STATE-PROTOCOL.md.
+S_HEAD_BYTES = len(b"HTTP/1.1 200 \r\nConnection:close\r\nCache-Control:max-age=5\r\nContent-Length:64\r\n\r\n")
 S_EMPTY_BODY = b"110\n30,1807945200,120,5 40,1807977600,120,5 20,1808028000,120,5\n"
 # "Nothing new" (`GET /s/<current version>`), the whole answer: a 204 has neither a body nor a
-# Content-Length. Like S_HEAD_BYTES it is what the response writer produces today; #99 shortens it.
-S_NOTHING_NEW = b"HTTP/1.1 204 No Content\r\nConnection: close\r\nCache-Control: max-age=5\r\n\r\n"
+# Content-Length. Like S_HEAD_BYTES it is what the response writer produces.
+S_NOTHING_NEW = b"HTTP/1.1 204 \r\nConnection:close\r\nCache-Control:max-age=5\r\n\r\n"
 
 
 def raw_answer(port, path, method="GET"):
@@ -375,6 +376,33 @@ def run(srv):
           gone[0] == 404 and (gone[0], gone[2]) == (unknown[0], unknown[2]), (gone[0], gone[2]))
     check("unknown path answers 404", srv.request("GET", "/nope")[0] == 404)
     check("wrong method answers 405", srv.request("POST", "/api/state", {})[0] == 405)
+    # #99: lean heads. RFC 9112 section 4 makes the reason phrase optional; the space after the
+    # code is required. RFC 9110 section 15.5.6: a 405 names the methods the target takes.
+    first = raw(srv.port, b"GET /api/state HTTP/1.1\r\n\r\n")
+    check("the status line is the code and a space, no reason phrase", first == b"HTTP/1.1 200 ", first)
+    wrong_get, wrong_post = srv.request("POST", "/api/state", {}), srv.request("GET", "/api/register")
+    check("405 names the allowed methods",
+          wrong_get[1].get("allow") == "GET, HEAD" and wrong_post[1].get("allow") == "POST"
+          and srv.request("POST", "/api/account/me", {})[1].get("allow") == "GET, HEAD"
+          and srv.request("GET", "/api/account/login")[1].get("allow") == "POST",
+          (wrong_get[1], wrong_post[1]))
+    nope = srv.request("GET", "/nope")
+    check("errors have no body",
+          all(r[2] == b"" and r[1].get("content-length") == "0" and "content-type" not in r[1]
+              for r in [nope, wrong_get, wrong_post, srv.request("GET", "/api/account/nope")]),
+          (nope, wrong_get, wrong_post))
+    with socket.create_connection(("127.0.0.1", srv.port), timeout=5) as sock:
+        sock.sendall(b"GARBAGE\r\n\r\n")
+        garbage = b""
+        while chunk := sock.recv(4096):
+            garbage += chunk
+    check("a refused request gets the constant bodiless 400",
+          garbage.startswith(b"HTTP/1.1 400 \r\n") and garbage.endswith(b"Content-Length:0\r\n\r\n"), garbage)
+    status, h_mine, _ = srv.request("GET", "/api/mine")
+    _, h_state, _ = srv.request("GET", "/api/state")
+    check("JSON has no charset parameter",
+          status == 200 and h_mine.get("content-type") == "application/json"
+          and h_state.get("content-type") == "application/json", (h_mine, h_state))
     # HEAD (RFC 9110 section 9.3.2): the status line and headers of the GET answer, no body.
     status, hh, hbody = raw_head(srv.port, "/")
     check("HEAD / has the headers of GET and no body",
@@ -414,7 +442,7 @@ def run(srv):
     check(f"GET /s on an empty server is exactly {S_HEAD_BYTES + len(S_EMPTY_BODY)} bytes",
           len(answer) == S_HEAD_BYTES + len(S_EMPTY_BODY) and answer.endswith(b"\r\n\r\n" + S_EMPTY_BODY)
           and len(answer.split(b"\r\n\r\n", 1)[0]) + 4 == S_HEAD_BYTES, answer)
-    check("GET /s says max-age=5 and has no Content-Type", b"\r\nCache-Control: max-age=5\r\n" in answer
+    check("GET /s says max-age=5 and has no Content-Type", b"\r\nCache-Control:max-age=5\r\n" in answer
           and b"content-type" not in answer.lower(), answer)
     check("POST /s answers 405", srv.request("POST", "/s", {})[0] == 405)
 
@@ -507,7 +535,7 @@ def run(srv):
           raw_answer(srv.port, f"/s/{v + 1}") == raw_answer(srv.port, "/s"), raw_answer(srv.port, f"/s/{v + 1}"))
     answers = [raw_answer(srv.port, p) for p in [f"/s/{v}", f"/s/{v - 1}", f"/s/{v + 1}", "/s"]]
     check("state answers have max-age=5 and no ETag",
-          all(b"\r\nCache-Control: max-age=5\r\n" in a.split(b"\r\n\r\n")[0] + b"\r\n"
+          all(b"\r\nCache-Control:max-age=5\r\n" in a.split(b"\r\n\r\n")[0] + b"\r\n"
               and not any(h in a.split(b"\r\n\r\n")[0].lower() for h in [b"etag", b"content-type", b"\r\ndate"])
               for a in answers), answers)
 

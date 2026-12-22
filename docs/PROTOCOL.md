@@ -14,8 +14,13 @@ its limits are explained in [HTTP.md](HTTP.md), the short line format of `GET /s
 - **Requests** are `GET`, `HEAD` or `POST`. A `POST` body is a form,
   `application/x-www-form-urlencoded` (`name=Ana%20Petrovi%C4%87&race=21`), read by
   `Request::form_value`. Identity travels in cookies only, never in the URL.
-- **Answers** of the API are JSON (`application/json; charset=utf-8`); receipts are
-  `text/plain; charset=utf-8`; the page is HTML. Every answer has `Content-Length`, except a `304`.
+- **Answers** of the API are JSON (`application/json`, no `charset`: RFC 8259 section 11 defines
+  none, JSON is UTF-8); receipts are `text/plain; charset=utf-8`; the page is HTML. Every answer
+  has `Content-Length`, except a `304` and a `204`. Errors that are not JSON codes (unknown path,
+  wrong method, a refused request) have no body: `Content-Length: 0`, and on `405` the `Allow`
+  header (docs/HTTP.md).
+- **The head is as short as RFC 9112 allows** (#99): no reason phrase (`HTTP/1.1 200 ` and CR LF,
+  the space after the code is required) and no space after the colon of a header.
 - **Limits** (`src/request.rs`, `src/http.rs`): head 4,096 B (`MAX_HEAD`, else `431`), body 2,048 B
   (`MAX_BODY`, else `413`), the whole request within 3 s (`REQUEST_DEADLINE`, else the connection
   is closed without an answer), a write may stall 3 s (`WRITE_STALL`). Malformed: `400`; any
@@ -69,27 +74,27 @@ is the log-in session. Both get `; Secure` behind an HTTPS proxy. `Max-Age=0` de
 ## Four exchanges, byte for byte
 
 Recorded with `curl -v` against a test server on a free port, shown here as port 8080, the port
-of [DEFENCE.md](DEFENCE.md). Lines end with CR LF. Tokens, references and dates differ in every run.
+of [DEFENCE.md](DEFENCE.md). Lines end with CR LF; a status line ends with a space before it. Tokens, references and dates differ in every run.
 
 **The greeting.** `GET /` (the 45,372-byte page body left out), then the state of an empty server:
 
 ```
-GET / HTTP/1.1                    HTTP/1.1 200 OK
-Host: 127.0.0.1:8080              Connection: close
-User-Agent: curl/8.22.0           Content-Type: text/html; charset=utf-8
-Accept: */*                       Vary: Accept-Encoding
-                                  ETag: W/"b378757b"
-                                  Cache-Control: max-age=0, s-maxage=1
-                                  Content-Length: 45372
+GET / HTTP/1.1                    HTTP/1.1 200 
+Host: 127.0.0.1:8080              Connection:close
+User-Agent: curl/8.22.0           Content-Type:text/html; charset=utf-8
+Accept: */*                       Vary:Accept-Encoding
+                                  ETag:W/"b378757b"
+                                  Cache-Control:max-age=0, s-maxage=1
+                                  Content-Length:45372
 ```
 
 ```
-HTTP/1.1 200 OK
-Connection: close
-Content-Type: application/json; charset=utf-8
-ETag: "1b85441ea61a9984"
-Cache-Control: no-cache
-Content-Length: 275
+HTTP/1.1 200 
+Connection:close
+Content-Type:application/json
+ETag:"1b85441ea61a9984"
+Cache-Control:no-cache
+Content-Length:275
 
 {"races":[{"km":"21","start":1807945200,"local":"2027-04-17T09:00","capacity":30,"taken":0},{"km":"10","start":1807977600,"local":"2027-04-17T18:00","capacity":40,"taken":0},{"km":"42","start":1808028000,"local":"2027-04-18T08:00","capacity":20,"taken":0}],"vip":5,"list":[]}
 ```
@@ -108,11 +113,11 @@ name=Marko+Jovanovi%C4%87&jmbg=1206985714747&email=marko@example.rs&race=42&shir
 ```
 
 ```
-HTTP/1.1 201 Created
-Connection: close
-Content-Type: application/json; charset=utf-8
-Set-Cookie: p301=082f05b05a1f1579e468a4c332955d89; HttpOnly; SameSite=Strict; Path=/api/mine; Max-Age=10159347
-Content-Length: 867
+HTTP/1.1 201 
+Connection:close
+Content-Type:application/json
+Set-Cookie:p301=082f05b05a1f1579e468a4c332955d89; HttpOnly; SameSite=Strict; Path=/api/mine; Max-Age=10159347
+Content-Length:867
 
 {"registration":{"num":301,"name":"Marko Jovanović","race":"42","shirt":"L","vip":false,"fee":true,"ref":"531246BC","status":"open","qr":"1fc47f10..."},"code":"082f05b05a1f1579e468a4c332955d89","receipt":"MARATON 2027 - POTVRDA PRIJAVE\n..."}
 ```
@@ -122,10 +127,10 @@ Content-Length: 867
 **A refusal.** Ana Petrović already runs the half marathon on Saturday and asks for the 10 km:
 
 ```
-HTTP/1.1 409 Conflict
-Connection: close
-Content-Type: application/json; charset=utf-8
-Content-Length: 21
+HTTP/1.1 409 
+Connection:close
+Content-Type:application/json
+Content-Length:21
 
 {"error":"day_taken"}
 ```
@@ -133,12 +138,12 @@ Content-Length: 21
 **A log-in.** Body `username=marko&password=lozinka123` (34 bytes):
 
 ```
-HTTP/1.1 200 OK
-Connection: close
-Content-Type: application/json; charset=utf-8
-Set-Cookie: s=485349c43f6f9d9a00f219f7adbf90b6; HttpOnly; SameSite=Strict; Path=/api/account; Max-Age=604800
-Cache-Control: no-store
-Content-Length: 58
+HTTP/1.1 200 
+Connection:close
+Content-Type:application/json
+Set-Cookie:s=485349c43f6f9d9a00f219f7adbf90b6; HttpOnly; SameSite=Strict; Path=/api/account; Max-Age=604800
+Cache-Control:no-store
+Content-Length:58
 
 {"account":{"username":"marko","name":"Marko Jovanović"}}
 ```

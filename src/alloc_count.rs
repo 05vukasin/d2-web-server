@@ -148,7 +148,7 @@ mod tests {
     fn etag(response: &[u8]) -> String {
         let text = String::from_utf8_lossy(response);
         text.lines()
-            .find_map(|l| l.strip_prefix("ETag: "))
+            .find_map(|l| l.strip_prefix("ETag:"))
             .expect("the response has an ETag")
             .trim()
             .to_string()

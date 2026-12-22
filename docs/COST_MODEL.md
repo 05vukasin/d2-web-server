@@ -28,10 +28,10 @@ Results computed from inputs are marked **computed**, and inherit the weakest ki
 A visit is one page load and the polling that follows while the tab stays open:
 
 1. `GET /`, the page: 35,277 bytes on the wire as the response (measured).
-2. `GET /api/state`, the state: 2,804 bytes with every place taken (measured). Once the state is
+2. `GET /api/state`, the state: 2,782 bytes with every place taken (measured). Once the state is
    embedded in the page, a visit starts with one request, not two (`visit_requests`).
 3. Every 15 seconds (measured, `static/js/boot.js`), while the tab is visible, `GET /api/state`
-   again; when nothing changed the answer is a `304` of 74 bytes (measured).
+   again; when nothing changed the answer is a `304` of 60 bytes (measured; 74 before #99).
 
 With a visit of 5 minutes (assumption) and every tab visible (assumption, the worst case), that is
 20 polls, so 22 requests per visit (computed).
@@ -46,8 +46,8 @@ With a visit of 5 minutes (assumption) and every tab visible (assumption, the wo
 | `visible_share` | 1.0 | ratio | assumption | worst case: every open tab is visible and polls |
 | `req_bytes` | 450 | bytes | estimate | a browser's request; the load generator's browser profile is 395 to 439 |
 | `page_resp_bytes` | 35277 | bytes | measured | 35,125 body + 152 head (docs/BASELINE.md) |
-| `state_resp_bytes` | 2804 | bytes | measured | 2,646 + 158, all places taken (docs/BASELINE.md) |
-| `poll_resp_bytes` | 74 | bytes | measured | the whole 304 (docs/BASELINE.md) |
+| `state_resp_bytes` | 2782 | bytes | measured | 2,646 (docs/BASELINE.md) + 136 of head since #99 (158 before), all places taken |
+| `poll_resp_bytes` | 60 | bytes | measured | the whole 304, and the 204 of GET /s/<current> (#99; 74 in docs/BASELINE.md) |
 | `packets_fixed` | 10 | packets | measured | loopback, 2,000 exchanges, 2026-12-22 |
 | `tcpip_header_bytes` | 52 | bytes | measured | 20 IPv4 + 20 TCP + 12 timestamp option |
 | `syn_extra_bytes` | 16 | bytes | measured | the two SYN packets carry 8 more option bytes each |
@@ -129,34 +129,34 @@ $ python3 scripts/capacity.py
 | Kind | Response bytes | Segments | Bytes down | Bytes up | Packets |
 |---|---:|---:|---:|---:|---:|
 | page | 35,277 | 25 | 36,793.0 | 1,342.0 | 46.0 |
-| state | 2,804 | 2 | 3,124.0 | 744.0 | 11.5 |
-| poll | 74 | 1 | 342.0 | 718.0 | 10.0 |
+| state | 2,782 | 2 | 3,102.0 | 744.0 | 11.5 |
+| poll | 60 | 1 | 328.0 | 718.0 | 10.0 |
 
 #### 2. One visit (5 minutes, 20.0 polls)
 
 | Requests | Bytes down | Bytes up | CPU microseconds |
 |---:|---:|---:|---:|
-| 22.0 | 46,757.0 | 16,446.0 | 880.0 |
+| 22.0 | 46,455.0 | 16,446.0 | 880.0 |
 
 #### 3. One minute of an open tab
 
 | Requests | Bytes down | Bytes up | CPU microseconds | Memory held between polls |
 |---:|---:|---:|---:|---:|
-| 4.0 | 1,368.0 | 2,872.0 | 160.0 | 0 (no connection stays open) |
+| 4.0 | 1,312.0 | 2,872.0 | 160.0 | 0 (no connection stays open) |
 
 #### 4. Limits (new visits per second)
 
 | Resource | Visits per second |
 |---|---:|
-| down | 267.3 (binding) |
+| down | 269.1 (binding) |
 | up | 760.1 |
 | cpu | 795.5 |
-| memory | 54,187.7 |
-| orphans | 1,972.6 |
+| memory | 54,269.3 |
+| orphans | 1,974.9 |
 
-Binding resource: **down**, 267.3 new visits per second; 80,202 visitors present at the same time (Little's law: rate x 5 minutes); 5,881 requests per second.
+Binding resource: **down**, 269.1 new visits per second; 80,723 visitors present at the same time (Little's law: rate x 5 minutes); 5,920 requests per second.
 
-Connections in flight per (visit per second): 2.0765; memory per (visit per second): 14,898 bytes; memory available: 807,297,024 bytes.
+Connections in flight per (visit per second): 2.0741; memory per (visit per second): 14,876 bytes; memory available: 807,297,024 bytes.
 
 #### 5. Warnings
 
@@ -174,14 +174,14 @@ These inputs are not measurements; any limit that depends on them is illustrativ
 - `max_tw_buckets` = 4,096 (estimate)
 - `max_orphans` = 4,096 (estimate)
 
-What it says (computed): the downstream link runs out first, at about 267 new visits per second on
-an assumed 100 Mbit/s, about 80,200 visitors present at once. Of the 46,757 bytes a visit moves
-towards the visitor, 39,917 (85 %) are the page and the state; the page alone is 36,793 because it is
-sent uncompressed. A `304` poll moves 342 bytes down and 718 up (computed), and the server's own 74
+What it says (computed): the downstream link runs out first, at about 269 new visits per second on
+an assumed 100 Mbit/s, about 80,700 visitors present at once. Of the 46,455 bytes a visit moves
+towards the visitor, 39,895 (86 %) are the page and the state; the page alone is 36,793 because it is
+sent uncompressed. A `304` poll moves 328 bytes down and 718 up (computed), and the server's own 60
 bytes (measured) are a small part of that exchange: making the answer smaller gains little, asking
-less often gains more (`--set poll_period_s=60` raises the downstream limit from 267.3 to 300.3,
+less often gains more (`--set poll_period_s=60` raises the downstream limit from 269.1 to 301.0,
 computed). Sending the page compressed with the state inside
-(`--set visit_requests=1 --set page_resp_bytes=12549`) raises it to 622.7 (computed).
+(`--set visit_requests=1 --set page_resp_bytes=12549`) raises it to 631.5 (computed).
 
 ## 4. What "theoretical limit" means, per resource
 
@@ -206,15 +206,15 @@ They are not interchangeable, and every claim "we are within x % of the limit" m
 | Round trips for the first view | 2 (bound): one for the TCP handshake, one for request and response | fixed by TCP; one more at a TLS edge | 2 for the page plus 1 more connection for the state (measured: two requests, `BASELINE.md`) | `page-delivery` |
 | Bytes of the first response versus the initial congestion window | the whole response in the first flight: at most `initcwnd_segments * mss_payload` = 14,480 bytes (bound) | `rounds(S) = ceil(log2(S / 14480 + 1))` | 35,277 bytes (measured), 2 rounds (computed); headroom is negative | `page-delivery` |
 | Size of the page | best known general compressor on the final document | `scripts/bounds.py`: 12,389 bytes, brotli 11 (measured) | 35,277 sent (measured), 2.85 times the bound (computed) | `page-delivery` |
-| Size of the state | (a) counting bound: 90 runners x (22.95 + 1.58) bits = 276 bytes (bound, computed); (b) practical bound: 910 bytes with gzip -9 (measured, `BASELINE.md`) | counting, and `scripts/bounds.py` | 2,804 bytes (measured), 3.08 times (b) (computed) | `state-protocol` |
-| Information in one poll | 0.0015 bits per poll (estimate: p(changed) about 1 in 10,000) | `-(p log2 p + (1-p) log2 (1-p))` | about 1,060 bytes on the wire (computed: 342 down + 718 up) | `state-protocol` |
-| Bytes of one "nothing new" exchange on a fresh connection | 7 packets = 380 bytes of headers (bound, computed), plus the browser's request (about 450, estimate, not ours to choose), plus a status line and an empty line (29 bytes, bound) | counting packets | 536 + 450 + 74 (measured 10 packets; estimate; measured) | `http-core`, `event-loop` |
+| Size of the state | (a) counting bound: 90 runners x (22.95 + 1.58) bits = 276 bytes (bound, computed); (b) practical bound: 910 bytes with gzip -9 (measured, `BASELINE.md`) | counting, and `scripts/bounds.py` | 2,782 bytes (measured), 3.06 times (b) (computed) | `state-protocol` |
+| Information in one poll | 0.0015 bits per poll (estimate: p(changed) about 1 in 10,000) | `-(p log2 p + (1-p) log2 (1-p))` | about 1,050 bytes on the wire (computed: 328 down + 718 up) | `state-protocol` |
+| Bytes of one "nothing new" exchange on a fresh connection | 7 packets = 380 bytes of headers (bound, computed), plus the browser's request (about 450, estimate, not ours to choose), plus a status line and an empty line (29 bytes, bound) | counting packets | 536 + 450 + 60 (measured 10 packets; estimate; measured) | `http-core`, `event-loop` |
 | Polls per visitor | zero once the state can no longer change; behind a cache with lifetime `t`, at most one request per `t` per cache node | `origin_rate <= nodes / t` | 4 per minute per open tab (measured period) | `state-protocol`, `deployment` |
 | System calls per request | 4 (bound) with blocking calls on one thread: accept, read, write, close; a readiness loop adds its share of `epoll_wait` and one registration | counting | about 7 (estimate; #115 measures) | `http-core`, `event-loop` |
 | Heap allocations per request | 0 (bound) on the prepared-response path | #113 | 30 to 40 (estimate) | `http-core` |
 | CPU time per request | the kernel floor: a program that only accepts, reads once, writes a constant and closes, on the same machine | #118, scenario `floor-poll` (`cpu_floor_us`, placeholder) | not yet measured (`cpu_us_*` are placeholders) | `event-loop` |
 | Memory for a visitor who is only looking | 0 bytes (bound): no connection is open between polls | by design (target design, decision 1) | 0, bound reached (by design) | |
-| Bandwidth | `link / 8 / bytes per visit` | `capacity.py` | 267 visits per second on 100 Mbit/s (computed; link speed is an assumption) | all |
+| Bandwidth | `link / 8 / bytes per visit` | `capacity.py` | 269 visits per second on 100 Mbit/s (computed; link speed is an assumption) | all |
 
 **Round trips.** A new TCP connection costs one round trip before the request can leave, and the
 request and response cost one more; nothing over TCP does better than 2 (bound). Today a first
@@ -236,11 +236,11 @@ not a target: brotli already beats it by half.
 citizens (measured, `BASELINE.md`) and one of three races, 90 runners need 90 x (22.95 + 1.58)
 bits = 276 bytes. The browser does not have the citizens database, so this floor cannot be
 reached. The practical bound is gzip -9 of today's list, 910 bytes (measured, `BASELINE.md`); we
-send 2,804 (measured), 3.08 times that (computed).
+send 2,782 (measured), 3.06 times that (computed).
 
 **Information in one poll.** With a few hundred changes (estimate) against millions of polls
 (estimate), the probability that a poll finds a change is about 1 in 10,000 (estimate), and the
-binary entropy of its answer is about 0.0015 bits (computed). We spend about 1,060 bytes on the
+binary entropy of its answer is about 0.0015 bits (computed). We spend about 1,050 bytes on the
 wire per poll (computed). No encoding of the answer can close that gap: only asking less often, or
 being told instead of asking, can.
 
@@ -249,7 +249,7 @@ packets (bound: SYN, SYN-ACK, ACK, request, response with FIN, FIN-ACK, ACK), 7 
 bytes of headers (computed). The browser's request, about 450 bytes (estimate), is not ours to
 choose. The smallest HTTP answer is a status line and an empty line, 29 bytes (bound). Today the
 exchange is 10 packets (measured) with 536 bytes of TCP and IP headers (computed), 450 of request
-(estimate) and 74 of answer (measured).
+(estimate) and 60 of answer (measured; 74 before #99).
 
 **Polls per visitor.** The bound is zero once the state can no longer change (registration
 closed). Behind a cache with lifetime `t`, the origin sees at most one request per `t` per cache
@@ -269,10 +269,10 @@ accepts, reads once, writes a constant and closes, measured on the same machine 
 (`cpu_us_*`, placeholders). Until both exist, the CPU limit above is illustrative.
 
 **Memory for a visitor who is only looking.** 0 bytes (bound), reached by design: between polls no
-connection stays open, so a visitor costs memory only during the 80 ms or so (computed, `T(74)`)
+connection stays open, so a visitor costs memory only during the 80 ms or so (computed, `T(60)`)
 that one exchange lasts.
 
-**Bandwidth.** The link divided by the bytes of one visit, `capacity.py`'s `limit_down`: 267 new
+**Bandwidth.** The link divided by the bytes of one visit, `capacity.py`'s `limit_down`: 269 new
 visits per second on an assumed 100 Mbit/s (computed). It is the binding limit today.
 
 ## 5. What the model leaves out

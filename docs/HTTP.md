@@ -87,7 +87,67 @@ prepared answer and a built one are both one `send`.
 | 501 | any `Transfer-Encoding` (chunked bodies are not supported) |
 | 505 | an `HTTP/` version other than 1.0 and 1.1 |
 
-The body of these answers is `bad request`. Of several `Cookie` headers only the first counts
+These answers have no body: they are the fixed answers of `src/errors.rs` (below), sent as they
+are without touching the output buffer. Of several `Cookie` headers only the first counts
 (browsers send one). When the server refuses a request before the client has finished sending it
 (413, 431), the unread bytes make the kernel reset the connection on close; the answer has already
 been sent.
+
+## The response head
+
+Every response is written by three functions in `src/prepared.rs` (`begin`, `header`, `end`), the
+only code that formats a response; the fixed error answers of `src/errors.rs` are built by them
+too, once per process. The head is as short as RFC 9112 allows, set by two switches at the top of
+`src/prepared.rs`:
+
+- **No reason phrase** (`REASON_PHRASE = false`): the status line is `HTTP/1.1 304 ` and CRLF.
+  RFC 9112 section 4 makes the phrase optional and tells clients to ignore it; HTTP/2 has none.
+  The space after the code stays: the grammar requires it. `true` sends `OK`, `Not Found`, ... again.
+- **No space after the colon** (`COLON = b":"`): `Connection:close`. RFC 9112 section 5 allows
+  optional white space there, and none is the shortest. `b": "` puts the space back.
+
+Every header the server sends, and why:
+
+| Header | Verdict | Reference and decision |
+|---|---|---|
+| Status line reason phrase (`OK`, `Not Modified`) | removed | RFC 9112 section 4: optional, clients ignore it. 2 to 31 bytes per response. |
+| `Connection: close` | required | RFC 9112 section 9.6: a server without persistent connections MUST send it. |
+| `Content-Length` | required with a body | Without it the body would end at the close and a cut-off transfer could not be detected. Left out on 304 and 204 (RFC 9110 section 8.6); `0` on the bodiless errors. |
+| `Content-Type` | required with a body, never without | RFC 9110 section 8.3. The writer leaves it out when the body is empty. |
+| `charset` on `application/json` | removed | RFC 8259 section 11 defines no charset parameter; JSON is UTF-8. Kept on `text/html` and `text/plain`. |
+| `ETag` | useful; required on 304 | RFC 9110 section 15.4.5. The page and `/api/state`. |
+| `Cache-Control` | useful | The page, the state, `no-store` on personal answers. A 304 repeats the 200's (RFC 9110 section 15.4.5). |
+| `Vary` | required with the gzip page | The page has two codings; a cache must keep them apart. |
+| `Content-Encoding` | required on the gzip page | RFC 9110 section 8.4. |
+| `Set-Cookie`, `Content-Disposition` | required for the feature | Registration and session cookies; the receipt download. |
+| `Allow` | required on 405 | RFC 9110 section 15.5.6: `GET, HEAD` for `/`, `/api/state`, `/s`, `/api/mine`, `/api/account/me`; `POST` for the forms. |
+| `Date` | not sent | Decided separately in #100. |
+| `Server` | not sent | Says nothing a client needs. |
+
+### Sizes (measured with the server of #99)
+
+| Answer | Before #99 | After |
+|---|---:|---:|
+| "nothing new" as the JSON 304 of `/api/state` (16-digit ETag) | 74 B | 60 B |
+| "nothing new" as the 204 of `GET /s/<current>` | 72 B | 60 B |
+| the page, gzip, 200: head only | 206 B | 197 B |
+| the page, 304 | 129 B | 113 B |
+| 404 | 116 B | 53 B |
+| 405 (`Allow: GET, HEAD` / `Allow: POST`) | 134 B | 70 B / 65 B |
+| a refused request (400 from the parser) | 120 B | 53 B |
+| a rejected registration (`{"error":"bad_jmbg"}`, 400) | 134 B | 105 B |
+
+### The fixed error answers
+
+`src/errors.rs`: 400, 403, 404, 413, 431, 500, 501, 505 and two 405s (with `Allow: GET, HEAD` and
+with `Allow: POST`), each `Connection: close`, `Content-Length: 0` and no body, built once and then
+only copied: answering a wrong request takes no formatting and no allocation. The JSON refusals of
+the API (`{"error":"full"}` and the others, `router::fail`) stay JSON: the page reads their codes.
+
+## Known deviations from RFC 9110 and 9112
+
+- No `Date` header (#100).
+- A request without `Host` is accepted (RFC 9112 section 3.2 asks for 400): the server has one site.
+- No persistent connections, by design (docs/PLANNING.md, target design point 1).
+- Request bodies with `Transfer-Encoding` are refused with 501.
+- A bare LF is accepted as a line end (RFC 9112 section 2.2 permits it).

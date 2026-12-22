@@ -459,7 +459,7 @@ mod tests {
                 if n + 1 == 30 {
                     thread::sleep(Duration::from_millis(300));
                 }
-                let _ = s.write_all(b"HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n");
+                let _ = s.write_all(b"HTTP/1.1 304 \r\nConnection:close\r\n\r\n");
             }
         });
         addr

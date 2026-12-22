@@ -175,31 +175,31 @@ def selftest(base):
         check("up(%d)" % r, up(i, r), u, errors)
     check("segments(35277)", segments(i, 35277), 25, errors)
     check("visit requests", visit_reqs(i), 22, errors)
-    check("visit down", visit_down(i), 46757, errors)
+    check("visit down", visit_down(i), 46455, errors)
     check("visit up", visit_up(i), 16446, errors)
     check("visit cpu us", visit_cpu_s(i) * 1e6, 880, errors)
     per_min = 60 * i["visible_share"] / i["poll_period_s"]
-    check("minute down", per_min * down(i, i["poll_resp_bytes"]), 1368, errors)
+    check("minute down", per_min * down(i, i["poll_resp_bytes"]), 1312, errors)
     check("minute up", per_min * up(i, i["poll_resp_bytes"]), 2872, errors)
-    if abs(in_flight(i) - 2.0765) > 0.0005:
-        errors.append("in_flight: got %.6f, expected 2.0765" % in_flight(i))
-    check("mem_per_rate", mem_per_rate(i), 14898, errors)
+    if abs(in_flight(i) - 2.0741) > 0.0005:
+        errors.append("in_flight: got %.6f, expected 2.0741" % in_flight(i))
+    check("mem_per_rate", mem_per_rate(i), 14876, errors)
     check("mem_avail", mem_avail(i), 807297024, errors)
-    for name, want in (("down", 267.3), ("up", 760.1), ("cpu", 795.5), ("memory", 54188), ("orphans", 1972.6)):
+    for name, want in (("down", 269.1), ("up", 760.1), ("cpu", 795.5), ("memory", 54269), ("orphans", 1974.9)):
         check("limit " + name, limits(i)[name], want, errors)
     if binding(i)[0] != "down":
         errors.append("binding: got %s, expected down" % binding(i)[0])
-    check("visitors", visitors(i), 80202, errors)
-    check("requests per second", requests_s(i), 5881, errors)
+    check("visitors", visitors(i), 80723, errors)
+    check("requests per second", requests_s(i), 5920, errors)
 
     j = dict(base, visit_requests=1, page_resp_bytes=12549)
-    check("state inline: visit down", visit_down(j), 20073, errors)
-    check("state inline: limit down", limit_down(j), 622.7, errors)
-    check("state inline: visitors", visitors(j), 186818, errors)
+    check("state inline: visit down", visit_down(j), 19793, errors)
+    check("state inline: limit down", limit_down(j), 631.5, errors)
+    check("state inline: visitors", visitors(j), 189461, errors)
 
     k = dict(base, poll_period_s=60)
     check("poll 60 s: visit requests", visit_reqs(k), 7, errors)
-    check("poll 60 s: limit down", limit_down(k), 300.3, errors)
+    check("poll 60 s: limit down", limit_down(k), 301.0, errors)
 
     k = dict(base, link_mbit_down=1000)
     if binding(k)[0] != "up":
