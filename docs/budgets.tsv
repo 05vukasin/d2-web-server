@@ -1,0 +1,8 @@
+key	max	comment
+binary_bytes	580720	the server executable (579,688 in CI with the same rustc; the laptop's build is 1,032 bytes larger)
+page_head_bytes	152	
+page_body_bytes	35456	
+state_304_bytes	74	the whole "nothing new" answer
+state_body_bytes	2623	all places taken
+syscalls_state_304	11	10.0 in CI; one above, because futex moves with scheduling
+threads	17	

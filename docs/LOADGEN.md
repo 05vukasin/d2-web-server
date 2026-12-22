@@ -59,6 +59,18 @@ loadgen kernel
   requests per second (default 0, meaning not given). See "Operating-system limits" below.
 - `kernel` prints the kernel's TCP counters once, as absolute values.
 
+```
+loadgen hold ADDR --conns N --seconds SECONDS [--partial]
+```
+
+- Opens `N` connections (1 to 1,000,000) one after another and keeps them. With `--partial` each
+  sends `GET /api/state HTTP/1.1`, CR LF, `Host: x`, CR LF and stops, so the server has started
+  to read a request that never ends.
+- Then prints `hold ready conns=<opened> failed=<failed>`, flushes, sleeps `SECONDS`, closes
+  everything and prints `hold done`. Exit status 1 if any connection failed.
+- It measures nothing itself: `scripts/counters.py` reads the server's memory while the
+  connections are held (`docs/COUNTERS.md`).
+
 ## Requests
 
 | Name | Request line | Extra headers | Body |

@@ -20,6 +20,7 @@
 #   ./scripts/dev.sh footprint symbols   code and data per part of the program (docs/FOOTPRINT.md)
 #   ./scripts/dev.sh footprint matrix    build eight release profiles, print bytes and seconds of each
 #   ./scripts/dev.sh footprint conn [N]  memory per open connection, kernel and server (N = 10000)
+#   ./scripts/dev.sh counters [--check FILE] [--no-alloc]   bytes, packets, system calls, memory (docs/COUNTERS.md)
 #   ./.bin/server --page              print the front end as served (joined by build.rs) and exit
 #   .bin/loadgen is the load generator (docs/LOADGEN.md)
 set -euo pipefail
@@ -111,5 +112,8 @@ case "${1:-}" in
       *) echo "usage: ./scripts/dev.sh footprint [report|symbols|matrix|conn [N]]"; exit 1 ;;
     esac
     ;;
-  *) sed -n '2,24p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 1 ;;
+  # Not under the lock as a whole: counters.py runs `dev.sh test` for the allocation rows, which
+  # takes the lock itself and would otherwise wait for ever on its own parent.
+  counters) shift; build; python3 scripts/counters.py "$ROOT/.bin/server" "$ROOT/.bin/loadgen" "$@" ;;
+  *) sed -n '2,25p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac

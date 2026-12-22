@@ -21,6 +21,7 @@ All data in this repository is synthetic. This is a school project, not an offic
 ./scripts/dev.sh run          # builds, then serves http://127.0.0.1:7878
 ./scripts/dev.sh check        # build + unit tests + end-to-end API test
 ./scripts/dev.sh front cost   # what the page costs in a browser (docs/CLIENT_COST.md)
+./scripts/dev.sh counters     # bytes, packets, system calls, memory per request (docs/COUNTERS.md)
 ```
 
 Building needs Rust 1.89 or newer (`File::try_lock`, which locks the data folder).
