@@ -335,7 +335,8 @@ def section_out_of_fds(binary):
 
 
 def loadgen_checks(srv, binary):
-    """The load generator (docs/LOADGEN.md) against the running server: exact sizes, 304, refusal."""
+    """The load generator (docs/LOADGEN.md) against the running server: exact sizes, 304, refusal,
+    and a short closed-loop and open-loop run (a correctness check, not a measurement)."""
     print("load generator")
     if not binary.exists():
         print(f"  skipped: {binary} does not exist")
@@ -366,6 +367,21 @@ def loadgen_checks(srv, binary):
     code, lines = probe("127.0.0.1:1")
     check("loadgen probe reports a refused connection and exits with 1",
           code == 1 and len(lines) == 5 and all(l.get("error") == "connect" for l in lines), (code, lines))
+
+    def run(*args):
+        p = subprocess.run([str(binary), "run", f"127.0.0.1:{srv.port}", *args], capture_output=True, text=True, timeout=60)
+        lines = p.stdout.splitlines()
+        fields = dict(f.split("=", 1) for f in lines[0].split()[1:]) if len(lines) == 1 else {}
+        return p.returncode, fields
+
+    code, r = run("--scenario", "state-304", "--conns", "2", "--requests", "200")
+    errors = [v for k, v in r.items() if k.startswith("err_")]
+    check("loadgen closed loop completes 200 requests without errors",
+          code == 0 and r.get("mode") == "closed" and r.get("requests") == "200" and r.get("ok") == "200"
+          and len(errors) == 8 and all(v == "0" for v in errors), (code, r))
+    code, r = run("--scenario", "state-304", "--rate", "200", "--workers", "8", "--warmup", "0", "--duration", "1")
+    check("loadgen open loop keeps its schedule at 200 requests per second",
+          code == 0 and r.get("mode") == "open" and 190 <= int(r.get("ok", -1)) <= 200 and r.get("dropped") == "0", (code, r))
 
 
 if __name__ == "__main__":
