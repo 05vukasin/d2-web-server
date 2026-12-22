@@ -94,11 +94,7 @@ fn main() -> std::io::Result<()> {
     println!("Marathon server listening on http://{}", addr);
 
     // Each worker takes one connection, answers one request and closes it.
-    let pool = ThreadPool::new(WORKERS, move |stream| {
-        if let Err(e) = http::serve(stream, |req| router::route(req, &app)) {
-            eprintln!("connection: {}", e);
-        }
-    });
+    let pool = ThreadPool::new(WORKERS, app);
 
     for stream in listener.incoming() {
         match stream {

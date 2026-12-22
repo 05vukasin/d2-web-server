@@ -5,23 +5,23 @@ use std::panic::{self, AssertUnwindSafe};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 
+use crate::http;
+use crate::store::App;
+
 pub struct ThreadPool {
     sender: mpsc::Sender<TcpStream>,
 }
 
 impl ThreadPool {
-    /// Starts `size` workers. Each one calls `handler` for every connection it receives.
-    pub fn new<F>(size: usize, handler: F) -> ThreadPool
-    where
-        F: Fn(TcpStream) + Send + Sync + 'static,
-    {
+    /// Starts `size` workers. Each one serves every connection it receives with its own
+    /// `http::Worker`, which keeps its own pointer to the current prepared responses.
+    pub fn new(size: usize, app: Arc<App>) -> ThreadPool {
         let (sender, receiver) = mpsc::channel::<TcpStream>();
         let receiver = Arc::new(Mutex::new(receiver));
-        let handler = Arc::new(handler);
 
         for id in 0..size {
             let receiver = Arc::clone(&receiver);
-            let handler = Arc::clone(&handler);
+            let mut worker = http::Worker::new(Arc::clone(&app));
             thread::Builder::new()
                 .name(format!("worker-{}", id))
                 .spawn(move || loop {
@@ -32,8 +32,10 @@ impl ThreadPool {
                         Err(_) => break, // channel closed: no more work will come
                     };
                     // If handling panics anyway, the worker survives and takes the next connection.
-                    if panic::catch_unwind(AssertUnwindSafe(|| handler(stream))).is_err() {
-                        eprintln!("worker-{}: handler panicked, carrying on", id);
+                    match panic::catch_unwind(AssertUnwindSafe(|| worker.serve(stream))) {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => eprintln!("connection: {}", e),
+                        Err(_) => eprintln!("worker-{}: handler panicked, carrying on", id),
                     }
                 })
                 .expect("cannot start a worker thread");

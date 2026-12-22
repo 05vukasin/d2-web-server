@@ -191,6 +191,12 @@ def run(srv):
     etag = h["etag"]
     status, h304, body = srv.request("GET", "/api/state", headers={"If-None-Match": etag})
     check("unchanged state answers 304 with no body", status == 304 and body == b"", (status, body))
+    status, _, body = srv.request("GET", "/api/state", headers={"If-None-Match": "W/" + etag})
+    check("a weak ETag (as a CDN sends it) answers 304", status == 304 and body == b"", (status, body))
+    status, _, body = srv.request("GET", "/api/state", headers={"If-None-Match": '"x", ' + etag})
+    check("a list of ETags answers 304", status == 304 and body == b"", (status, body))
+    status, _, _ = srv.request("GET", "/api/state", headers={"If-None-Match": '"0000000000000000"'})
+    check("another ETag answers 200", status == 200, status)
 
     print("registration rules")
     status, _, d = srv.json("POST", "/api/register", {**ANA, "race": "21", "shirt": "M", "jmbg": "0101990715558"})

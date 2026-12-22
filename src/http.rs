@@ -6,6 +6,10 @@ use std::net::TcpStream;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::prepared::{self, Wire};
+use crate::router;
+use crate::store::App;
+
 const MAX_LINE: u64 = 8 * 1024;
 const MAX_HEADERS: usize = 64;
 const MAX_BODY: usize = 64 * 1024;
@@ -50,21 +54,15 @@ impl Request {
     }
 }
 
-/// A response body that avoids copying:
-/// - `Static`: bytes compiled into the program (the front end)
-/// - `Shared`: a prepared response shared by all threads (the race state)
-/// - `Owned`: built for this one request
+/// The body of a response built for one request. The hot routes do not use it: their whole
+/// response is prepared in advance (`src/prepared.rs`).
 pub enum Body {
-    Static(&'static [u8]),
-    Shared(Arc<[u8]>),
     Owned(Vec<u8>),
 }
 
 impl Body {
     pub fn bytes(&self) -> &[u8] {
         match self {
-            Body::Static(b) => b,
-            Body::Shared(b) => b,
             Body::Owned(b) => b,
         }
     }
@@ -90,26 +88,17 @@ impl Response {
         Response::new(status, "application/json; charset=utf-8", Body::Owned(json.into_bytes()))
     }
 
-    /// 304: "you already have the latest version". It has no body.
-    pub fn not_modified(etag: &str) -> Response {
-        Response::new(304, "text/plain", Body::Static(b"")).with_header("ETag", etag.to_string())
-    }
-
     pub fn with_header(mut self, name: &'static str, value: String) -> Response {
         self.headers.push((name, value));
         self
     }
 }
 
-/// Answers 304 with no body when the client already holds this version
-/// (`If-None-Match` equals our `ETag`), otherwise the full response.
-pub fn revalidated(req: &Request, etag: &str, content_type: &'static str, body: Body) -> Response {
-    if req.header("If-None-Match") == Some(etag) {
-        return Response::not_modified(etag);
-    }
-    Response::new(200, content_type, body)
-        .with_header("ETag", etag.to_string())
-        .with_header("Cache-Control", "no-cache".to_string())
+/// What the router answers: a prepared response shared by all workers, or one built for this
+/// request.
+pub enum Reply<'a> {
+    Prepared(&'a Wire),
+    Dynamic(Response),
 }
 
 enum ReqError {
@@ -131,27 +120,44 @@ impl From<io::Error> for ReqError {
     }
 }
 
-/// Serves one TCP connection: one request, one response, then close.
-///
-/// There is no keep-alive on purpose. The page loads once, and after that a client only
-/// asks "anything new?" every now and then. An open connection would keep a worker busy
-/// between two such questions, doing nothing but waiting.
-pub fn serve<F>(stream: TcpStream, handler: F) -> io::Result<()>
-where
-    F: Fn(&Request) -> Response,
-{
-    stream.set_read_timeout(Some(TIMEOUT))?;
-    stream.set_write_timeout(Some(TIMEOUT))?;
-    let mut reader = BufReader::new(&stream);
+/// One per worker thread: the application, and the worker's own pointer to the current set of
+/// prepared responses.
+pub struct Worker {
+    app: Arc<App>,
+    reader: prepared::Reader,
+}
 
-    let resp = match read_request(&mut reader) {
-        Ok(req) => handler(&req),
-        Err(ReqError::Closed) => return Ok(()),
-        Err(ReqError::Io(e)) => return Err(e),
-        Err(ReqError::Bad(code)) => Response::text(code, "bad request\n"),
-    };
-    write_response(&stream, &resp)
-    // `stream` goes out of scope here, which closes the connection.
+impl Worker {
+    pub fn new(app: Arc<App>) -> Worker {
+        let reader = prepared::Reader::new(&app.published);
+        Worker { app, reader }
+    }
+
+    /// Serves one TCP connection: one request, one response, then close.
+    ///
+    /// There is no keep-alive on purpose. The page loads once, and after that a client only
+    /// asks "anything new?" every now and then. An open connection would keep a worker busy
+    /// between two such questions, doing nothing but waiting.
+    pub fn serve(&mut self, stream: TcpStream) -> io::Result<()> {
+        stream.set_read_timeout(Some(TIMEOUT))?;
+        stream.set_write_timeout(Some(TIMEOUT))?;
+        let mut reader = BufReader::new(&stream);
+
+        let req = match read_request(&mut reader) {
+            Ok(req) => req,
+            Err(ReqError::Closed) => return Ok(()),
+            Err(ReqError::Io(e)) => return Err(e),
+            Err(ReqError::Bad(code)) => return write_dynamic(&stream, &Response::text(code, "bad request\n")),
+        };
+        // `set` borrows `self.reader`; `self.app` is a different field, so both can be used here.
+        let set = self.reader.current(&self.app.published);
+        match router::route(&req, &self.app, set) {
+            // A prepared response is already the finished bytes: one write, no copy, no allocation.
+            Reply::Prepared(wire) => (&stream).write_all(wire.bytes()),
+            Reply::Dynamic(resp) => write_dynamic(&stream, &resp),
+        }
+        // `stream` goes out of scope here, which closes the connection.
+    }
 }
 
 /// Reads one line, but never more than MAX_LINE bytes, however much the client sends.
@@ -207,39 +213,22 @@ fn read_request(reader: &mut BufReader<&TcpStream>) -> Result<Request, ReqError>
     Ok(req)
 }
 
-/// The whole response is assembled in one buffer and sent with a single `write_all`.
-fn write_response(mut stream: &TcpStream, resp: &Response) -> io::Result<()> {
+/// A response built for this request, assembled in one buffer by the same three functions that
+/// build the prepared ones, and sent with a single `write_all`.
+fn write_dynamic(mut stream: &TcpStream, resp: &Response) -> io::Result<()> {
     let body = resp.body.bytes();
     let mut out = Vec::with_capacity(256 + body.len());
-    write!(out, "HTTP/1.1 {} {}\r\nConnection: close\r\n", resp.status, reason(resp.status))?;
-    // A 304 has no body, so it needs neither a type nor a length:
-    // the answer to "anything new?" should be as short as possible.
+    prepared::begin(&mut out, resp.status);
+    // A 304 has no body, so it needs no type: the answer to "anything new?" should be as short
+    // as possible. (`end` leaves out its length.)
     if resp.status != 304 {
-        write!(out, "Content-Type: {}\r\nContent-Length: {}\r\n", resp.content_type, body.len())?;
+        prepared::header(&mut out, "Content-Type", resp.content_type);
     }
     for (name, value) in &resp.headers {
-        write!(out, "{}: {}\r\n", name, value)?;
+        prepared::header(&mut out, name, value);
     }
-    out.extend_from_slice(b"\r\n");
-    out.extend_from_slice(body);
+    prepared::end(&mut out, resp.status, body);
     stream.write_all(&out)
-}
-
-fn reason(code: u16) -> &'static str {
-    match code {
-        200 => "OK",
-        201 => "Created",
-        304 => "Not Modified",
-        400 => "Bad Request",
-        403 => "Forbidden",
-        404 => "Not Found",
-        405 => "Method Not Allowed",
-        409 => "Conflict",
-        413 => "Payload Too Large",
-        431 => "Request Header Fields Too Large",
-        500 => "Internal Server Error",
-        _ => "Unknown",
-    }
 }
 
 /// `%C4%87` -> `ć`, `+` -> space.

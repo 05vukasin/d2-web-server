@@ -52,19 +52,20 @@ pub fn snapshot() -> (u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::snapshot;
+    use crate::http;
     use crate::store::App;
-    use crate::{http, router};
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::path::PathBuf;
+    use std::sync::Arc;
 
     /// The most allocations one request of each kind may make.
     /// Lower a budget in the pull request that removes allocations.
     /// Raising one needs a sentence in the pull request saying what was bought with it.
-    const BUDGET_STATE_304: u64 = 34;
-    const BUDGET_STATE_200: u64 = 33;
-    const BUDGET_PAGE_200: u64 = 33;
-    const BUDGET_PAGE_304: u64 = 34;
+    const BUDGET_STATE_304: u64 = 30;
+    const BUDGET_STATE_200: u64 = 28;
+    const BUDGET_PAGE_200: u64 = 29;
+    const BUDGET_PAGE_304: u64 = 31;
     const BUDGET_REGISTER_REJECTED: u64 = 76;
 
     /// The header lines a real browser sends (the `browser` profile of the load generator).
@@ -91,7 +92,7 @@ mod tests {
     /// The window covers only the call that serves the connection: the client thread, the
     /// accept and everything before and after are outside it. This is the one place that calls
     /// the server; when the way a connection is served changes, only this function changes.
-    fn serve_once(app: &App, request: Vec<u8>) -> (Vec<u8>, u64, u64) {
+    fn serve_once(app: &Arc<App>, request: Vec<u8>) -> (Vec<u8>, u64, u64) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap(); // a free port on loopback
         let addr = listener.local_addr().unwrap();
         let client = std::thread::spawn(move || {
@@ -102,10 +103,12 @@ mod tests {
             response
         });
         let (stream, _) = listener.accept().unwrap();
+        // A worker thread makes its `Worker` once, before its first connection.
+        let mut worker = http::Worker::new(Arc::clone(app));
 
         // Nothing between these two snapshots may allocate except the server itself.
         let before = snapshot();
-        let served = http::serve(stream, |req| router::route(req, app));
+        let served = worker.serve(stream);
         let after = snapshot();
 
         served.unwrap();
@@ -116,18 +119,18 @@ mod tests {
     /// Serves the same request twice and returns the second measurement: the first use of some
     /// standard-library facilities allocates once per process or per thread, and that must not
     /// make the count depend on which test ran first.
-    fn measure(app: &App, request: &[u8]) -> (Vec<u8>, u64, u64) {
+    fn measure(app: &Arc<App>, request: &[u8]) -> (Vec<u8>, u64, u64) {
         serve_once(app, request.to_vec());
         serve_once(app, request.to_vec())
     }
 
     /// An empty data folder of its own for each test; `Citizens::open` accepts one without files.
-    fn open_app(name: &str) -> (App, PathBuf) {
+    fn open_app(name: &str) -> (Arc<App>, PathBuf) {
         let dir = std::env::temp_dir().join(format!("d2-alloc-{}-{}", std::process::id(), name));
         let _ = std::fs::remove_dir_all(&dir);
         crate::crypto::init().unwrap(); // a new journal's id is random; every Linux has /dev/urandom
         let app = App::open(dir.to_str().unwrap()).unwrap(); // temp_dir is valid UTF-8 here
-        (app, dir)
+        (Arc::new(app), dir)
     }
 
     fn status(response: &[u8]) -> u16 {

@@ -4,23 +4,17 @@
 use std::fs;
 use std::io;
 use std::path::Path;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Mutex, RwLock};
 
 use crate::citizens::Citizens;
 use crate::journal::{Event, Journal, Opened};
 use crate::model::{Race, Registration, Shirt};
-use crate::{crypto, date, jmbg};
+use crate::prepared::{Entry, Published, Set, Wire};
+use crate::{assets, crypto, date, jmbg};
 
 /// A request refused by a business rule: HTTP status and a short code.
 /// The front end turns the code into a message for the visitor.
 pub struct Rejection(pub u16, pub &'static str);
-
-/// The finished response body for `GET /api/state`. It is rebuilt only when something
-/// changes, and all readers share the same bytes (Arc): no copying, no work per request.
-pub struct Snapshot {
-    pub json: Arc<[u8]>,
-    pub etag: String,
-}
 
 struct State {
     regs: Vec<Registration>,
@@ -33,7 +27,9 @@ pub struct App {
     /// JMBG -> (first name, last name). Read-only, so it needs no lock.
     citizens: Citizens,
     state: RwLock<State>,
-    snapshot: RwLock<Snapshot>,
+    /// The finished responses for the hot routes (`/`, `/api/state`, `/qr.js`). Rebuilt only
+    /// when the state changes; every worker reads it without writing to shared memory.
+    pub published: Published,
     /// Every caller of `log` already holds the state write lock, so this mutex is never
     /// contended. It is here only because it lets `App` hand out `&mut Journal` through `&self`.
     journal: Mutex<Journal>,
@@ -72,14 +68,8 @@ impl App {
             state.regs.len()
         );
 
-        let snapshot = RwLock::new(state.snapshot());
-        Ok(App { citizens, state: RwLock::new(state), snapshot, journal: Mutex::new(journal) })
-    }
-
-    /// The most frequent call in the whole server: it only copies two pointers.
-    pub fn snapshot(&self) -> (Arc<[u8]>, String) {
-        let s = self.snapshot.read().unwrap();
-        (Arc::clone(&s.json), s.etag.clone())
+        let published = Published::new(prepare(&state));
+        Ok(App { citizens, state: RwLock::new(state), published, journal: Mutex::new(journal) })
     }
 
     /// A change goes to disk first (one write, then fdatasync) and only then takes effect.
@@ -146,7 +136,9 @@ impl App {
             return Err(Rejection(500, "storage"));
         }
         state.apply(&event);
-        *self.snapshot.write().unwrap() = state.snapshot();
+        // Still under the state write lock: two changes publish in the order they happened, and
+        // a client that got its answer sees the new state on its next request.
+        self.published.publish(prepare(&state));
         Ok((reg, token))
     }
 
@@ -166,7 +158,9 @@ impl App {
             return Err(Rejection(500, "storage"));
         }
         state.apply(&event);
-        *self.snapshot.write().unwrap() = state.snapshot();
+        // Still under the state write lock: two changes publish in the order they happened, and
+        // a client that got its answer sees the new state on its next request.
+        self.published.publish(prepare(&state));
         Ok(())
     }
 
@@ -227,7 +221,8 @@ impl State {
     }
 
     /// The public view: races and the start list (number, name, race). No JMBG, no e-mail.
-    fn snapshot(&self) -> Snapshot {
+    /// Returns the JSON and its ETag (quotes included).
+    fn public_json(&self) -> (String, String) {
         let races: Vec<String> = Race::ALL
             .iter()
             .map(|r| {
@@ -258,8 +253,26 @@ impl State {
         }
         json.push('}');
         let etag = format!("\"{}\"", &crypto::sha256_hex(json.as_bytes())[..16]);
-        Snapshot { json: json.into_bytes().into(), etag }
+        (json, etag)
     }
+}
+
+/// Every prepared response that belongs to this state. Called once at start and after every
+/// change that reached the journal. Another topic that wants a response built once per state
+/// adds its one line here.
+fn prepare(state: &State) -> Set {
+    let mut set = Set::new();
+    assets::add_prepared(&mut set);
+
+    let (json, etag) = state.public_json();
+    let ok = Wire::build(
+        200,
+        &[("Content-Type", "application/json; charset=utf-8"), ("ETag", &etag), ("Cache-Control", "no-cache")],
+        json.as_bytes(),
+    );
+    let not_modified = Wire::build(304, &[("ETag", &etag)], b"");
+    set.add("/api/state", Entry::new(ok).with_validator(&etag, not_modified));
+    set
 }
 
 /// The start number after `num` in the race's block: 102 after 101, 101 after 199.

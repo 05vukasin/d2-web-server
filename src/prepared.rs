@@ -9,10 +9,8 @@
 //! A response that does not change between two state changes does not need to be assembled again
 //! for each visitor: it is built once, and answering is copying a pointer.
 
-// Nothing calls this module until the next http-core task; that task removes this line.
-#![allow(dead_code)]
-
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 // ---------------------------------------------------------------------------------------------
 // 1. The response writer
@@ -128,11 +126,15 @@ impl Wire {
     }
 
     /// `bytes()[..head_len()]` is what a HEAD is answered with: the same headers, no body.
+    // Nothing answers HEAD yet (#98 adds it); until then only the tests call this.
+    #[allow(dead_code)]
     pub fn head_len(&self) -> usize {
         self.head_len
     }
 
     /// For a caller that must keep the bytes alive across a partial write.
+    // The readiness loop (#28) is that caller; until then only the tests call this.
+    #[allow(dead_code)]
     pub fn shared(&self) -> Arc<[u8]> {
         Arc::clone(&self.bytes)
     }
@@ -165,11 +167,15 @@ impl Entry {
         self
     }
 
+    // No compressed variant is published yet (page-delivery adds them); until then only the
+    // tests call these two.
+    #[allow(dead_code)]
     pub fn with_gzip(mut self, wire: Wire) -> Entry {
         self.gzip = Some(wire);
         self
     }
 
+    #[allow(dead_code)]
     pub fn with_brotli(mut self, wire: Wire) -> Entry {
         self.brotli = Some(wire);
         self
@@ -266,6 +272,116 @@ fn trim(mut s: &[u8]) -> &[u8] {
         s = rest;
     }
     s
+}
+
+// ---------------------------------------------------------------------------------------------
+// 5. Set, Published, Reader: all prepared responses of one state, shared by every worker
+// ---------------------------------------------------------------------------------------------
+
+/// All prepared responses that belong to one state of the application. Immutable once published:
+/// a change of state builds a whole new `Set` and publishes it, it never edits this one.
+pub struct Set {
+    /// Sorted by target, so `find` is a binary search.
+    routes: Vec<(Vec<u8>, Entry)>,
+}
+
+impl Set {
+    pub fn new() -> Set {
+        Set { routes: Vec::new() }
+    }
+
+    /// `target` is the exact request target, e.g. "/api/state". Adding the same target twice
+    /// replaces it.
+    pub fn add(&mut self, target: &str, entry: Entry) {
+        match self.position(target.as_bytes()) {
+            Ok(i) => self.routes[i].1 = entry,
+            Err(i) => self.routes.insert(i, (target.as_bytes().to_vec(), entry)),
+        }
+    }
+
+    /// Looks for the whole target first, then for the part before `?`. Binary search, no
+    /// allocation.
+    pub fn find(&self, target: &[u8]) -> Option<&Entry> {
+        if let Ok(i) = self.position(target) {
+            return Some(&self.routes[i].1);
+        }
+        let question = target.iter().position(|&b| b == b'?')?;
+        let i = self.position(&target[..question]).ok()?;
+        Some(&self.routes[i].1)
+    }
+
+    /// `Ok(index)` of `target`, or `Err(index)` where it would have to be inserted.
+    fn position(&self, target: &[u8]) -> Result<usize, usize> {
+        self.routes.binary_search_by(|(t, _)| t.as_slice().cmp(target))
+    }
+}
+
+/// The current set, shared by all threads.
+///
+/// `current` holds the set itself; `generation` counts the publishes. A worker compares the
+/// generation with the one it saw last, and only when they differ does it take the mutex.
+/// Readers therefore write nothing to this shared memory on an ordinary request.
+pub struct Published {
+    generation: AtomicU64,
+    current: Mutex<Arc<Set>>,
+}
+
+impl Published {
+    pub fn new(set: Set) -> Published {
+        Published { generation: AtomicU64::new(0), current: Mutex::new(Arc::new(set)) }
+    }
+
+    /// Replaces the whole set at once. Call it while holding the lock that serialises state
+    /// changes, so that two changes can never publish in the wrong order.
+    pub fn publish(&self, set: Set) {
+        // The allocation happens before the lock, so the critical section is a pointer swap.
+        let set = Arc::new(set);
+        // The critical section below copies a pointer and adds 1 to a counter; it cannot panic,
+        // so the mutex is never poisoned and `unwrap` cannot fail.
+        let mut current = self.current.lock().unwrap();
+        let old = std::mem::replace(&mut *current, set);
+        // Still under the lock: a reader that sees the new generation and then takes the lock
+        // is sure to find the new set.
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        drop(current);
+        // The old set is freed here, outside the lock, if no worker still holds it.
+        drop(old);
+    }
+}
+
+/// One per worker thread: its own pointer to the set it last saw.
+///
+/// A worker that serves nothing keeps its old set alive until its next request. So at most
+/// (workers + 1) sets exist at once; one set is about 40 KB today (the page 35 KB, the state up
+/// to 2.8 KB; qr.js and the page are shared between sets, so most sets are much smaller).
+pub struct Reader {
+    seen: u64,
+    set: Arc<Set>,
+}
+
+impl Reader {
+    pub fn new(published: &Published) -> Reader {
+        // The lock is held while both are read, so `seen` belongs to `set`. Pointer copy only:
+        // cannot panic, the mutex is never poisoned.
+        let current = published.current.lock().unwrap();
+        Reader { seen: published.generation.load(Ordering::SeqCst), set: Arc::clone(&current) }
+    }
+
+    /// The current set. One atomic read when nothing changed.
+    pub fn current(&mut self, published: &Published) -> &Set {
+        if published.generation.load(Ordering::SeqCst) != self.seen {
+            // Pointer copy only: cannot panic, the mutex is never poisoned.
+            let current = published.current.lock().unwrap();
+            let old = std::mem::replace(&mut self.set, Arc::clone(&current));
+            // Read again under the lock: a publish between the load above and the lock would
+            // otherwise leave `seen` one behind, which costs only an extra lock next time, but
+            // this way `seen` always names exactly the set we hold.
+            self.seen = published.generation.load(Ordering::SeqCst);
+            drop(current);
+            drop(old);
+        }
+        &self.set
+    }
 }
 
 #[cfg(test)]
@@ -421,5 +537,94 @@ Content-Type: text/plain\r\nCache-Control: no-cache\r\nContent-Length: 5\r\n\r\n
         assert!(Arc::ptr_eq(&bare.pick(Some(&b"*"[..]), Some(&b"gzip"[..])).shared(), &gzip.shared()));
         // Brotli accepted but not available: gzip.
         assert!(Arc::ptr_eq(&bare.pick(None, Some(&b"br, gzip"[..])).shared(), &gzip.shared()));
+    }
+
+    fn text_entry(body: &str) -> Entry {
+        Entry::new(Wire::build(200, &[("Content-Type", "text/plain")], body.as_bytes()))
+    }
+
+    fn body_of(entry: Option<&Entry>) -> Option<Vec<u8>> {
+        entry.map(|e| {
+            let w = e.pick(None, None);
+            w.bytes()[w.head_len()..].to_vec()
+        })
+    }
+
+    #[test]
+    fn set_finds_whole_target_then_path() {
+        let mut set = Set::new();
+        set.add("/api/state", text_entry("state"));
+        set.add("/", text_entry("page"));
+        set.add("/a?b=1", text_entry("exact"));
+        set.add("/qr.js", text_entry("qr"));
+        assert_eq!(body_of(set.find(b"/")), Some(b"page".to_vec()));
+        assert_eq!(body_of(set.find(b"/api/state")), Some(b"state".to_vec()));
+        assert_eq!(body_of(set.find(b"/api/state?t=123")), Some(b"state".to_vec()));
+        assert_eq!(body_of(set.find(b"/?x")), Some(b"page".to_vec()));
+        // The whole target wins over the part before `?`.
+        assert_eq!(body_of(set.find(b"/a?b=1")), Some(b"exact".to_vec()));
+        assert_eq!(body_of(set.find(b"/a?b=2")), None);
+        assert_eq!(body_of(set.find(b"/api")), None);
+        assert_eq!(body_of(set.find(b"/api/state/")), None);
+        assert_eq!(body_of(set.find(b"")), None);
+        assert_eq!(body_of(Set::new().find(b"/")), None);
+    }
+
+    #[test]
+    fn set_add_replaces_a_target() {
+        let mut set = Set::new();
+        set.add("/x", text_entry("one"));
+        set.add("/y", text_entry("y"));
+        set.add("/x", text_entry("two"));
+        assert_eq!(set.routes.len(), 2);
+        assert_eq!(body_of(set.find(b"/x")), Some(b"two".to_vec()));
+        assert_eq!(body_of(set.find(b"/y")), Some(b"y".to_vec()));
+    }
+
+    fn one(body: &str) -> Set {
+        let mut set = Set::new();
+        set.add("/", text_entry(body));
+        set
+    }
+
+    #[test]
+    fn reader_returns_the_same_set_until_a_publish() {
+        let published = Published::new(one("first"));
+        let mut reader = Reader::new(&published);
+        let a: *const Set = reader.current(&published);
+        let b: *const Set = reader.current(&published);
+        assert_eq!(a, b);
+        assert_eq!(body_of(reader.current(&published).find(b"/")), Some(b"first".to_vec()));
+
+        published.publish(one("second"));
+        let c: *const Set = reader.current(&published);
+        assert_ne!(a, c);
+        assert_eq!(body_of(reader.current(&published).find(b"/")), Some(b"second".to_vec()));
+        let d: *const Set = reader.current(&published);
+        assert_eq!(c, d);
+    }
+
+    #[test]
+    fn publish_is_seen_by_a_reader_on_another_thread() {
+        let published = Arc::new(Published::new(one("0")));
+        let (to_reader, from_main) = std::sync::mpsc::channel::<u32>();
+        let (to_main, from_reader) = std::sync::mpsc::channel::<Vec<u8>>();
+        let shared = Arc::clone(&published);
+        let reader_thread = std::thread::spawn(move || {
+            let mut reader = Reader::new(&shared);
+            // Each message means "the main thread has published this number": the reader must
+            // see exactly that set on its very next request.
+            for _ in from_main {
+                let body = body_of(reader.current(&shared).find(b"/")).unwrap();
+                to_main.send(body).unwrap();
+            }
+        });
+        for n in 1..=50u32 {
+            published.publish(one(&n.to_string()));
+            to_reader.send(n).unwrap();
+            assert_eq!(from_reader.recv().unwrap(), n.to_string().into_bytes());
+        }
+        drop(to_reader);
+        reader_thread.join().unwrap();
     }
 }
