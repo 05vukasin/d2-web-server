@@ -2,14 +2,18 @@
 //!
 //! | Request                                                     | Answer                                         |
 //! |-------------------------------------------------------------|------------------------------------------------|
-//! | `POST /api/account/register` (username, password, name, jmbg, email) | `201 {"account":{...}}` and the session cookie |
-//! | `POST /api/account/login` (username, password)              | `200 {"account":{...}}` and the session cookie |
+//! | `POST /api/account/register` (username, password, name, jmbg, email) | `201 {"account":{...},"registrations":[...],"v":N}` and the session cookie |
+//! | `POST /api/account/login` (username, password)              | `200 {"account":{...},"registrations":[...]}` and the session cookie |
 //! | `POST /api/account/logout`                                  | `200 {"ok":true}`, the cookie removed          |
 //! | `GET /api/account/me`                                       | `200 {"account":{...},"registrations":[...]}`  |
-//! | `POST /api/account/reg` (race, shirt, package)              | `201 {"registration":{...},"receipt":"..."}`   |
-//! | `POST /api/account/reg/edit` (num, race, shirt)             | `200 {"registration":{...},"receipt":"..."}`   |
-//! | `POST /api/account/reg/cancel` (num)                        | `200 {"ok":true}`                              |
+//! | `POST /api/account/reg` (race, shirt, package)              | `201 {"registration":{...},"receipt":"...","v":N}` |
+//! | `POST /api/account/reg/edit` (num, race, shirt)             | `200 {"registration":{...},"receipt":"...","v":N}` (no `"v"` when nothing changed) |
+//! | `POST /api/account/reg/cancel` (num)                        | `200 {"ok":true,"v":N}`                        |
 //! | `GET /api/account/receipt/<num>`                            | the receipt as the file `potvrda-<num>.txt`    |
+//!
+//! `"v"` is the version the change made (`App::commit`, docs/STATE-PROTOCOL.md "The visitor's own
+//! changes"), and logging in or signing up brings the account's registrations, the body of
+//! `GET /api/account/me`: with both the page keeps its own copy right and asks nothing more.
 //!
 //! Editing, cancelling and the receipt work only on the account's own registrations
 //! (`Account::owns`). A start number that belongs to somebody else answers `404 no_registration`,
@@ -95,6 +99,15 @@ fn account_json(account: &Account) -> String {
     )
 }
 
+/// `{"account":{...},"registrations":[...]`, without the closing brace: the body of
+/// `GET /api/account/me`, and of logging in and signing up, which therefore need no `me` after
+/// them. The registrations are those the account owns, with QR (a sign-up may own some made
+/// before it under the same JMBG and e-mail).
+fn account_with_registrations(app: &App, account: &Account) -> String {
+    let regs = app.owned_by(account);
+    format!(r#"{{"account":{},"registrations":{}"#, account_json(account), list_json(&regs, true))
+}
+
 /// `POST /api/account/register`: sign-up, which also logs the new user in.
 fn register(req: &Request, app: &App) -> Response {
     let created = app.create_account(
@@ -106,8 +119,10 @@ fn register(req: &Request, app: &App) -> Response {
     );
     match created {
         Err(rejection) => fail(rejection),
-        Ok((account, token)) => Response::json(201, format!(r#"{{"account":{}}}"#, account_json(&account)))
-            .with_header("Set-Cookie", session_cookie(req, &token, SESSION_SECONDS)),
+        Ok((account, token, version)) => {
+            let json = format!(r#"{},"v":{}}}"#, account_with_registrations(app, &account), version);
+            Response::json(201, json).with_header("Set-Cookie", session_cookie(req, &token, SESSION_SECONDS))
+        }
     }
 }
 
@@ -116,7 +131,7 @@ fn register(req: &Request, app: &App) -> Response {
 fn login(req: &Request, app: &App) -> Response {
     match app.login(&req.form_value("username"), &req.form_value("password")) {
         Err(rejection) => fail(rejection),
-        Ok((account, token)) => Response::json(200, format!(r#"{{"account":{}}}"#, account_json(&account)))
+        Ok((account, token)) => Response::json(200, format!("{}}}", account_with_registrations(app, &account)))
             .with_header("Set-Cookie", session_cookie(req, &token, SESSION_SECONDS)),
     }
 }
@@ -136,11 +151,7 @@ fn me(req: &Request, app: &App) -> Response {
         Ok(account) => account,
         Err(answer) => return answer,
     };
-    let regs = app.owned_by(&account);
-    Response::json(
-        200,
-        format!(r#"{{"account":{},"registrations":{}}}"#, account_json(&account), list_json(&regs, true)),
-    )
+    Response::json(200, format!("{}}}", account_with_registrations(app, &account)))
 }
 
 /// The start package: `regular` (also when the field is missing) or `vip`. `None` for anything
@@ -160,11 +171,15 @@ fn start_number(req: &Request) -> Result<u16, Response> {
 
 /// The answer to registering and to editing: the registration with its QR matrix, and the
 /// receipt. `None`: an account registration has no cancellation code, so the receipt prints none.
-fn registration_answer(status: u16, reg: &Registration) -> Response {
+/// `version`: the version the change made, sent as `"v"`; `None` (an edit that changed nothing)
+/// sends none, because there is no own change for the page to apply.
+fn registration_answer(status: u16, reg: &Registration, version: Option<u64>) -> Response {
+    let v = version.map_or(String::new(), |v| format!(r#","v":{}"#, v));
     let json = format!(
-        r#"{{"registration":{},"receipt":"{}"}}"#,
+        r#"{{"registration":{},"receipt":"{}"{}}}"#,
         registration_json(reg, date::now(), true),
-        json_escape(&receipt::text(reg, None))
+        json_escape(&receipt::text(reg, None)),
+        v
     );
     Response::json(status, json)
 }
@@ -187,7 +202,7 @@ fn reg(req: &Request, app: &App) -> Response {
     };
     match app.register_for_account(&account, race, shirt, vip) {
         Err(rejection) => fail(rejection),
-        Ok(reg) => registration_answer(201, &reg),
+        Ok((reg, version)) => registration_answer(201, &reg, Some(version)),
     }
 }
 
@@ -211,7 +226,7 @@ fn edit(req: &Request, app: &App) -> Response {
     };
     match app.edit(&account, num, race, shirt) {
         Err(rejection) => fail(rejection),
-        Ok(reg) => registration_answer(200, &reg),
+        Ok((reg, version)) => registration_answer(200, &reg, version),
     }
 }
 
@@ -228,7 +243,7 @@ fn cancel(req: &Request, app: &App) -> Response {
     };
     match app.cancel_for_account(&account, num) {
         Err(rejection) => fail(rejection),
-        Ok(()) => Response::json(200, r#"{"ok":true}"#.to_string()),
+        Ok(version) => Response::json(200, format!(r#"{{"ok":true,"v":{}}}"#, version)),
     }
 }
 

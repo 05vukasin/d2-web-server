@@ -46,24 +46,26 @@ the lookup's do not.
 | `GET /` | | `200` the page (gzip when `Accept-Encoding` allows), `ETag`, `304` on a match | | |
 | `GET /api/state` | | `200 {"races":[{"km","start","local","capacity","taken"}...],"vip":5,"list":[[num,"name",race,(1 if VIP)]...]}` (`"skew"` with `FAKE_NOW`), `ETag`, `304` | | |
 | `GET /s` | | `200` the same state as lines ([STATE-PROTOCOL.md](STATE-PROTOCOL.md)) | | |
-| `POST /api/register` | `name, jmbg, email, race, shirt` | `201 {"registration":{...},"code":"<32 hex>","receipt":"..."}` | `400 bad_race, bad_shirt, bad_jmbg, bad_email`; `403 unknown_citizen, name_mismatch`; `409 closed, full, day_taken`; `500 storage` | sets `p<num>` |
+| `POST /api/register` | `name, jmbg, email, race, shirt` | `201 {"registration":{...},"code":"<32 hex>","receipt":"...","v":<version>}` | `400 bad_race, bad_shirt, bad_jmbg, bad_email`; `403 unknown_citizen, name_mismatch`; `409 closed, full, day_taken`; `500 storage` | sets `p<num>` |
 | `GET /api/mine` | | `200 [registration...]` for every valid `p<num>` cookie | | reads `p<num>` |
-| `POST /api/mine/cancel` | `num`, optional `code` | `200 {"ok":true}` | `400 missing_num`; `403 missing_code, bad_code`; `409 cancel_closed`; `500 storage` | reads and deletes `p<num>` |
+| `POST /api/mine/cancel` | `num`, optional `code` | `200 {"ok":true,"v":<version>}` | `400 missing_num`; `403 missing_code, bad_code`; `409 cancel_closed`; `500 storage` | reads and deletes `p<num>` |
 | `GET /api/mine/receipt/<num>` | | `200` text file `potvrda-<num>.txt`, with the code | `403` / `404` plain text | reads `p<num>` |
 | `POST /api/lookup` | `jmbg, email` | `200 [registration...]` without `qr` | `400 bad_jmbg, bad_email` | |
-| `POST /api/account/register` | `username, password, name, jmbg, email` | `201 {"account":{"username","name"}}` | `400 bad_username, bad_password, bad_jmbg, bad_email`; `403 unknown_citizen, name_mismatch`; `409 username_taken, jmbg_taken`; `503 accounts_full`; `500 storage` | sets `s` |
-| `POST /api/account/login` | `username, password` | `200 {"account":{...}}` | `403 bad_login`; `500 storage` | sets `s` |
+| `POST /api/account/register` | `username, password, name, jmbg, email` | `201 {"account":{"username","name"},"registrations":[...],"v":<version>}` | `400 bad_username, bad_password, bad_jmbg, bad_email`; `403 unknown_citizen, name_mismatch`; `409 username_taken, jmbg_taken`; `503 accounts_full`; `500 storage` | sets `s` |
+| `POST /api/account/login` | `username, password` | `200 {"account":{...},"registrations":[...]}`, the body of `me` | `403 bad_login`; `500 storage` | sets `s` |
 | `POST /api/account/logout` | | `200 {"ok":true}`, always | | deletes `s` |
 | `GET /api/account/me` | | `200 {"account":{...},"registrations":[...]}` | `401 no_session` | reads `s` |
-| `POST /api/account/reg` | `race, shirt`, optional `package` (`regular`, `vip`) | `201 {"registration":{...},"receipt":"..."}` | `401 no_session`; `400 bad_race, bad_shirt, bad_package`; `409 closed, full, day_taken`; `500 storage` | reads `s` |
-| `POST /api/account/reg/edit` | `num, race, shirt` | `200 {"registration":{...},"receipt":"..."}` | `401 no_session`; `400 missing_num, bad_race, bad_shirt`; `404 no_registration`; `409 edit_closed, closed, full, day_taken`; `500 storage` | reads `s` |
-| `POST /api/account/reg/cancel` | `num` | `200 {"ok":true}` | `401 no_session`; `400 missing_num`; `404 no_registration`; `409 cancel_closed`; `500 storage` | reads `s` |
+| `POST /api/account/reg` | `race, shirt`, optional `package` (`regular`, `vip`) | `201 {"registration":{...},"receipt":"...","v":<version>}` | `401 no_session`; `400 bad_race, bad_shirt, bad_package`; `409 closed, full, day_taken`; `500 storage` | reads `s` |
+| `POST /api/account/reg/edit` | `num, race, shirt` | `200 {"registration":{...},"receipt":"...","v":<version>}` (no `"v"` when nothing changed) | `401 no_session`; `400 missing_num, bad_race, bad_shirt`; `404 no_registration`; `409 edit_closed, closed, full, day_taken`; `500 storage` | reads `s` |
+| `POST /api/account/reg/cancel` | `num` | `200 {"ok":true,"v":<version>}` | `401 no_session`; `400 missing_num`; `404 no_registration`; `409 cancel_closed`; `500 storage` | reads `s` |
 | `GET /api/account/receipt/<num>` | | `200` text file `potvrda-<num>.txt`, no code | `401 no_session`; `404 no_registration` | reads `s` |
 | `HEAD` of any path | | the `GET` answer's status and headers, no body | | |
 
 A registration object: `{"num":101,"name":"Ana Petrović","race":"21","shirt":"M","vip":false,
 "fee":true,"ref":"B79DD7D0","status":"open"}`, plus `"qr"` when own. `status` is `open`, `locked`
-or `finished`. The routes are in `router::route` (`src/router.rs`) and `account_api::route`
+or `finished`. `"v"` is the version of the public state the change made, the number the line
+format carries ([STATE-PROTOCOL.md](STATE-PROTOCOL.md), "The visitor's own changes"): with it and
+the registration in the answer the page updates its own copy and asks nothing more. The routes are in `router::route` (`src/router.rs`) and `account_api::route`
 (`src/account_api.rs`); the second also adds `Cache-Control: no-store` to every answer.
 
 **Cookies.** `p<num>=<code>; HttpOnly; SameSite=Strict; Path=/api/mine; Max-Age=<until the day
@@ -119,7 +121,7 @@ Content-Type:application/json
 Set-Cookie:p301=082f05b05a1f1579e468a4c332955d89; HttpOnly; SameSite=Strict; Path=/api/mine; Max-Age=10159347
 Content-Length:867
 
-{"registration":{"num":301,"name":"Marko Jovanović","race":"42","shirt":"L","vip":false,"fee":true,"ref":"531246BC","status":"open","qr":"1fc47f10..."},"code":"082f05b05a1f1579e468a4c332955d89","receipt":"MARATON 2027 - POTVRDA PRIJAVE\n..."}
+{"registration":{"num":301,"name":"Marko Jovanović","race":"42","shirt":"L","vip":false,"fee":true,"ref":"531246BC","status":"open","qr":"1fc47f10..."},"code":"082f05b05a1f1579e468a4c332955d89","receipt":"MARATON 2027 - POTVRDA PRIJAVE\n...","v":1}
 ```
 
 (`qr` and `receipt` shortened here; `qr` is 21 rows of 6 hex digits, [QR.md](QR.md).)

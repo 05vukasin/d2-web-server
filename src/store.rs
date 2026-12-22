@@ -155,12 +155,16 @@ impl App {
     /// responses of the new version. The caller holds the state write lock, so two changes reach
     /// all three in the order they happened, and a client that got its answer sees the new state
     /// on its next request. If the journal write fails, nothing changes.
-    fn commit(&self, state: &mut State, event: &Event) -> io::Result<()> {
+    ///
+    /// Returns the version this change made: the journal's sequence number, the number the
+    /// line format carries (`docs/STATE-PROTOCOL.md`). The answer to the visitor's own action
+    /// reports it as `"v"`, so that the page can apply the change to its copy itself.
+    fn commit(&self, state: &mut State, event: &Event) -> io::Result<u64> {
         let version = self.log(event)?;
         state.apply(event);
         self.published.publish(prepare(state, version));
         self.compact_if_needed(state);
-        Ok(())
+        Ok(version)
     }
 
     /// Rewrites the journal once it holds `COMPACT_AFTER` records more than the live content.
@@ -174,8 +178,9 @@ impl App {
         }
     }
 
-    /// A new registration. Returns it together with the secret token, which the server does not keep.
-    pub fn register(&self, new: NewRegistration) -> Result<(Registration, String), Rejection> {
+    /// A new registration. Returns it together with the secret token, which the server does not
+    /// keep, and the version the change made (`commit`).
+    pub fn register(&self, new: NewRegistration) -> Result<(Registration, String, u64), Rejection> {
         let now = date::now();
 
         // 1) Checks that do not depend on the state need no lock.
@@ -211,7 +216,8 @@ impl App {
             // Without an account a registration always takes a regular place.
             vip: false,
         };
-        Ok((self.add(reg)?, token))
+        let (reg, version) = self.add(reg)?;
+        Ok((reg, token, version))
     }
 
     /// The person behind a JMBG, if the typed name is theirs: (first name, last name) as the
@@ -233,7 +239,8 @@ impl App {
     ///
     /// The free place is looked for in the registration's own pool: a VIP registration needs one
     /// of the race's `VIP_PLACES`, a regular one one of its `capacity()` regular places.
-    fn add(&self, mut reg: Registration) -> Result<Registration, Rejection> {
+    /// Returns the registration with its number and the version the change made.
+    fn add(&self, mut reg: Registration) -> Result<(Registration, u64), Rejection> {
         let mut state = self.state.write().unwrap();
         if state.taken(reg.race, reg.vip) >= reg.race.places(reg.vip) {
             return Err(Rejection(409, "full"));
@@ -242,14 +249,15 @@ impl App {
             return Err(Rejection(409, "day_taken"));
         }
         reg.num = state.next_number(reg.race);
-        if self.commit(&mut state, &Event::Registered(reg.clone())).is_err() {
-            return Err(Rejection(500, "storage"));
+        match self.commit(&mut state, &Event::Registered(reg.clone())) {
+            Ok(version) => Ok((reg, version)),
+            Err(_) => Err(Rejection(500, "storage")),
         }
-        Ok(reg)
     }
 
     /// Cancelling needs the right token and is allowed until 48 hours before the start.
-    pub fn cancel(&self, num: u16, token: &str) -> Result<(), Rejection> {
+    /// Returns the version the change made.
+    pub fn cancel(&self, num: u16, token: &str) -> Result<u64, Rejection> {
         let hash = crypto::sha256_hex(token.as_bytes());
         let mut state = self.state.write().unwrap();
         let reg = match state.regs.iter().find(|r| r.num == num) {
@@ -259,10 +267,7 @@ impl App {
         if !reg.race.is_open(date::now()) {
             return Err(Rejection(409, "cancel_closed"));
         }
-        if self.commit(&mut state, &Event::Cancelled { num, at: date::now() }).is_err() {
-            return Err(Rejection(500, "storage"));
-        }
-        Ok(())
+        self.commit(&mut state, &Event::Cancelled { num, at: date::now() }).map_err(|_| Rejection(500, "storage"))
     }
 
     /// Registrations for which the client holds a valid token (from its cookies).
@@ -292,7 +297,8 @@ impl App {
     // Accounts and sessions
 
     /// Sign-up. On success the account is in the journal and the user is logged in: the answer
-    /// carries the new session's token. The checks come in the order the API documents them.
+    /// carries the new session's token and the version the change made. The checks come in the
+    /// order the API documents them.
     pub fn create_account(
         &self,
         username: &str,
@@ -300,7 +306,7 @@ impl App {
         name: &str,
         jmbg: &str,
         email: &str,
-    ) -> Result<(Account, String), Rejection> {
+    ) -> Result<(Account, String, u64), Rejection> {
         // 1) Checks that need no lock.
         let Some(username) = accounts::normal_username(username) else {
             return Err(Rejection(400, "bad_username"));
@@ -348,16 +354,16 @@ impl App {
             email: email.to_string(),
             created: date::now(),
         };
-        if self.commit(&mut state, &Event::AccountCreated(account.clone())).is_err() {
+        let Ok(version) = self.commit(&mut state, &Event::AccountCreated(account.clone())) else {
             return Err(Rejection(500, "storage"));
-        }
+        };
         drop(state);
         // The account is stored. If no session can be made (no random bytes), the user can
         // still log in a moment later.
         let Ok(token) = self.sessions.create(account.id, date::now()) else {
             return Err(Rejection(500, "storage"));
         };
-        Ok((account, token))
+        Ok((account, token, version))
     }
 
     /// Log-in. An unknown username and a wrong password give the same answer after the same
@@ -417,14 +423,14 @@ impl App {
     /// Registration for a logged-in user: only race, shirt and package (`vip`) are chosen; the
     /// JMBG, the name and the e-mail come from the account. There is no cancellation token
     /// (`token_hash` is `-`, which no token hashes to): the account itself is the proof of
-    /// ownership.
+    /// ownership. Returns the registration and the version the change made.
     pub fn register_for_account(
         &self,
         account: &Account,
         race: Race,
         shirt: Shirt,
         vip: bool,
-    ) -> Result<Registration, Rejection> {
+    ) -> Result<(Registration, u64), Rejection> {
         let now = date::now();
         if !race.is_open(now) {
             return Err(Rejection(409, "closed"));
@@ -475,7 +481,16 @@ impl App {
     ///
     /// The start number changes only with the race (the new one comes from the target race's
     /// block). The package, the payment reference and the registration date never change.
-    pub fn edit(&self, account: &Account, num: u16, race: Race, shirt: Shirt) -> Result<Registration, Rejection> {
+    ///
+    /// Returns the registration as it is now and the version the change made, or `None` when
+    /// nothing changed and nothing was written: then there is no own change for the page to apply.
+    pub fn edit(
+        &self,
+        account: &Account,
+        num: u16,
+        race: Race,
+        shirt: Shirt,
+    ) -> Result<(Registration, Option<u64>), Rejection> {
         let now = date::now();
         let mut state = self.state.write().unwrap();
         let Some(reg) = state.owned(account, num) else {
@@ -488,7 +503,7 @@ impl App {
         }
         if race == old_race && shirt == old_shirt {
             // Nothing to change: nothing is written, and the public state stays as it is.
-            return Ok(reg.clone());
+            return Ok((reg.clone(), None));
         }
         let new_num = if race == old_race {
             num // only the shirt changes: same place, same number
@@ -507,20 +522,21 @@ impl App {
             state.next_number(race)
         };
         let event = Event::Edited { old: num, new: new_num, race, shirt };
-        if self.commit(&mut state, &event).is_err() {
+        let Ok(version) = self.commit(&mut state, &event) else {
             return Err(Rejection(500, "storage"));
-        }
+        };
         // `apply` has just put it there under the new number.
         match state.regs.iter().find(|r| r.num == new_num) {
-            Some(edited) => Ok(edited.clone()),
+            Some(edited) => Ok((edited.clone(), Some(version))),
             None => Err(Rejection(500, "storage")), // cannot happen, see `State::apply`
         }
     }
 
     /// A logged-in user cancels one of their registrations, until 48 hours before the start.
     /// The place is free for the next registration as soon as this returns. Another account's
-    /// registration answers exactly like a number that does not exist.
-    pub fn cancel_for_account(&self, account: &Account, num: u16) -> Result<(), Rejection> {
+    /// registration answers exactly like a number that does not exist. Returns the version the
+    /// change made.
+    pub fn cancel_for_account(&self, account: &Account, num: u16) -> Result<u64, Rejection> {
         let now = date::now();
         let mut state = self.state.write().unwrap();
         let Some(reg) = state.owned(account, num) else {
@@ -529,10 +545,7 @@ impl App {
         if !reg.race.is_open(now) {
             return Err(Rejection(409, "cancel_closed"));
         }
-        if self.commit(&mut state, &Event::Cancelled { num, at: now }).is_err() {
-            return Err(Rejection(500, "storage"));
-        }
-        Ok(())
+        self.commit(&mut state, &Event::Cancelled { num, at: now }).map_err(|_| Rejection(500, "storage"))
     }
 }
 
@@ -1123,15 +1136,19 @@ mod tests {
             let app = open(path);
             assert_eq!(published_version(&app), 0);
             let mut state = app.state.write().unwrap();
-            for event in [
+            for (n, event) in [
                 Event::Registered(named(101, Race::Half, "Ana")),
                 Event::Registered(named(102, Race::Half, "Bojan")),
                 Event::Registered(named(201, Race::Ten, "Vesna")),
                 Event::Cancelled { num: 102, at: 1_800_000_000 },
                 Event::Registered(Registration { vip: true, ..named(103, Race::Half, "Goran") }),
                 Event::Edited { old: 103, new: 202, race: Race::Ten, shirt: Shirt::XL },
-            ] {
-                app.commit(&mut state, &event).unwrap();
+            ]
+            .iter()
+            .enumerate()
+            {
+                // The version an own action reports as "v" (#41): this change's sequence number.
+                assert_eq!(app.commit(&mut state, event).unwrap(), n as u64 + 1, "commit returns the new version");
             }
             let version = app.journal.lock().unwrap().seq();
             assert_eq!(version, 6, "one version per accepted change");

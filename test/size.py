@@ -33,7 +33,7 @@ BROWSER = "gzip, deflate, br, zstd"
 # Rules: the measured value rounded up to the next multiple of 100. A pull request that lowers the
 # page lowers this number too; one that raises it says in its description how many bytes it added
 # and why.
-PLAIN_BUDGET = 49900  # 49838 at full state with the state embedded (#71), 48023 at empty state
+PLAIN_BUDGET = 51200  # 51173 at full state with the own changes kept by the page (#41: +1335), 49358 at empty state; 49838 with #71
 
 
 def fetch(port, path, accept=None):

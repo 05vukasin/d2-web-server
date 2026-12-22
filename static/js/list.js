@@ -44,8 +44,12 @@ async function drop(b,p,idle){
   }
   burst(b,races[p.r].c);
   const res=await post(p.acct?'/api/account/reg/cancel':'/api/mine/cancel',{num:p.num}).catch(()=>null);
-  if(!res||!res.ok)info.textContent=res?errText((await res.json()).error).toUpperCase():'NEMA VEZE SA SERVEROM';
-  ask(1);
+  /* A refusal (cancelled elsewhere already, too late): the copy may be behind, ask. */
+  if(!res||!res.ok){info.textContent=res?errText((await res.json()).error).toUpperCase():'NEMA VEZE SA SERVEROM';return ask(1)}
+  /* The answer says the version the cancellation made: the page takes the number out of its
+     copy itself (own, state.js). */
+  held.delete(p.num);acctRegs=acctRegs.filter(x=>x.num!==p.num);hasMine.set(held.size>0);
+  own((await res.json()).v,()=>entries.delete(p.num));
 }
 list.addEventListener('click',e=>{const b=e.target.closest('.cx'),p=b&&people.find(p=>p.num===+b.dataset.num);if(p)drop(b,p,X)});
 

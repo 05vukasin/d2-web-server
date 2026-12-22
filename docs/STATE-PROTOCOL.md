@@ -281,17 +281,110 @@ read the config line, put every runner.
 `null` when the first character is not `1`. `ask()` runs at start (the element `s0` if it exists
 and has text, #71, otherwise `GET /s`) and then when the schedule below says so (`GET /s/<ver>`), and redraws only after
 `true`: the coins (`cap`, `vcap` from the config line, `taken` and `vtaken` counted from the codes),
-the list (rows kept in place, #106), the button and "my registrations". `null` writes `OSVEŽI
+the list (rows kept in place, #106), the button and "my registrations" (`redraw`). `null` writes `OSVEŽI
 STRANICU` in the info line and stops asking; a failed request (no connection, or a status that is
 not 2xx) writes `NEMA VEZE SA SERVEROM`. FINAL also stops the questions.
 
-Two details keep the copy right. An answer of changes fits only the version it was asked from:
-when two questions are under way (the timer and the visitor's own registration) and the other one
-has moved the copy meanwhile, the late answer is dropped instead of being applied twice over a
-newer list. And after the visitor's own action (register, cancel, log in or out) `ask(1)` asks with
-`cache: 'no-cache'`, because the browser may keep a 5 s old "nothing new" for the same URL
-(`Cache-Control: max-age=5`), and it redraws even when nothing public changed, to refetch the
-visitor's own registrations.
+An answer of changes fits only the version it was asked from: when the copy has moved while the
+question was under way, the answer is dropped instead of being applied over a newer list, with one
+exception, the visitor's own change (next section). `ask(1)` is a question for a copy that is known
+to be behind: it asks with `cache: 'no-cache'`, because the browser may keep a 5 s old "nothing
+new" for the same URL (`Cache-Control: max-age=5`), and if its answer is dropped it asks again
+from the newer version at once instead of waiting for the timer.
+
+## The visitor's own changes
+
+The answer to the visitor's own action already holds everything the page needs, so the page
+updates its copy itself and sends nothing more (#41). Every action that changes the state answers
+with `"v"`, the version that change made: the journal's sequence number returned by the append
+(`App::commit`), the same number the header of the line format carries. The registration in the
+answer (with its QR matrix, receipt reference, fee flag and shirt) is the visitor's own copy of
+it; the page never stores it anywhere but in memory.
+
+| Action | Answer (added by #41) | What the page changes itself |
+|---|---|---|
+| `POST /api/register` | `"v"` | puts the registration into the copy and into `held` (the cookie's registrations) |
+| `POST /api/mine/cancel`, `POST /api/account/reg/cancel` | `{"ok":true,"v":N}` | removes the number from the copy, from `held` and from the account's list |
+| `POST /api/account/reg` | `"v"` | puts it into the copy and into the account's list |
+| `POST /api/account/reg/edit` | `"v"`, or none when nothing changed | another race: removes the old number and puts the new one at the end, as the server's list does; the shirt alone: nothing public |
+| `POST /api/account/register` | `"registrations"` and `"v"` (a change with nothing public) | the account's list |
+| `POST /api/account/login` | `"registrations"`, the body of `GET /api/account/me` | the account's list |
+| `POST /api/account/logout` | unchanged | forgets the account's list |
+
+The page holds version `ver` when the answer with version `v` arrives (`own` in
+`static/js/state.js`). Three cases:
+
+1. **`v` is `ver + 1`: the next version.** The visitor's change is the only one since the copy was
+   made, so the copy with the change applied is exactly the server's state of version `v`: apply
+   it, set `ver = v`, redraw. No question. The page remembers that it reached `v` by its own change
+   alone (`lone = v`).
+2. **`v` is further ahead.** Other visitors changed the state between `ver` and `v`, and the page
+   has not seen those changes. It must not apply its own change now: a `put` would stand in front
+   of the earlier registrations in the list, and the copy would claim version `v` without them.
+   It keeps `ver` and asks `GET /s/<ver>` at once, past the browser's cache (`ask(1)`); that answer
+   holds the other changes and its own, in the server's order. This is the one case in which an
+   own action costs a second request, and it brings news the page needs anyway. An action that
+   changed nothing public (a sign-up, an edit of the shirt alone) only advances `ver` in case 1 and
+   asks nothing otherwise: nothing it holds is wrong, and the timer brings the other changes.
+3. **`v` is `ver` or less.** An answer to a question overtook the action's answer and the copy
+   already holds the change. Nothing to apply.
+
+In every case the private part (the registration, or its removal) goes into the visitor's own
+registrations first, and the next question is planned `BASE` later, as after any change.
+
+**An answer to an older question that arrives after the action.** A question asked from version
+`b` may be under way while the action is answered. Two cases:
+
+- The copy moved by the visitor's own change alone (case 1: `ver = lone = b + 1`) and the answer
+  reaches at least `ver`. Then the server answered after the change, so the answer's first change,
+  `b + 1`, is the visitor's own, and applying it again changes nothing: a `put` of a number the
+  copy holds keeps its place, which is the right place (the change was appended to a copy of
+  version `b`, as the server appended it), a `remove` of a missing number does nothing, and an edit
+  is a `remove` of a missing number and a `put` that keeps its place. The changes after it are new
+  and go behind it. The answer is applied.
+- Anything else (the copy moved by another answer, or by more than one change, or the answer is
+  older than the copy): the answer is dropped. Applying it could bring back a runner that a newer
+  change removed. Dropping loses nothing: the next question asks from the newer version, and while
+  the copy is still below the highest version an own action was answered with (`goal`), the
+  dropped question past the cache is asked again at once from the newer version. (Chromium holds
+  a second request for a URL until the first one is answered, so in the harness the timer's late
+  answer can arrive before the page's own question: it fits, and the own question is dropped and
+  asked again. Either order ends in the server's state.)
+
+**The visitor's own registrations.** `GET /api/mine` is asked once, at load, and only on a device
+that registered (`hasMine`, #71); `GET /api/account/me` once at load on a device that logged in.
+After that the answers to the actions keep both lists. The public messages keep them right
+against changes made elsewhere:
+
+- a number of the visitor's that a message removes (a cancellation with the receipt code on another
+  device, or an edit elsewhere that moved it) is dropped from `held` and from the account's list;
+  the button `MOJ QR` goes back to `PRIJAVA` with no private request;
+- a runner put under the account's own name whose number the account's list lacks may be the
+  account's registration made elsewhere: the page asks `GET /api/account/me` once;
+- if the copy lacks a number of the visitor's (at load, or after logging in), the copy is behind:
+  the page asks `ask(1)` at once (unless such a question is already under way, `ver < goal`);
+  after that question an own number still missing is gone. A dropped answer touches neither list.
+
+The requests a visitor's page sends for each action, from the harness's proxy log
+(`./scripts/dev.sh front sync`, part B; the device holds registrations by its cookie, so the
+page before #41 also asked `/api/mine`):
+
+| Action | before | after |
+|---|---|---|
+| register as a guest | 3: the POST, `GET /s/<N>`, `GET /api/mine` | 1: the POST |
+| cancel from the list | 3: the POST, `GET /s/<N>`, `GET /api/mine` | 1 |
+| log in | 4: the POST, `GET /s/<N>`, `GET /api/mine`, `GET /api/account/me` | 1 |
+| register through the account | 4 | 1 |
+| an edit to another race | 4 | 1 |
+| cancel through the account | 4 | 1 |
+| log out | 3: the POST, `GET /s/<N>`, `GET /api/mine` | 1 |
+| register while another visitor registered just before | 3 | 2: the POST, `GET /s/<N>` |
+
+The answers grew by `,"v":N`, 5 B plus the digits of the version (6 B at version 1 to 9, 8 B
+at 100 to 999), for registering, cancelling, registering through the account, editing and
+cancelling through the account. Logging in grew by `,"registrations":[...]`, the list it saves a
+`GET /api/account/me` for: 19 B with none, 269 B with one registration (its QR matrix is 126 of
+them); a sign-up by the same list and the version, 25 B with none.
 
 `./scripts/dev.sh front sync` checks the page against a live server (docs/CLIENT_COST.md).
 
@@ -335,7 +428,7 @@ sets no timer when the tab is hidden or `fin` is set.
 | "nothing new": a 204, or a message with the header alone (such as a new account) | `wait = min(2 * wait, CAP)`, plan |
 | an error (no connection, a status that is not 2xx) | the same as "nothing new": the wait doubles, so a server in trouble is asked less, not more |
 | after any answer, no open race has a free regular place | `wait = CAP`: a full or closed race changes only by a cancellation, rarely |
-| the visitor's own action (register, cancel, log in, log out): `ask(1)` | asks at once past the browser's cache (`cache: 'no-cache'`); its answer counts as a change: `wait = BASE` |
+| the visitor's own action (register, cancel, edit, log in, log out) | no question when the answer's version is the next one (or no change was public): the page applies it itself (`own`, "The visitor's own changes"); `wait = BASE`, plan. When other changes came first: asks at once past the browser's cache (`ask(1)`), and its answer counts as a change: `wait = BASE` |
 | the tab becomes hidden | the timer is cleared; nothing is asked |
 | the visitor is back (`wake`): the tab becomes visible, the popup opens or closes, the first screen comes into view or leaves it (these three through `sync`, the same signal that starts and stops the 8 Hz clock), `online`, `pageshow` (also back from the back-forward cache) | `wait = BASE`; if the last question is older than `FRESH`, ask now (and its answer plans), otherwise plan from `BASE` |
 | somebody is here (`here`): a touch or a key (`pointerdown`, `keydown`) | never a question. `wait = BASE`, and if the pending timer fires later than a new jittered `BASE` (7.5 to 22.5 s), it is brought forward to that; otherwise it stays. Typing a name is ten keys and not one question. |
@@ -377,7 +470,13 @@ double up to `CAP` with the jitter inside 0.5 to 1.5, `BASE` after a change, a d
 header alone, nothing for an hour while hidden, one question at once on becoming visible, on
 `online` and on `pageshow`, no question from twenty touches and keys but the far timer brought
 forward to `BASE`, never pushed back by more touches, and still no question from a touch after
-`FRESH`, the popup, `no-cache` and `BASE` after logging in and logging out, `CAP` when no race is open, and
+`FRESH`, the popup, the visitor's own actions (a guest's registration and cancel, logging in, a
+registration through the account, an edit to another race, a cancel through the account, logging
+out: each exactly its one request in the proxy's log, the copy equal to the server's, the own
+registrations as the server holds them, `BASE` after), an own registration two versions ahead
+(one question past the cache), a question that overtakes it in each direction (the proxy holds it
+before or after the server answers: dropped, or applied over the own change, and the copy is the
+server's in both), `CAP` when no race is open, and
 after FINAL not one question or timer in an hour of touches, returns and events. Part A ends with
 a message in an unknown format: the page shows `OSVEŽI STRANICU` and asks nothing more.
 

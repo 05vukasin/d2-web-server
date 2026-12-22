@@ -27,7 +27,16 @@ form.addEventListener('submit',async e=>{
   catch{err.textContent='Nema veze sa serverom.';shake();return}
   if(res.status===401){gone(ERR.no_session);return}
   if(!res.ok){err.textContent=v&&d.error==='full'?'Nema više slobodnih VIP mesta.':errText(d.error);shake();return}
-  const p=d.registration,r=races[race];fresh=p.num;if(!acct)hasMine.set(true);
+  /* The answer is everything the page needs: the registration with its QR matrix goes to the
+     visitor's own ones, and into the copy of the state at version d.v (own, state.js). An edit
+     to another race takes the old number out and puts the new one at the end, as the server's
+     list does; an edit of the shirt alone changes nothing public. An edited registration is
+     the account's from then on (an old cookie no longer names it after a move). */
+  const p=d.registration,r=races[race],old=editing&&editing.num,moved=!editing||p.num!==old;fresh=p.num;
+  if(!acct)held.set(p.num,p);
+  else if(editing){held.delete(old);acctRegs=moved?[...acctRegs.filter(x=>x.num!==old),p]:acctRegs.map(x=>x.num===old?p:x)}
+  else acctRegs.push(p);
+  hasMine.set(held.size>0);
   const digits=cellPath(textCells(String(p.num),0,0),String(p.num).length*6,8);
   done.innerHTML=`<svg viewBox="0 0 ${String(p.num).length*6} 8" shape-rendering="crispEdges" role="img" aria-label="Startni broj ${p.num}">
     <path d="${digits}" fill="var(--shade)" transform="translate(1 1)"/><path d="${digits}" fill="${r.c}"/></svg>
@@ -37,6 +46,6 @@ form.addEventListener('submit',async e=>{
     <p class="small">${acct?'Prijava je sačuvana na tvom nalogu. Pronađi je pod MOJE PRIJAVE.':'Ovaj uređaj pamti prijavu: možeš je otkazati iz liste do 48 h pre starta. Kod za otkazivanje sa drugog uređaja je u potvrdi. QR za kasu je na dugmetu MOJ QR.'}</p>`;
   views('done');burst(dlg,r.c);
   form.reset();setSize('');
-  sel=race;q.value='';await ask(1);frame();
+  sel=race;q.value='';await own(d.v,moved&&(()=>{if(old)entries.delete(old);put(p)}));frame();
 });
 
