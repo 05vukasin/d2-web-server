@@ -1,0 +1,32 @@
+symbol	value	unit	kind	source
+visit_requests	2	requests	measured	page + state (docs/BASELINE.md); 1 once the state is inside the page
+visit_minutes	5	minutes	assumption	how long a tab stays open and visible; the owner may change it
+poll_period_s	15	s	measured	setInterval in static/js/boot.js
+visible_share	1.0	ratio	assumption	worst case: every open tab is visible and polls
+req_bytes	450	bytes	estimate	a browser's request; the load generator's browser profile is 395 to 439
+page_resp_bytes	35277	bytes	measured	35,125 body + 152 head (docs/BASELINE.md)
+state_resp_bytes	2804	bytes	measured	2,646 + 158, all places taken (docs/BASELINE.md)
+poll_resp_bytes	74	bytes	measured	the whole 304 (docs/BASELINE.md)
+packets_fixed	10	packets	measured	loopback, 2,000 exchanges, 2026-12-22
+tcpip_header_bytes	52	bytes	measured	20 IPv4 + 20 TCP + 12 timestamp option
+syn_extra_bytes	16	bytes	measured	the two SYN packets carry 8 more option bytes each
+mss_payload	1448	bytes	bound	1,500 MTU - 20 - 20 - 12
+initcwnd_segments	10	segments	bound	RFC 6928, Linux default
+link_mbit_down	100	Mbit/s	assumption	topic deployment replaces it
+link_mbit_up	100	Mbit/s	assumption	topic deployment replaces it
+rtt_ms	40	ms	assumption	visitor to server
+client_kbit	1000	kbit/s	assumption	a slow visitor; sets how long a response stays in the kernel
+cpu_us_page	40	microseconds	placeholder	srv_cpu_us of cost-page (#116)
+cpu_us_state	40	microseconds	placeholder	srv_cpu_us of cost-state (#116)
+cpu_us_poll	40	microseconds	placeholder	srv_cpu_us of cost-poll (#116)
+cpu_floor_us	0	microseconds	placeholder	the reference server of #118
+cpu_target_util	0.7	ratio	assumption	keep 30 % of the CPU free so that queues stay short
+ram_mb	1024	MB	bound	the reference machine
+os_reserved_mb	250	MB	estimate	kernel, system services, tunnel; topic deployment measures
+rss_idle_kb	3000	kB	measured	docs/BASELINE.md
+kernel_bytes_per_conn	4000	bytes	estimate	socket structures of one connection
+user_bytes_per_conn	0	bytes	placeholder	anon_bytes_per_open_conn of #115
+tw_bytes	300	bytes	estimate	one TIME_WAIT entry
+tw_seconds	60	s	bound	fixed in Linux
+max_tw_buckets	4096	sockets	estimate	1 GB machine; the 14 GB laptop has 65,536 (measured)
+max_orphans	4096	sockets	estimate	1 GB machine; the laptop has 65,536 (measured)
