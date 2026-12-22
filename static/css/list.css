@@ -14,7 +14,8 @@ li{display:flex;align-items:center;gap:12px;padding:10px 0;border-bottom:2px das
 li::before{content:">";color:var(--pink);font-weight:700;width:1ch;opacity:0}
 @media (hover:hover){li:hover{transform:translateX(var(--p))}li:hover::before{opacity:1;animation:blink .6s steps(1) infinite}.cx:hover{transform:scale(1.1)}}
 li.new::before{opacity:1;animation:blink .6s steps(1) infinite}
-li i{width:10px;height:10px;background:var(--c);flex:none}
+/* the coloured square of a runner, on the list and in "my registrations" (.tk, dialog.css) */
+li i,.tk i{width:10px;height:10px;background:var(--c);flex:none}
 /* a VIP runner */
 li.v i{outline:2px solid var(--yel);outline-offset:1px}
 li b{width:3ch}

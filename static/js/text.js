@@ -10,6 +10,8 @@ const ERR={bad_race:'Izaberi trku.',bad_shirt:'Izaberi veličinu majice.',bad_jm
   username_taken:'Korisničko ime je zauzeto.',jmbg_taken:'Za ovaj JMBG već postoji nalog.',bad_login:'Pogrešno korisničko ime ili lozinka.',
   no_session:'Prijavi se ponovo.',accounts_full:'Trenutno nije moguće otvoriti nalog.',
   no_registration:'Prijava nije pronađena.',edit_closed:'Izmena je moguća najkasnije 48 h pre starta.',bad_package:'Izaberi startni paket.'};
+/* no answer at all: a form ends it with a full stop, the status line on the first screen does not */
+const OFFLINE='Nema veze sa serverom';
 const errText=code=>ERR[code]||'Nešto nije u redu. Pokušaj ponovo.';
 const norm=s=>s.toLowerCase().replace(/đ/g,'dj').normalize('NFD').replace(/[\u0300-\u036f]/g,'');
 const esc=s=>s.replace(/[&<>"']/g,c=>`&#${c.charCodeAt(0)};`);

@@ -63,10 +63,10 @@ async function ask(again){
      request that never returns cannot stop the page from asking. */
   asked=Date.now();later(CAP);
   try{
-    const v=ver,e=$('s0'),get=u=>fetch(u,{referrer:'',cache:again?'no-cache':'default'}).then(r=>{if(!r.ok)throw r;return r.text()});
+    const v=ver,get=u=>fetch(u,{referrer:'',cache:again?'no-cache':'default'}).then(r=>{if(!r.ok)throw r;return r.text()});
     /* The first answer is the state embedded in the page (#71, docs/PAGE.md) when the slot has
        text, else GET /s. */
-    const t=v<0?e&&e.textContent||await get('/s'):await get('/s/'+v);
+    const t=v<0?$('s0').textContent||await get('/s'):await get('/s/'+v);
     /* An answer fits the copy it was asked from. If the copy moved meanwhile (another answer, or
        the visitor's own change), it is dropped, except when the copy moved by exactly the
        visitor's own change (lone) and the answer reaches at least that far: that change is then
@@ -96,7 +96,7 @@ async function ask(again){
     hasMine.set(held.size>0);
     if(!again&&ver>=goal&&stale())return ask(1);
     redraw();plan(1);
-  }catch{info.textContent='NEMA VEZE SA SERVEROM';plan()}
+  }catch{info.textContent=OFFLINE.toUpperCase();plan()}
 }
 /* The copy lacks one of the visitor's own registrations: it is behind the server. */
 const stale=()=>[...held.keys(),...acctRegs.map(x=>x.num)].some(n=>!entries.has(n));

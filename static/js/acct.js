@@ -51,7 +51,7 @@ function openAcct(n,msg=''){
   sw.textContent=n?'ULAZ':'NOVI NALOG';sw.dataset.a=n?'l':'n';
   $('a-n').hidden=!n;
   $('a-p').autocomplete=n?'new-password':'current-password';
-  aErr.textContent=msg;$('a-u').focus();frame();
+  aErr.textContent=msg;$('a-u').focus();
 }
 async function logout(){
   await post('/api/account/logout').catch(()=>0);
@@ -64,10 +64,10 @@ dlg.addEventListener('click',e=>{
   if(a==='l'||a==='n')openAcct(a==='n');
   if(a==='b')openMy();
   if(a==='o')logout();
-  if(a==='f'){openForm();frame()}
+  if(a==='f')openForm();
   /* the registration by its number now: after an edit it may have a new one (ask) */
   if(a==='q')showQR(p);
-  if(a==='e'){openForm(acctRegs.find(x=>x.num===n));frame()}
+  if(a==='e')openForm(acctRegs.find(x=>x.num===n));
   if(a==='c')drop(b,p,X);
 });
 auth.addEventListener('submit',async e=>{
@@ -84,9 +84,9 @@ auth.addEventListener('submit',async e=>{
     try{
       res=await post('/api/account/'+(mode?'register':'login'),mode?{username:u,password:pw,name,jmbg:j,email:mail}:{username:u,password:pw});
       d=await res.json();msg=res.ok?'':errText(d.error);
-    }catch{msg='Nema veze sa serverom.'}
+    }catch{msg=OFFLINE+'.'}
   }
-  if(msg){fail(aErr,msg,bad,aGo);frame();return}
+  if(msg)return fail(aErr,msg,bad,aGo);
   aErr.textContent='';
   /* The answer holds the account's registrations, as GET /api/account/me would; a sign-up also
      the version it made (nothing public). */

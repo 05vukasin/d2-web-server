@@ -54,7 +54,7 @@ async function drop(b,p,idle){
   burst(b,races[p.r].c);
   const res=await post(p.acct?'/api/account/reg/cancel':'/api/mine/cancel',{num:p.num}).catch(()=>null);
   /* A refusal (cancelled elsewhere already, too late): the copy may be behind, ask. */
-  if(!res||!res.ok){const m=res?errText((await res.json()).error):'Nema veze sa serverom';info.textContent=m.toUpperCase();say(live,m);return ask(1)}
+  if(!res||!res.ok){const m=res?errText((await res.json()).error):OFFLINE;info.textContent=m.toUpperCase();say(live,m);return ask(1)}
   /* The answer says the version the cancellation made: the page takes the number out of its
      copy itself (own, state.js). */
   held.delete(p.num);acctRegs=acctRegs.filter(x=>x.num!==p.num);hasMine.set(held.size>0);

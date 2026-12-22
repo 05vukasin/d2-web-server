@@ -576,3 +576,40 @@ a control has keyboard focus: `dialog` and `my` differ only in a 64 px square ar
 button (its new ring), `error` in the box from the first coin to the close button (the failed
 submit now moves focus to the first coin, with its ring), and `qr` also in the QR code and its
 reference, which differ between two runs of the same code (section on #105).
+
+### #109: dead code and repetition taken out
+
+One pass over the whole front end. Removed, each shown unused by a search of `static/` and of the
+tests, or unreachable given what the server sends (`src/router.rs`, `src/account_api.rs`,
+`src/store.rs`, `src/model.rs`, docs/PROTOCOL.md): `age()` (never called), the codes
+`name_mismatch` and `unknown_citizen` of `FIELD` (the server says `not_verified` instead), the rule
+`#done .code` (no element has the class), `class="free"` in `svgShape` (no rule styles it), the
+fallback `||''` for `size` in `svgShape` (both callers pass it), the fallbacks of `ticketRow` for a
+race or a status the server cannot send, and the test for a missing state slot (the build fails
+without exactly one). `frame()` is called only by the two `ResizeObserver`s, which run after layout
+and before paint, and it returns early when the popup's size in cells and the cell size are
+unchanged; the eleven explicit calls after a view change are gone. One constant `OFFLINE` holds the
+text for "no answer". Three pairs of identical style rules became one rule each (`#done`/`#qrv`,
+the coloured square `li i`/`.tk i`, the pink dashes of a focused or a bad field).
+
+Measured with `./scripts/dev.sh front cost`, the same at all three sizes unless noted; every other
+key is unchanged. Before: main as measured in the issue (the sizes) and the `BUDGET` it had (the
+two `inner_` keys). The plain and gzip deltas agree with the modules joined by the rule of build.rs
+and compressed one by one with `gzip -9`:
+
+| Key | before | after |
+|---|---:|---:|
+| `page_bytes` | 51798 | 51199 |
+| `page_bytes_gz` | 19513 | 19363 |
+| `script_bytes` | 36171 | 35841 |
+| `script_bytes_gz` | 14882 | 14760 |
+| `style_bytes` | 11026 | 10757 |
+| `style_bytes_gz` | 3472 | 3443 |
+| `inner_load` (390x844) | 28226 | 28187 |
+| `inner_dialog` (390x844) | 23739 | 16182 |
+
+`inner_load` lost the 13 characters of `class="free"` in each of the three pixel buttons;
+`inner_dialog` draws the popup's frame once instead of twice. `front shots` before and after,
+`front diff`: 0 differing pixels in 57 of 65 files; the 8 `qr` files differ only in the box of the
+QR code and its reference, which differ between two runs of the same code (section on #105).
+`front sync`: every step passes.

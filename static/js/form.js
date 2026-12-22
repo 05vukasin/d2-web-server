@@ -34,9 +34,19 @@ pick.addEventListener('click',e=>{const t=e.target.closest('.tok');if(!t)return;
 function setSize(s){size=s;sizes.querySelectorAll('.chip').forEach(c=>c.setAttribute('aria-pressed',c.textContent===s))}
 sizes.addEventListener('click',e=>{const b=e.target.closest('.chip');if(b)setSize(b.textContent)});
 packs.addEventListener('click',e=>{const b=e.target.closest('.chip');if(b){vip=+(b===packs.lastChild);drawPick()}});
+/* The popup's crumbling frame. It depends only on the popup's size in cells and on the cell size,
+   so it is drawn again only when one of them changed. Only the two ResizeObservers call it (below
+   and in boot.js, where the cell size changes at 700 px of width while the popup may keep its
+   width). A ResizeObserver runs after layout and before paint, so a view that changes the popup's
+   size is painted together with its new frame. Closing keeps the drawing (the element is only
+   hidden), and a change of theme reaches it through style variables. */
+let framed='';
 function frame(){
   if(!dlg.open)return;
   const cell=innerWidth<700?5:6,wc=Math.floor(dlg.offsetWidth/cell),hc=Math.floor(dlg.offsetHeight/cell);
+  const key=cell+' '+wc+' '+hc;
+  if(key===framed)return;
+  framed=key;
   const s=shape(wc,hc,23+hc,(x,y)=>!((x<2||x>=wc-2)&&(y<2||y>=hc-2))&&!((x<1||x>=wc-1)&&(y<3||y>=hc-3)));
   const el=$('shape');el.style.cssText=`left:${-s.m*cell}px;top:${-s.m*cell}px`;
   el.innerHTML=svgShape(s,{fill:'var(--card)',line:'var(--ink)',shadow:'var(--pink)',deb:'var(--pink)',size:`width="${s.W*cell}" height="${s.H*cell}"`});
