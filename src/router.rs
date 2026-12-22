@@ -262,7 +262,10 @@ fn receipt_file(req: &Request, app: &App, path: &str) -> Reply {
             Body::Owned(receipt::text(reg, Some(token)).into_bytes()),
         )
         .with_header("Content-Disposition", format!("attachment; filename=\"potvrda-{}.txt\"", reg.num))
-        .with_header("Cache-Control", "no-store".to_string())),
+        .with_header("Cache-Control", "no-store".to_string())
+        // The one kind of answer made of text a visitor typed (the name): the browser must take it
+        // as the plain text it is declared to be, never guess another type (docs/CSP.md).
+        .with_header("X-Content-Type-Options", "nosniff".to_string())),
     }
 }
 

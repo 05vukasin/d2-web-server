@@ -378,6 +378,8 @@ Every header the server sends, and why:
 | `Vary` | required with the gzip page | The page has two codings; a cache must keep them apart. |
 | `Content-Encoding` | required on the gzip page | RFC 9110 section 8.4. |
 | `Set-Cookie`, `Content-Disposition` | required for the feature | Registration and session cookies; the receipt download. |
+| `Content-Security-Policy` | the two page 200s only | The second line of defence behind `esc()` (#64, docs/CSP.md): 210 B; not on the 304, which keeps the stored copy's headers (RFC 9111 section 4.3.4). |
+| `X-Content-Type-Options: nosniff` | the receipts only | Text a visitor typed, sent as a file (#64, docs/CSP.md); 32 B. |
 | `Allow` | required on 405 | RFC 9110 section 15.5.6: `GET, HEAD` for `/`, `/api/state`, `/s`, `/api/mine`, `/api/account/me`; `POST` for the forms. |
 | `Date` | not sent | The owner's decision (#100): it would add 37 B to every response, and nothing here needs it: the page takes the time from the state's own fields and caches use `max-age`. RFC 9110 says an origin server with a clock should send it, so this is a known deviation. |
 | `Server` | not sent | Says nothing a client needs. |
@@ -388,7 +390,7 @@ Every header the server sends, and why:
 |---|---:|---:|
 | "nothing new" as the JSON 304 of `/api/state` (16-digit ETag) | 74 B | 60 B |
 | "nothing new" as the 204 of `GET /s/<current>` | 72 B | 60 B |
-| the page, gzip, 200: head only | 206 B | 197 B |
+| the page, gzip, 200: head only | 206 B | 197 B (407 B with the policy of #64) |
 | the page, 304 | 129 B | 113 B |
 | 404 | 116 B | 53 B |
 | 405 (`Allow: GET, HEAD` / `Allow: POST`) | 134 B | 70 B / 65 B |
