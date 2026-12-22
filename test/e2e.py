@@ -394,6 +394,9 @@ def main():
     shutil.copy(ROOT / "data" / "citizens.csv", data / "citizens.csv")
     srv = Server(binary, data)
     srv.start()
+    # Started first, checked last: a server one minute before the final moment, which crosses
+    # it while the other sections run (FAKE_NOW has minutes only, so crossing takes up to 60 s).
+    crossing = section_final_before(binary)
     try:
         run(srv)
     finally:
@@ -409,6 +412,7 @@ def main():
     section_rate_limits(binary)
     section_connection_cap(binary)
     section_cross_site(binary)
+    section_final_after(binary, crossing)
     print(f"\n{'ALL PASSED' if not failures else 'FAILED: ' + ', '.join(failures)}")
     sys.exit(1 if failures else 0)
 
@@ -1293,6 +1297,174 @@ def section_clock(srv, petar_code, people):
           p.returncode == 2 and b"IO no longer exists" in p.stderr, (p.returncode, p.stderr[-200:]))
 
     srv.start()
+
+
+# The final state (docs/STATE-PROTOCOL.md, "The final state"): from 2027-04-16 08:00 in Belgrade
+# (06:00 UTC), 48 hours before the marathon, the last race to close, nothing public can change.
+# `GET /s/<V>` once final: a 200 whose body is the header alone (5 bytes for a two-digit version).
+S_FINAL_HEAD = b"HTTP/1.1 200 \r\nConnection:close\r\nCache-Control:max-age=86400\r\nContent-Length:5\r\n\r\n"
+
+
+def final_people():
+    """Citizens 1 to 4 of data/citizens.csv as the forms want them."""
+    with open(ROOT / "data" / "citizens.csv", encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))[:4]
+    return [{"name": f'{r["first_name"]} {r["last_name"]}', "jmbg": r["jmbg"], "email": f"final{i}@example.rs"}
+            for i, r in enumerate(rows)]
+
+
+def final_server(binary, fake_now):
+    folder = Path(tempfile.mkdtemp(prefix="marathon-e2e-final-"))
+    shutil.copy(ROOT / "data" / "citizens.csv", folder / "citizens.csv")
+    srv = Server(binary, folder)
+    srv.start({"FAKE_NOW": fake_now})
+    return srv, folder
+
+
+def final_call(srv, path, form, session=None):
+    status, h, body = srv.request("POST", path, form, {"Cookie": "s=" + session} if session else {})
+    return status, h.get("set-cookie", "").split(";")[0].removeprefix("s="), json.loads(body) if body else {}
+
+
+def cache_of(answer):
+    head = answer.split(b"\r\n\r\n", 1)[0].decode("latin-1")
+    return next((l.split(":", 1)[1] for l in head.split("\r\n") if l.lower().startswith("cache-control:")), None)
+
+
+def section_final_before(binary):
+    """A server whose clock starts one minute before the final moment (FAKE_NOW 07:59): every
+    rule is still open for the marathon, and the state is not final. Returns what
+    `section_final_after` needs to check the same server after it crossed the moment."""
+    print("one minute before the final moment")
+    srv, folder = final_server(binary, "2027-04-16T07:59")
+    started = time.time()
+    ana, petar, vesna, _ = final_people()
+    status, _, d = final_call(srv, "/api/register", {**ana, "race": "42", "shirt": "M"})
+    check("final-1min: the marathon still takes a registration", status == 201, (status, d))
+    status, _, d = final_call(srv, "/api/register", {**petar, "race": "42", "shirt": "M"})
+    petar_num, petar_code = d.get("registration", {}).get("num"), d.get("code")
+    check("final-1min: and a second one", status == 201, (status, d))
+    status, session, d = final_call(srv, "/api/account/register", {"username": "final_v", "password": "password final",
+                                                                   **vesna})
+    status, _, d = final_call(srv, "/api/account/reg", {"race": "42", "shirt": "M"}, session)
+    vesna_num = d.get("registration", {}).get("num")
+    check("final-1min: a registration through an account", status == 201, (status, d))
+    status, _, d = final_call(srv, "/api/account/reg/edit", {"num": vesna_num, "race": "42", "shirt": "L"}, session)
+    check("final-1min: an edit is accepted", status == 200, (status, d))
+    status, _, d = final_call(srv, "/api/mine/cancel", {"num": petar_num, "code": petar_code})
+    check("final-1min: a cancellation is accepted", status == 200, (status, d))
+    status, _, d = final_call(srv, "/api/register", {**petar, "race": "42", "shirt": "M"})
+    petar_num, petar_code = d.get("registration", {}).get("num"), d.get("code")
+    check("final-1min: the freed place is taken again", status == 201, (status, d))
+    full = raw_answer(srv.port, "/s")
+    v = decode_state(full.split(b"\r\n\r\n", 1)[1].decode(), {})["version"]
+    check("final-1min: /s is a RESET without FINAL, max-age=5",
+          full.split(b"\r\n\r\n", 1)[1].startswith(f"11{v}\n".encode()) and cache_of(full) == "max-age=5", full[:120])
+    check("final-1min: /s/<current> is the empty 204", raw_answer(srv.port, f"/s/{v}") == S_NOTHING_NEW,
+          raw_answer(srv.port, f"/s/{v}"))
+    page = raw_answer(srv.port, "/")
+    check("final-1min: the page is cached for a second by shared caches only",
+          cache_of(page) == "max-age=0, s-maxage=1", cache_of(page))
+    # Watches /s four times a second from now on, while the other sections run, and notes when it
+    # first carries FINAL. Nothing else is asked of this server until `section_final_after`.
+    seen = {}
+
+    def watch():
+        while time.time() < started + 75:
+            try:
+                if raw_answer(srv.port, "/s").split(b"\r\n\r\n", 1)[1].startswith(b"13"):
+                    seen["at"] = time.time() - started
+                    return
+            except OSError:
+                pass
+            time.sleep(0.25)
+
+    watcher = threading.Thread(target=watch, daemon=True)
+    watcher.start()
+    return {"srv": srv, "folder": folder, "v": v, "session": session, "vesna": vesna_num,
+            "petar": (petar_num, petar_code), "watcher": watcher, "seen": seen}
+
+
+def section_final_after(binary, crossing):
+    """The same server after its clock passed the final moment while it ran (no request made it
+    final: the event loop's timer did), and a server started one minute after it (FAKE_NOW
+    08:01). Both must answer FINAL with a day of caching and refuse every public change."""
+    print("the final moment")
+    srv, v = crossing["srv"], crossing["v"]
+    try:
+        # FAKE_NOW is whole minutes, so the moment comes at most 60 s after the start; the loop
+        # wakes up to a second after it, and the watcher looks four times a second.
+        crossing["watcher"].join()
+        at = crossing["seen"].get("at")
+        body = raw_answer(srv.port, "/s").split(b"\r\n\r\n", 1)[1]
+        check("the running server turned final by itself when its clock passed the moment",
+              at is not None and at <= 62 and body.startswith(f"13{v}\n".encode()), (at, body[:20]))
+        print(f"       FINAL first seen {at if at is None else round(at, 1)} s after the start at 07:59 (FAKE_NOW)")
+        final_checks(srv, crossing, v, "crossed")
+    finally:
+        srv.stop()
+        shutil.rmtree(crossing["folder"], ignore_errors=True)
+
+    print("one minute after the final moment")
+    srv, folder = final_server(binary, "2027-04-16T08:01")
+    try:
+        final_checks(srv, {"session": None, "vesna": None, "petar": (None, None)}, 0, "final+1min")
+    finally:
+        srv.stop()
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def final_checks(srv, known, v, label):
+    """Every answer of a final server, `v` the version it should hold."""
+    full = raw_answer(srv.port, "/s")
+    head, _, body = full.partition(b"\r\n\r\n")
+    check(f"{label}: /s carries FINAL (flags 3) and max-age=86400",
+          body.startswith(f"13{v}\n".encode()) and cache_of(full) == "max-age=86400", full[:120])
+    nothing = raw_answer(srv.port, f"/s/{v}")
+    want = S_FINAL_HEAD.replace(b"Length:5", f"Length:{len(str(v)) + 3}".encode()) + f"12{v}\n".encode()
+    check(f"{label}: /s/<current> is the final header alone (200, {len(want)} B)", nothing == want, nothing)
+    if v > 0:
+        older = raw_answer(srv.port, f"/s/{v - 1}")
+        check(f"{label}: an older copy gets its changes with FINAL, cached for a day",
+              older.split(b"\r\n\r\n", 1)[1].startswith(f"12{v}\n".encode()) and cache_of(older) == "max-age=86400", older)
+    far = raw_answer(srv.port, f"/s/{v + 5}")
+    check(f"{label}: a version from the future gets the final full state", far == full, far[:120])
+    page = raw_answer(srv.port, "/")
+    check(f"{label}: the page carries the final state and is cached for a day",
+          cache_of(page) == "max-age=86400" and body in page, cache_of(page))
+    etag = next(l.split(":", 1)[1] for l in page.split(b"\r\n\r\n", 1)[0].decode("latin-1").split("\r\n")
+                if l.lower().startswith("etag:"))
+    with socket.create_connection(("127.0.0.1", srv.port), timeout=5) as c:
+        c.sendall(f"GET / HTTP/1.1\r\nHost: x\r\nIf-None-Match: {etag}\r\n\r\n".encode())
+        not_modified = b""
+        while chunk := c.recv(65536):
+            not_modified += chunk
+    check(f"{label}: a 304 of the page is {len(not_modified)} B with a day of caching",
+          not_modified.startswith(b"HTTP/1.1 304 ") and cache_of(not_modified) == "max-age=86400", not_modified)
+    print(f"       bytes: /s {len(full)} (head {len(head) + 4}), /s/<V> {len(nothing)}, page plain {len(page)}, "
+          f"page 304 {len(not_modified)}")
+
+    ana, _, _, other = final_people()
+    status, _, d = final_call(srv, "/api/register", {**other, "race": "42", "shirt": "M"})
+    check(f"{label}: registering is refused with closed", (status, d.get("error")) == (409, "closed"), (status, d))
+    num, code = known["petar"]
+    if num:
+        status, _, d = final_call(srv, "/api/mine/cancel", {"num": num, "code": code})
+        check(f"{label}: cancelling is refused with cancel_closed", (status, d.get("error")) == (409, "cancel_closed"), (status, d))
+    if known["session"]:
+        session, vnum = known["session"], known["vesna"]
+        status, _, d = final_call(srv, "/api/account/reg/edit", {"num": vnum, "race": "42", "shirt": "S"}, session)
+        check(f"{label}: an edit is refused with edit_closed", (status, d.get("error")) == (409, "edit_closed"), (status, d))
+        status, _, d = final_call(srv, "/api/account/reg/cancel", {"num": vnum}, session)
+        check(f"{label}: cancelling through the account is refused", (status, d.get("error")) == (409, "cancel_closed"),
+              (status, d))
+    # A new account changes nothing public: it is still accepted and makes a version, and the
+    # state stays final with the same runners.
+    status, _, d = final_call(srv, "/api/account/register", {"username": "final_late", "password": "password late", **ana})
+    after = raw_answer(srv.port, "/s").split(b"\r\n\r\n", 1)[1]
+    check(f"{label}: a new account is still accepted and the state stays final",
+          status == 201 and after.startswith(f"13{v + 1}\n".encode()) and after.split(b"\n", 1)[1] == body.split(b"\n", 1)[1],
+          (status, d, after[:20]))
 
 
 def section_trusted_proxy(srv):

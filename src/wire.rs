@@ -21,13 +21,15 @@ use crate::model::{Race, VIP_PLACES};
 
 /// Header flag: forget your copy; a config line follows and the records are the whole list.
 pub const RESET: u8 = 1;
-/// Header flag: the state will not change any more; stop asking. The final state is #42.
-// Only the tests and the documentation use it until #42 marks the final state.
-#[allow(dead_code)]
+/// Header flag: the state will not change any more; stop asking. Set on every `/s` answer from
+/// the moment the last race has closed (`model::final_at`, docs/STATE-PROTOCOL.md).
 pub const FINAL: u8 = 2;
 /// `Cache-Control` of every `/s` answer while the state can change: a cache (or the browser)
 /// may answer for 5 seconds. An old answer is safe; it only delays a change by at most 5 s.
 pub const CACHE_CONTROL: &str = "max-age=5";
+/// `Cache-Control` of every `/s` answer (and of the page) once the state is final: nothing public
+/// can change any more, so any cache may keep the answer for a day.
+pub const CACHE_FINAL: &str = "max-age=86400";
 
 /// `1`, one flags digit, the version in decimal, LF. `flags` is the sum of `RESET` and `FINAL`,
 /// so it is always a single digit (0 to 3).
@@ -97,17 +99,18 @@ pub fn remove(out: &mut Vec<u8>, num: u16) {
 ///
 /// `recent` holds the records of the last changes, one entry per change, oldest first; the last
 /// entry is the change that made `version`. An entry is empty when its change touched nothing
-/// public (a new account, an edit of the shirt only). Body d is a header without flags (not a
-/// RESET: the client keeps its copy) followed by the last d entries in order.
+/// public (a new account, an edit of the shirt only). Body d is a header with `flags` (never
+/// RESET: the client keeps its copy; FINAL once the state is final) followed by the last d
+/// entries in order.
 ///
 /// The list stops before the first body that is not shorter than `full_len`, the body of the
 /// full state: from there on the full state is the shorter answer, and it stays so, because each
 /// further body only adds entries. So `result.len()` is how far back a client can get changes.
-pub fn changes(version: u64, recent: &VecDeque<Vec<u8>>, full_len: usize) -> Vec<Vec<u8>> {
+pub fn changes(version: u64, flags: u8, recent: &VecDeque<Vec<u8>>, full_len: usize) -> Vec<Vec<u8>> {
     let mut bodies = Vec::new();
     for d in 1..=recent.len() {
         let mut body = Vec::new();
-        header(&mut body, 0, version);
+        header(&mut body, flags, version);
         for entry in recent.range(recent.len() - d..) {
             body.extend_from_slice(entry);
         }
@@ -199,7 +202,7 @@ mod tests {
                     } else {
                         let (since, message) = rest.split_once(' ').unwrap();
                         let since: u64 = since.parse().unwrap();
-                        let bodies = changes(version, &recent, full.len());
+                        let bodies = changes(version, 0, &recent, full.len());
                         let got = if since == version {
                             b"(nothing)".to_vec()
                         } else if since < version && ((version - since) as usize) <= bodies.len() {
@@ -236,13 +239,15 @@ mod tests {
         recent.push_back(b"-101\n".to_vec());
         recent.push_back(Vec::new()); // an account: nothing public
         recent.push_back(b"1020Petar Simi\xc4\x87\n".to_vec());
-        let bodies = changes(7, &recent, 100);
+        let bodies = changes(7, 0, &recent, 100);
         assert_eq!(bodies, [b"107\n1020Petar Simi\xc4\x87\n".to_vec(), b"107\n1020Petar Simi\xc4\x87\n".to_vec(),
             b"107\n-101\n1020Petar Simi\xc4\x87\n".to_vec()]);
         // A full body of 22 bytes: the first two bodies (21 bytes) are shorter, the third (26) is not.
-        assert_eq!(changes(7, &recent, 22).len(), 2);
-        assert_eq!(changes(7, &recent, 21).len(), 0);
-        assert!(changes(7, &VecDeque::new(), 100).is_empty());
+        assert_eq!(changes(7, 0, &recent, 22).len(), 2);
+        assert_eq!(changes(7, 0, &recent, 21).len(), 0);
+        assert!(changes(7, 0, &VecDeque::new(), 100).is_empty());
+        // Once the state is final every body says so in its header, and only there.
+        assert_eq!(changes(7, FINAL, &recent, 100)[0], b"127\n1020Petar Simi\xc4\x87\n".to_vec());
     }
 
     #[test]

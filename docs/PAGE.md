@@ -193,6 +193,11 @@ So a returning visitor after a change pays the page again instead of the state; 
 back with nothing changed pays the same as before. With a few hundred changes in the life of the
 site, most revalidations between changes still get the 304.
 
+Once the state is final (docs/STATE-PROTOCOL.md, "The final state") the page carries the state
+with the FINAL flag and `Cache-Control: max-age=86400` instead of `max-age=0, s-maxage=1`: any
+cache may hand it out for a day, and a page loaded from it never asks anything. A revalidation
+then gets a 304 of 105 B (8 B shorter than before: the value is shorter).
+
 ## The page side
 
 `ask` in `static/js/state.js` takes its first answer from the slot when it has text, otherwise

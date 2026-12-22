@@ -9,7 +9,7 @@ mod gzip;
 
 use std::sync::OnceLock;
 
-use crate::crypto;
+use crate::{crypto, wire};
 use crate::prepared::{Entry, Set, Wire};
 
 /// The front end, joined from the files in `static/` by `build.rs` before compilation, with an
@@ -31,10 +31,15 @@ const SLOT_OPEN: &[u8] = b"<script id=\"s0\" type=\"text/plain\">";
 /// most 65,535 B, the form `gzip::member` falls back to when compressing would not pay.
 const MAX_EMBEDDED: usize = 60_000;
 
+/// `Cache-Control` of the page while the state can change (`page_entry`).
+const PAGE_CACHE: &str = "max-age=0, s-maxage=1";
+
 /// `GET /`: the page with `state` (the body of `GET /s`) in its slot. Called by `prepare`
-/// (src/store.rs) once at start and after every change of the state.
-pub fn add_prepared(set: &mut Set, state: &[u8]) {
-    set.add("/", page_with(state));
+/// (src/store.rs) once at start, after every change of the state and once more at the moment the
+/// state becomes final (`is_final`): from then on the page, like every `/s` answer, may be kept by
+/// any cache for a day (`wire::CACHE_FINAL`, docs/STATE-PROTOCOL.md "The final state").
+pub fn add_prepared(set: &mut Set, state: &[u8], is_final: bool) {
+    set.add("/", page_with(state, if is_final { wire::CACHE_FINAL } else { PAGE_CACHE }));
 }
 
 /// INDEX cut after the slot's opening tag: (HEAD, TAIL). Found once per process.
@@ -74,7 +79,7 @@ fn embeddable(state: &[u8]) -> bool {
 /// - `Wire::build` copies each body once more, behind its headers.
 ///
 /// Only the H + S bytes that change are compressed: the tail was compressed by build.rs.
-fn page_with(state: &[u8]) -> Entry {
+fn page_with(state: &[u8], cache: &str) -> Entry {
     let state = if embeddable(state) { state } else { b"" };
     let (head, tail) = halves();
     let mut plain = Vec::with_capacity(head.len() + state.len() + tail.len());
@@ -82,7 +87,7 @@ fn page_with(state: &[u8]) -> Entry {
     plain.extend_from_slice(state);
     plain.extend_from_slice(tail);
     let gz = gzip::member(&plain[..head.len() + state.len()], TAIL_DEFLATE, &plain);
-    page_entry(&plain, &gz)
+    page_entry(&plain, &gz, cache)
 }
 
 /// The three responses for the page: plain, gzip and "304".
@@ -91,17 +96,18 @@ fn page_with(state: &[u8]) -> Entry {
 /// - The entity tag is weak and shared by both variants: they are the same document in different
 ///   codings (RFC 9110 section 8.8.3.3 would demand two different strong tags). It is taken from
 ///   the plain page, state included, so it changes with every change of the state and of the build.
-/// - `max-age=0`: a browser keeps the page but asks before reusing it, and gets the "304" if the
-///   state has not changed since it took its copy; otherwise the whole new page.
-///   `s-maxage=1`: a shared cache may answer for one second, so under a crowd the origin sees
-///   about one page request per second per cache.
+/// - `cache` is `PAGE_CACHE` while the state can change. `max-age=0`: a browser keeps the page but
+///   asks before reusing it, and gets the "304" if the state has not changed since it took its
+///   copy; otherwise the whole new page. `s-maxage=1`: a shared cache may answer for one second,
+///   so under a crowd the origin sees about one page request per second per cache. Once the
+///   state is final it is `wire::CACHE_FINAL`, a day for every cache.
 /// - The 304 repeats ETag, Vary and Cache-Control so a cache can refresh its stored copy
 ///   (RFC 9110 section 15.4.5).
-fn page_entry(plain: &[u8], gz: &[u8]) -> Entry {
+fn page_entry(plain: &[u8], gz: &[u8], cache: &str) -> Entry {
     let tag = format!("W/\"{}\"", &crypto::sha256_hex(plain)[..8]);
     let etag: &str = &tag;
     let vary = ("Vary", "Accept-Encoding");
-    let cache = ("Cache-Control", "max-age=0, s-maxage=1");
+    let cache = ("Cache-Control", cache);
     let html = ("Content-Type", "text/html; charset=utf-8");
     let gzip = ("Content-Encoding", "gzip");
     Entry::new(Wire::build(200, &[html, vary, ("ETag", etag), cache], plain))
@@ -133,7 +139,7 @@ mod tests {
 
     #[test]
     fn serves_gzip_only_to_clients_that_accept_it() {
-        let entry = page_entry(b"<p>plain</p>", b"\x1f\x8b\x08\x00compressed");
+        let entry = page_entry(b"<p>plain</p>", b"\x1f\x8b\x08\x00compressed", PAGE_CACHE);
         assert_eq!(body(&entry, Some(b"gzip, deflate")), b"\x1f\x8b\x08\x00compressed");
         assert_eq!(body(&entry, None), b"<p>plain</p>");
         assert_eq!(body(&entry, Some(b"identity")), b"<p>plain</p>");
@@ -157,7 +163,7 @@ mod tests {
     #[test]
     fn page_carries_the_state() {
         let state = b"110\n30,1807945200,120,5\n1010Ana Petrovi\xc4\x87\n";
-        let entry = page_with(state);
+        let entry = page_with(state, PAGE_CACHE);
         let (head, tail) = halves();
         let mut expected = head.to_vec();
         expected.extend_from_slice(state);
@@ -165,7 +171,7 @@ mod tests {
         assert_eq!(body(&entry, None), expected);
         assert!(head.ends_with(SLOT_OPEN) && tail.starts_with(b"</script>"));
         // An empty state gives the page exactly as build.rs wrote it.
-        assert_eq!(body(&page_with(b""), None), INDEX);
+        assert_eq!(body(&page_with(b"", PAGE_CACHE), None), INDEX);
     }
 
     /// The gzip body, piece by piece: header, HEAD + state as one fixed Huffman block (with its
@@ -178,7 +184,7 @@ mod tests {
         let mut state = b"110\n".to_vec();
         state.extend((0x20u8..0x7f).filter(|&b| b != b'<'));
         state.extend_from_slice("ćčšđžĆČŠĐŽ€\n".as_bytes());
-        let entry = page_with(&state);
+        let entry = page_with(&state, PAGE_CACHE);
         assert_eq!(slot(&entry), state);
         let plain = body(&entry, None);
         let gz = body(&entry, Some(b"gzip"));
@@ -312,27 +318,27 @@ mod tests {
     #[test]
     fn unsafe_state_is_not_embedded() {
         for bad in [&b"110\n1010Ana <b>\n"[..], b"110\n1010A\x00na\n", b"110\n1010Ana\r\n", b"110\n\xff\n"] {
-            let entry = page_with(bad);
+            let entry = page_with(bad, PAGE_CACHE);
             assert!(slot(&entry).is_empty(), "{:?}", String::from_utf8_lossy(bad));
             assert_eq!(body(&entry, None), INDEX);
         }
         let long = vec![b'a'; MAX_EMBEDDED + 1];
-        assert!(slot(&page_with(&long)).is_empty());
+        assert!(slot(&page_with(&long, PAGE_CACHE)).is_empty());
         let longest = vec![b'a'; MAX_EMBEDDED];
-        assert_eq!(slot(&page_with(&longest)), longest);
+        assert_eq!(slot(&page_with(&longest, PAGE_CACHE)), longest);
     }
 
     #[test]
     fn etag_follows_state() {
-        let a = etag_of(&page_with(b"110\n1010Ana\n"));
-        assert_eq!(a, etag_of(&page_with(b"110\n1010Ana\n")));
-        assert_ne!(a, etag_of(&page_with(b"111\n1010Ana\n")));
-        assert_ne!(a, etag_of(&page_with(b"")));
+        let a = etag_of(&page_with(b"110\n1010Ana\n", PAGE_CACHE));
+        assert_eq!(a, etag_of(&page_with(b"110\n1010Ana\n", PAGE_CACHE)));
+        assert_ne!(a, etag_of(&page_with(b"111\n1010Ana\n", PAGE_CACHE)));
+        assert_ne!(a, etag_of(&page_with(b"", PAGE_CACHE)));
     }
 
     #[test]
     fn page_responses_byte_for_byte() {
-        let entry = page_entry(b"x", b"gz");
+        let entry = page_entry(b"x", b"gz", PAGE_CACHE);
         // SHA-256 of "x" begins with 2d711642.
         let tag = "W/\"2d711642\"";
         let plain = entry.pick(None, None);

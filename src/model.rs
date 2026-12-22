@@ -67,9 +67,16 @@ impl Race {
         date::local_to_unix(y, m, d, h, min)
     }
 
+    /// The moment registering, editing and cancelling close for this race: 48 hours before the
+    /// start. Every rule of `src/store.rs` that changes a registration asks `is_open`, so all
+    /// three close at this one moment.
+    pub fn closes(self) -> i64 {
+        self.start() - 48 * 3600
+    }
+
     /// Registering (and changing or cancelling) closes 48 hours before the start.
     pub fn is_open(self, now: i64) -> bool {
-        now < self.start() - 48 * 3600
+        now < self.closes()
     }
 
     /// The day of the race, for the rule "one registration per day".
@@ -87,6 +94,13 @@ impl Race {
     pub fn last_number(self) -> u16 {
         self.first_number() + 98
     }
+}
+
+/// The moment the public state becomes final: the last race has closed (`Race::closes`), so
+/// nothing public can change any more (docs/STATE-PROTOCOL.md, "The final state"). Today that is
+/// the marathon's, 2027-04-16 08:00 in Belgrade (06:00 UTC), Unix 1807855200.
+pub fn final_at() -> i64 {
+    Race::ALL.iter().map(|r| r.closes()).max().unwrap_or(0) // ALL is never empty
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

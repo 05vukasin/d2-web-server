@@ -309,13 +309,17 @@ pub struct Set {
     // Only the tests read it.
     #[allow(dead_code)]
     pub version: u64,
+    /// True when these responses carry the final state (`model::final_at` has passed): every
+    /// `/s` answer has the FINAL flag and may be cached for a day. Set by `prepare`; the store
+    /// reads it to know whether the final set is already published.
+    pub is_final: bool,
     /// Sorted by target, so `find` is a binary search.
     routes: Vec<(Vec<u8>, Entry)>,
 }
 
 impl Set {
     pub fn new() -> Set {
-        Set { version: 0, routes: Vec::new() }
+        Set { version: 0, is_final: false, routes: Vec::new() }
     }
 
     /// `target` is the exact request target, e.g. "/api/state". Adding the same target twice
