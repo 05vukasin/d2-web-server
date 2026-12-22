@@ -37,7 +37,7 @@ function drawTop(){
   info.textContent=`${r.km} KM · ${r.day} · ${free(r)} SLOBODNO · ${vfree(r)} VIP · ${closed(r)?'PRIJAVE ZATVORENE':`PRIJAVE JOŠ ${days(r.start)} D`}`;
 }
 function burst(el,color){
-  if(still)return;
+  if(still())return;
   const b=el.getBoundingClientRect(),cx=b.left+b.width/2,cy=b.top+b.height/2,host=el.closest('dialog')||document.body;
   for(let i=0;i<12;i++){
     const s=document.createElement('i'),a=Math.random()*Math.PI*2,d=40+Math.random()*50;

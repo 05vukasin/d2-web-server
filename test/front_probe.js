@@ -59,7 +59,8 @@
     .filter(el => visible(el) && !el.getAttribute('aria-label') && !el.getAttribute('aria-labelledby')
       && !el.textContent.trim() && !(el.labels && el.labels.length)).map(name);
   const anims = () => document.getAnimations().filter(a => a.playState === 'running').length;
-  const nodes = () => document.querySelectorAll('*').length - 2;  // minus the two injected scripts
+  // Minus the two injected scripts and the logo's pink sparkle, which is shown half of the time.
+  const nodes = () => document.querySelectorAll('*').length - 2 - document.querySelectorAll('#logo .f').length;
   const go = $('go'), dlg = $('dlg');
   const openDialog = async () => {
     go.focus(); go.click(); await wait(600);
@@ -76,6 +77,10 @@
     await openDialog();
     res.small_targets_own = st.concat(smallTargets(dlg));
     res.unnamed_own = un.concat(unnamed(dlg));
+    // Wake-ups while the popup is open: the same 4 s count as the idle window.
+    f.raf = f.timer = 0;
+    await wait(4000);
+    res.raf_s_dialog = f.raf / 4; res.timer_s_dialog = f.timer / 4;
     dlg.close();
     await fetch('/__probe', {method: 'POST', body: JSON.stringify(res)});
     return;
@@ -86,7 +91,7 @@
   await wait(4000);
   res.raf_s = f.raf / 4; res.timer_s = f.timer / 4; res.put_s = f.put / 4;
   res.nodes = nodes();
-  res.svg_nodes = document.querySelectorAll('svg *').length;
+  res.svg_nodes = document.querySelectorAll('svg *').length - document.querySelectorAll('#logo .f').length;
   res.anims = anims();
 
   scrollTo(0, 1e6); await wait(1500);

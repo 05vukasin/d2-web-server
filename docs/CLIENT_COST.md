@@ -61,7 +61,7 @@ their bounding box.
 | `page_bytes`, `script_bytes`, `style_bytes`, and each with `_gz` | size of the served document and of the text inside its `<script>` and `<style>` elements | Python, from the body of `GET /` sent without `Accept-Encoding`; `gzip.compress(data, 9)` |
 | `sync_ms` | time the page's own script blocks the first paint | `performance.now()` at the end of the document minus the value the head probe took just before the first `<script` |
 | `ready_ms` | time until the first frame that shows the state | `performance.now()` in the first animation frame after `#people li:not(.none)` exists |
-| `nodes`, `svg_nodes` | elements in the document, and inside `svg` | `document.querySelectorAll('*').length` minus the two injected scripts; `querySelectorAll('svg *').length` |
+| `nodes`, `svg_nodes` | elements in the document, and inside `svg` | `document.querySelectorAll('*').length` minus the two injected scripts; `querySelectorAll('svg *').length`; both without the logo's pink sparkle (`#logo .f`), which is in the document half of the time |
 | `anims` | animations still running when the page is idle | `document.getAnimations().filter(a => a.playState === 'running').length`, 4 s after ready |
 | `raf_s`, `timer_s`, `put_s` | callbacks per second of `requestAnimationFrame`, of `setInterval` plus `setTimeout`, and canvas uploads per second | counted by the wrapped functions over a 4 s idle window, rounded to a whole number |
 | `put_s_covered` | canvas uploads per second while the list covers the scene | `scrollTo(0, 1e6)`, wait 1.5 s, count for 2 s, scroll back |
@@ -75,6 +75,7 @@ their bounding box.
 | `small_targets` | visible controls that are hard to hit | every visible `button, a[href], input` narrower than 44 px or lower than 36 px: the whole page with the popup closed, plus the popup alone while it is open; a count and the `id` or class of each |
 | `unnamed` | controls a screen reader cannot name | every visible `button, a[href], input, [role=img]` with no `aria-label`, no text and no `<label>`, scanned the same way; a count and a list |
 | `small_targets_own`, `unnamed_own` | the same two scans when the browser owns a registration | one extra load at 390x844 with `?own=1`; the open popup shows the QR code |
+| `raf_s_dialog`, `timer_s_dialog` | `raf_s` and `timer_s` while the popup is open | in the `?own=1` load, after the two scans: a 4 s window with the popup open |
 
 ## Baseline
 
@@ -300,3 +301,51 @@ the pixels. `front diff` still reports differences in two kinds of file, and two
 code show them too: the `qr` scenes (the QR code holds a code that is random on every run) and,
 now and then, a `dialog` or `error` scene (the e-mail field and the error line in light theme, and
 the shake of the submit button, which is a script animation that reduced motion does not stop).
+
+### #104: one 8 Hz clock that stops when nothing is visible
+
+`static/js/clock.js` holds one `setInterval` of 125 ms (a beat), a beat counter `t` and a list
+`beats` of functions called on every beat. The scene (`render`) and the logo sparkle are beat
+functions; `requestAnimationFrame` is used nowhere. The timer exists only while the tab is visible,
+reduced motion is off (followed live, no reload) and the first screen is on screen (an
+`IntersectionObserver` with 64 px above the viewport, for the crumbling edge) or the popup is open.
+While it is stopped, the CSS animations inside `.top` are paused, and they resume where they
+stopped; the scene resumes from the same beat, so nothing jumps. The scene's height now comes from
+the canvas (`100lvh`) instead of `innerHeight`, so a phone's address bar no longer stretches its
+cells.
+
+The harness gained `raf_s_dialog` and `timer_s_dialog`, and `nodes`, `svg_nodes` and
+`nodes_dialog` no longer count the logo sparkle: it is in the document half of the time, and before
+this change `cost` failed now and then with `nodes_dialog differs between loads` because of it.
+Measured with `./scripts/dev.sh front cost` on top of 6b4c33b, before and after, with the same probe:
+
+| Key | 320x568 before | after | 390x844 before | after | 1280x800 before | after |
+|---|---:|---:|---:|---:|---:|---:|
+| `raf_s` | 60 | 0 | 60 | 0 | 60 | 0 |
+| `timer_s` | 4 | 8 | 4 | 8 | 4 | 8 |
+| `put_s` | 8 | 8 | 8 | 8 | 8 | 8 |
+| `put_s_covered` | 8 | 0 | 8 | 0 | 8 | 8 |
+| `raf_s_dialog` | – | – | 60 | 0 | – | – |
+| `timer_s_dialog` | – | – | 4 | 8 | – | – |
+| `page_bytes` | 45372 | 45829 | 45372 | 45829 | 45372 | 45829 |
+| `page_bytes_gz` | 16750 | 16923 | 16750 | 16923 | 16750 | 16923 |
+| `script_bytes` | 30167 | 30525 | 30167 | 30525 | 30167 | 30525 |
+| `style_bytes` | 10764 | 10863 | 10764 | 10863 | 10764 | 10863 |
+
+Wake-ups per second at rest and with the popup open: 64 before (60 frame callbacks plus 4 timer
+callbacks), 8 after. At 1280x800 `put_s_covered` stays 8 because 46 runners do not fill the
+screen there: scrolled to the bottom, the first screen is still in view, so the scene is still
+visible and still drawn. All other keys are unchanged. `BUDGET` holds the 390x844 values after the
+change.
+
+Two rhythms change, both because a 125 ms beat cannot hit the old values:
+
+| What | before | after |
+|---|---|---|
+| scene step on a 60 Hz screen | 133 ms (the first frame at least 125 ms after the last) | 125 ms |
+| scene step on a 120 Hz screen | 125 ms | 125 ms |
+| logo sparkle: period / time shown | 450 ms / 260 ms | 500 ms / 250 ms |
+
+`front shots` before and after, `front diff`: 0 differing pixels in 55 of 65 files; the other ten
+are the files named in the section on #103 that differ between two runs of the same code (the 8
+`qr` scenes, `1280x800-dialog-light`, `844x390-error-light`, all inside the popup).

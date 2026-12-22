@@ -5,7 +5,7 @@ const my=$('my'),found=$('found'),mErr=$('m-err'),me=$('me');
 /* status codes from the server -> text of the tag; the code is also the tag's class */
 const ST={open:'U OBRADI',locked:'ZAKLJUČANA',finished:'ZAVRŠENA'};
 function openMy(){
-  views('my');mErr.textContent='';found.innerHTML='';if(!dlg.open)dlg.showModal();frame();
+  views('my');mErr.textContent='';found.innerHTML='';if(!dlg.open)dlg.showModal();frame();sync();
   /* the server forgot the session while the popup was closed (static/js/acct.js) */
   if(relog){openAcct(false,relog);relog=''}
 }

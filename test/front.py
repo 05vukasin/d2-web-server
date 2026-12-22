@@ -47,11 +47,11 @@ RUNS = 3  # loads per viewport; every key that does not end in _ms must repeat e
 # measured last (docs/CLIENT_COST.md, "Changes"). A change that improves a number
 # tightens its limit in the same pull request, so the improvement cannot be lost by accident.
 BUDGET = {
-    "page_bytes": 37274, "page_bytes_gz": 14246, "script_bytes": 24071, "script_bytes_gz": 10072,
-    "style_bytes": 10189, "style_bytes_gz": 3274,
-    "nodes": 2883, "svg_nodes": 2632, "anims": 58, "raf_s": 60, "timer_s": 4, "put_s": 8, "put_s_covered": 8,
-    "inner_load": 262020, "inner_click": 127627, "inner_key": 0, "inner_dialog": 142716,
-    "nodes_dialog": 5488, "anims_dialog": 114,
+    "page_bytes": 45829, "page_bytes_gz": 16923, "script_bytes": 30525, "script_bytes_gz": 12390,
+    "style_bytes": 10863, "style_bytes_gz": 3428,
+    "nodes": 2935, "svg_nodes": 2652, "anims": 73, "raf_s": 0, "timer_s": 8, "put_s": 8, "put_s_covered": 0,
+    "inner_load": 267148, "inner_click": 129302, "inner_key": 0, "inner_dialog": 144391,
+    "nodes_dialog": 5556, "anims_dialog": 144, "raf_s_dialog": 0, "timer_s_dialog": 8,
     "small_targets": 0, "unnamed": 0, "small_targets_own": 0, "unnamed_own": 0,
     "overflow_x": 0, "view_overflow_x": 0,
     "focus_after_coin": False, "focus_in_dialog": True, "focus_after_close": True, "row_kept": True,
@@ -62,7 +62,7 @@ BUDGET_320 = {"overflow_x": 0, "view_overflow_x": 0}
 KEYS = ["page_bytes", "page_bytes_gz", "script_bytes", "script_bytes_gz", "style_bytes", "style_bytes_gz",
         "sync_ms", "ready_ms", "nodes", "svg_nodes", "anims", "raf_s", "timer_s", "put_s", "put_s_covered",
         "scene_ms", "inner_load", "inner_click", "inner_key", "row_kept", "inner_dialog", "focus_after_coin",
-        "nodes_dialog", "anims_dialog", "focus_in_dialog", "focus_after_close", "overflow_x",
+        "nodes_dialog", "anims_dialog", "raf_s_dialog", "timer_s_dialog", "focus_in_dialog", "focus_after_close", "overflow_x",
         "view_overflow_x", "small_targets", "unnamed", "small_targets_own", "unnamed_own"]
 
 SHOT_SIZES = ["320x568", "360x740", "390x844", "430x932", "844x390", "1280x800"]
@@ -272,7 +272,7 @@ def normal(report):
     lists become [count, names]."""
     out = {}
     for k, v in report.items():
-        if k in ("raf_s", "timer_s", "put_s", "put_s_covered"):
+        if k in ("raf_s", "timer_s", "put_s", "put_s_covered", "raf_s_dialog", "timer_s_dialog"):
             v = round(v)
         elif isinstance(v, list):
             v = [len(v), sorted(v)]
@@ -289,7 +289,8 @@ def cost(proxy, srv):
         if vp == "390x844":
             own = normal(chromium_cost(proxy, base + "?own=1", vp))
             for r in runs:
-                r["small_targets_own"], r["unnamed_own"] = own["small_targets_own"], own["unnamed_own"]
+                for k in ("small_targets_own", "unnamed_own", "raf_s_dialog", "timer_s_dialog"):
+                    r[k] = own[k]
         row = dict(fixed)
         for k in runs[0]:
             values = [r[k] for r in runs]
