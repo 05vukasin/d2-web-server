@@ -24,6 +24,7 @@
 #   ./scripts/dev.sh footprint conn [N]  memory per open connection, kernel and server (N = 10000)
 #   ./scripts/dev.sh footprint check     fail if a number is over its limit in scripts/footprint.budget
 #   ./scripts/dev.sh counters [--check FILE] [--no-alloc]   bytes, packets, system calls, memory (docs/COUNTERS.md)
+#   ./scripts/dev.sh bench list|preflight|run|suite|compare|report   pinned, checked, repeated benchmark (docs/BENCHMARKING.md)
 #   ./.bin/server --page              print the front end as served (joined by build.rs) and exit
 #   .bin/loadgen is the load generator (docs/LOADGEN.md)
 set -euo pipefail
@@ -197,5 +198,9 @@ case "${1:-}" in
   # Not under the lock as a whole: counters.py runs `dev.sh test` for the allocation rows, which
   # takes the lock itself and would otherwise wait for ever on its own parent.
   counters) shift; build; python3 scripts/counters.py "$ROOT/.bin/server" "$ROOT/.bin/loadgen" "$@" ;;
-  *) sed -n '2,28p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 1 ;;
+  # The benchmark holds the lock for its whole session, so no build starts in the middle of a
+  # measurement. `build` takes and releases the lock itself first: nesting them would wait for ever.
+  bench) shift; case "${1:-}" in list|report|selftest) python3 scripts/bench.py "$@" ;;
+                                *) build; locked python3 scripts/bench.py "$@" ;; esac ;;
+  *) sed -n '2,29p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac
