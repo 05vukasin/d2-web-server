@@ -489,6 +489,11 @@ def loadgen_checks(srv, binary):
     check("loadgen closed loop completes 200 requests without errors",
           code == 0 and r.get("mode") == "closed" and r.get("requests") == "200" and r.get("ok") == "200"
           and len(errors) == 8 and all(v == "0" for v in errors), (code, r))
+    # The kernel's counters are machine-wide, so other traffic can add to them; the server is on
+    # this machine, so the run's own 200 connections must at least show up as passive opens.
+    check("loadgen run reports kernel counters and os_limited=0 for a small run",
+          code == 0 and r.get("os_limited") == "0" and int(r.get("k_passive_opens", "0").replace("na", "0")) >= 200
+          and all(k in r for k in ("k_listen_overflows", "k_syn_retrans", "k_conntrack")), (code, r))
     code, r = run("--scenario", "state-304", "--rate", "200", "--workers", "8", "--warmup", "0", "--duration", "1")
     check("loadgen open loop keeps its schedule at 200 requests per second",
           code == 0 and r.get("mode") == "open" and 190 <= int(r.get("ok", -1)) <= 200 and r.get("dropped") == "0", (code, r))

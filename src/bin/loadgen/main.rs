@@ -11,6 +11,7 @@
 //! 4. `hist.rs`     the fixed-size latency histogram used by the load modes
 //! 5. `probe.rs`    the `probe` sub-command: one exchange per request, exact byte counts
 //! 6. `run.rs`      the `run` sub-command: closed-loop and open-loop load, one result line
+//! 7. `limits.rs`   the `limits` and `kernel` sub-commands: operating-system limits and counters
 
 // Parts of these two (the histogram, failure counters, connect time) are used only by the load
 // modes that a later task adds; until then the compiler would call them dead code.
@@ -18,6 +19,7 @@
 mod exchange;
 #[allow(dead_code)]
 mod hist;
+mod limits;
 mod probe;
 mod request;
 mod run;
@@ -46,6 +48,13 @@ usage:
            W workers, 1 to 8192 (default 256)
   SECONDS  may have decimals; --warmup defaults to 2, --duration to 10
   N        exactly N exchanges, no warm-up (closed loop only)
+  loadgen limits [--conns N] [--rate R]
+  loadgen kernel
+
+  limits   checks the operating system's limits for N connections in flight
+           (default 256) at R requests per second (default 0: not given);
+           exits with 1 if any limit fails
+  kernel   prints the kernel's TCP counters once, as absolute values
 ";
 
 /// Prints the usage text to standard error and exits with status 2 (bad command line).
@@ -183,9 +192,9 @@ fn run_command(mut args: Vec<String>) -> ! {
     }
 
     let plan = Plan { addr, requests, slots, mode, warmup, limit, timeout };
-    let (mut totals, measured, dropped) = run::run(&plan);
+    let (mut totals, measured, dropped, kernel) = run::run(&plan);
     totals.issued += primed;
-    println!("{}", run::format_line(&scenario, &headers_name, &plan, &totals, measured, dropped));
+    println!("{}", run::format_line(&scenario, &headers_name, &plan, &totals, measured, dropped, &kernel));
     exit(if totals.ok > 0 { 0 } else { 1 });
 }
 
@@ -227,7 +236,23 @@ fn main() {
             exit(if ok { 0 } else { 1 });
         }
         "run" => run_command(args),
-        // Later tasks add `limits`, `kernel`, `hold` and `floor` here.
+        "limits" => {
+            // The bounds keep `2 * N`, `N + 64` and `R * 60` far from overflowing.
+            let conns = number(&mut args, "--conns", 1, 1 << 40).unwrap_or(256);
+            let rate = number(&mut args, "--rate", 0, 1 << 40).unwrap_or(0);
+            if !args.is_empty() {
+                usage();
+            }
+            exit(if limits::report(conns, rate) { 0 } else { 1 });
+        }
+        "kernel" => {
+            if !args.is_empty() {
+                usage();
+            }
+            println!("{}", limits::Kernel::read().absolute_line());
+            exit(0);
+        }
+        // Later tasks add `hold` and `floor` here.
         _ => usage(),
     }
 }

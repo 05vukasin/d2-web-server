@@ -76,6 +76,7 @@ python3 test/fill.py empty    # cancel what the script registered
 | `src/jmbg.rs`, `src/date.rs`, `src/crypto.rs` | control digit, calendar and Belgrade time, SHA-256 and random tokens |
 | `static/` | the front end: a skeleton (`index.html`) plus modules in `css/` and `js/`, joined at build time by `build.rs` into one document, no framework, no web fonts (see `docs/FRONTEND.md`) |
 | `src/bin/loadgen/`, `docs/LOADGEN.md` | the load generator, a second binary that shares no code with the server |
+| `docs/OS_LIMITS.md` | the operating system's limits under load, how each shows up in a result, and the steps the owner may take |
 | `src/alloc_count.rs`, `docs/COUNTERS.md` | test build only: counts heap allocations per request and guards them with budgets |
 | `src/sys.rs` | epoll, eventfd, signalfd, accept4 and limits: the only `unsafe` code, behind a safe interface |
 | `static/index.html` | the whole front end: one document, no framework, no web fonts |

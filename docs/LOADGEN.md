@@ -49,6 +49,16 @@ loadgen run ADDR --scenario NAME (--conns C | --rate R [--workers W])
 - `--scenario` is one request name from the table below, or `mix`.
 - Invalid combinations print the usage text to standard error and exit with status 2.
 
+```
+loadgen limits [--conns N] [--rate R]
+loadgen kernel
+```
+
+- `limits` prints the operating system's limits that a run depends on, one line each, and
+  exits with status 1 if any of them fails for `N` connections in flight (default 256) at `R`
+  requests per second (default 0, meaning not given). See "Operating-system limits" below.
+- `kernel` prints the kernel's TCP counters once, as absolute values.
+
 ## Requests
 
 | Name | Request line | Extra headers | Body |
@@ -255,7 +265,7 @@ Exactly one line on standard output, fields separated by one space, always all o
 order:
 
 ```
-run mode=open scenario=state-304 headers=browser conns=0 rate=5000 workers=256 warmup_s=3 duration_s=20.000 issued=115002 requests=100000 ok=100000 rps=5000.0 err_connect=0 err_timeout=0 err_reset=0 err_ports=0 err_malformed=0 err_length=0 err_status=0 err_other=0 req_bytes=439 resp_bytes=74 bytes_out=43900000 bytes_in=7400000 p50_us=95 p90_us=130 p99_us=240 p999_us=900 max_us=3100 mean_us=101 conn_p50_us=31 conn_p99_us=80 svc_p50_us=95 svc_p99_us=239 lag_p99_us=14 late=0 dropped=0
+run mode=open scenario=state-304 headers=browser conns=0 rate=5000 workers=256 warmup_s=3 duration_s=20.000 issued=115002 requests=100000 ok=100000 rps=5000.0 err_connect=0 err_timeout=0 err_reset=0 err_ports=0 err_malformed=0 err_length=0 err_status=0 err_other=0 req_bytes=439 resp_bytes=74 bytes_out=43900000 bytes_in=7400000 p50_us=95 p90_us=130 p99_us=240 p999_us=900 max_us=3100 mean_us=101 conn_p50_us=31 conn_p99_us=80 svc_p50_us=95 svc_p99_us=239 lag_p99_us=14 late=0 dropped=0 k_listen_overflows=0 k_listen_drops=0 k_reqq_drops=0 k_reqq_cookies=0 k_syn_retrans=0 k_retrans_segs=0 k_tw_overflow=0 k_abort_mem=0 k_attempt_fails=0 k_estab_resets=0 k_out_rsts=12 k_passive_opens=115002 k_conntrack=28232 os_limited=0
 ```
 
 (An illustration of the format, not a measurement.)
@@ -278,6 +288,9 @@ run mode=open scenario=state-304 headers=browser conns=0 rate=5000 workers=256 w
 | `lag_p99_us` | how late requests were started (open loop; 0 in closed loop) |
 | `late` | recorded requests started more than 1000 microseconds late |
 | `dropped` | scheduled requests never started (open loop) |
+| `k_*` | how much each kernel counter of `loadgen kernel` grew during the run (see below); `na` when it cannot be read |
+| `k_conntrack` | change of the number of tracked connections: a gauge, so it can be negative |
+| `os_limited` | 1 if any of `k_listen_overflows`, `k_listen_drops`, `k_reqq_drops`, `k_reqq_cookies`, `k_syn_retrans`, `k_abort_mem` or `err_ports` is above 0, otherwise 0. A result with `os_limited=1` describes the operating system, not the server |
 
 The exit status is 0 if `ok` is greater than zero, otherwise 1.
 
@@ -288,3 +301,73 @@ if the generator is the bottleneck, `lag_p99_us` and `late` grow while the serve
 result with `late` above 1 % of `requests` measures the generator, not the server**: raise
 `--workers` or give the generator more cores. In closed loop the same limit shows up as a server
 that never looks busy while the generator's threads use their cores fully.
+
+## Operating-system limits
+
+Every request opens a new TCP connection, so a load test also tests the kernel: its queues, its
+port range, its table of tracked connections. `docs/OS_LIMITS.md` explains each limit, how it
+shows up in a result, and what the owner may change by hand. The tool itself only reads; it never
+changes a setting. Everything is read from `/proc` as text (`src/bin/loadgen/limits.rs`); a value
+that cannot be read (not Linux, a restricted container) prints as `na` and fails nothing.
+
+### `loadgen limits`
+
+```
+limit nofile_soft=1048576 ok
+limit nofile_hard=1048576 ok
+limit port_range=32768-60999 ports=28232 ok
+limit somaxconn=4096 ok
+limit tcp_max_syn_backlog=1024 ok
+limit tcp_syncookies=1 note an overflowing SYN queue is hidden by cookies; watch k_reqq_cookies
+limit tcp_abort_on_overflow=0 ok
+limit tcp_tw_reuse=2 ok
+limit tcp_timestamps=1 ok
+limit tcp_max_tw_buckets=65536 ok
+limit tcp_max_orphans=65536 ok
+limit tcp_mem=180753,241006,361506 ok
+limit conntrack_max=262144 conntrack_count=3558 warn connection tracking is active: every connection costs a table entry for up to 120 s
+limits fail=0 warn=1
+```
+
+Each line is `limit <key>=<value> <verdict>`, optionally followed by a reason. Verdicts are `ok`,
+`note`, `warn` and `fail`; the exit status is 1 if any line says `fail`.
+
+| Key | Source | Verdict |
+|---|---|---|
+| `nofile_soft`, `nofile_hard` | the line `Max open files` of `/proc/self/limits` | `fail` if soft is below `N + 64` |
+| `port_range` | `/proc/sys/net/ipv4/ip_local_port_range` | `fail` if the number of ports is below `2 * N`; `warn` if below 20,000 |
+| `somaxconn` | `/proc/sys/net/core/somaxconn` | `warn` if below 1024 |
+| `tcp_max_syn_backlog` | `/proc/sys/net/ipv4/` | `warn` if below 1024 |
+| `tcp_syncookies` | same folder | `note` when 1 |
+| `tcp_abort_on_overflow` | same folder | `warn` when 1 (overflow turns into resets instead of delays) |
+| `tcp_tw_reuse`, `tcp_timestamps` | same folder | `ok`; informative |
+| `tcp_max_tw_buckets` | same folder | `note` if `R * 60` and the port count are both greater than the value: expect `k_tw_overflow`, which is harmless |
+| `tcp_max_orphans` | same folder | `warn` if below `N` |
+| `tcp_mem` | same folder | `ok`; informative (pages) |
+| `conntrack_max`, `conntrack_count` | `/proc/sys/net/netfilter/nf_conntrack_max`, `nf_conntrack_count` | absent: no line. Present: `warn`; `fail` if `max` is below the number of ports |
+
+### `loadgen kernel` and the `k_` fields
+
+```
+kernel listen_overflows=0 listen_drops=0 reqq_drops=0 reqq_cookies=0 syn_retrans=28134 retrans_segs=356559 tw_overflow=0 abort_mem=0 attempt_fails=81944 estab_resets=324808 out_rsts=555701 passive_opens=4313900 active_opens=4878003 tw_now=1 orphans_now=0 conntrack=3558
+```
+
+| Key | File | Field |
+|---|---|---|
+| `listen_overflows`, `listen_drops` | `/proc/net/netstat`, table `TcpExt` | `ListenOverflows`, `ListenDrops` |
+| `reqq_drops`, `reqq_cookies` | same | `TCPReqQFullDrop`, `TCPReqQFullDoCookies` |
+| `syn_retrans` | same | `TCPSynRetrans` |
+| `tw_overflow` | same | `TCPTimeWaitOverflow` |
+| `abort_mem` | same | `TCPAbortOnMemory` |
+| `retrans_segs`, `attempt_fails`, `estab_resets`, `out_rsts`, `passive_opens`, `active_opens` | `/proc/net/snmp`, table `Tcp` | `RetransSegs`, `AttemptFails`, `EstabResets`, `OutRsts`, `PassiveOpens`, `ActiveOpens` |
+| `tw_now`, `orphans_now` | `/proc/net/sockstat`, line `TCP:` | the numbers after `tw` and `orphan` |
+| `conntrack` | `/proc/sys/net/netfilter/nf_conntrack_count` | whole file, or `na` |
+
+`run` reads these counters just before it starts its worker threads and just after the last one
+has stopped, and appends the differences to its result line as `k_*` fields, followed by
+`os_limited`. A counter that went backwards (reset or wrapped) reports 0. Values are 64-bit.
+
+The counters belong to the whole machine (strictly, the network namespace), so traffic from other
+programs is included. That is acceptable for a flag whose healthy value is zero. When the
+generator and the server are on different machines, the `k_` fields describe the generator's side
+only; take `loadgen kernel` readings on the server before and after as well, and subtract.
