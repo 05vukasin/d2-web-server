@@ -11,6 +11,9 @@ exits with 0 only if all of them pass. Standard library only. The timing bounds 
 purpose (a second where the loop needs milliseconds): they separate "answered at once" from
 "waited for a worker", which took 2.6 s with the thread pool, and they hold on a busy laptop.
 
+Every section runs twice: with one event loop (LOOPS=1) and with four (LOOPS=4, #31). A last
+section proves that four loops share the work: every one of them accepts connections.
+
 With IO=threads the checks are skipped: they describe the event loop, and the pool fails the
 first of them by design (that is why the loop exists).
 """
@@ -31,7 +34,9 @@ from pathlib import Path
 import e2e
 from e2e import ANA, ROOT, Server, check
 
-THREADS = "3"       # the loop and the two helpers of src/helpers.rs
+LOOP_COUNTS = ("1", "4")  # every section runs once with each, as LOOPS of the server
+LOOPS = "1"         # the pass running now (set by main)
+THREADS = "3"       # LOOPS + 2: the loops and the two helpers of src/helpers.rs (set by main)
 
 GENEROUS = 1.0      # seconds: "at once", for a loop that answers in about a millisecond
 # Seconds a read may take while 30 registrations run. The issue asked for 0.1 s; this file's 31
@@ -125,21 +130,26 @@ def main():
     if n_silent != SILENT:
         print(f"note: the open file limit is {hard}, so {n_silent} silent connections instead of {SILENT}")
 
-    data = Path(tempfile.mkdtemp(prefix="marathon-conns-"))
-    shutil.copy(ROOT / "data" / "citizens.csv", data / "citizens.csv")
-    srv = Server(binary, data)
-    srv.start()
-    pid = srv.proc.pid
-    try:
-        section_silent(srv, pid, n_silent)
-        section_helpers(srv, pid)
-        section_deadlines(srv, pid)
-        section_pieces_and_limits(srv, pid)
-    finally:
-        srv.stop()
-        shutil.rmtree(data, ignore_errors=True)
-    section_full_table(binary)
-    section_shutdown(binary)
+    global LOOPS, THREADS
+    for loops in LOOP_COUNTS:
+        LOOPS, THREADS = loops, str(int(loops) + 2)
+        print(f"== LOOPS={LOOPS}")
+        data = Path(tempfile.mkdtemp(prefix="marathon-conns-"))
+        shutil.copy(ROOT / "data" / "citizens.csv", data / "citizens.csv")
+        srv = Server(binary, data)
+        srv.start({"LOOPS": LOOPS})
+        pid = srv.proc.pid
+        try:
+            section_silent(srv, pid, n_silent)
+            section_helpers(srv, pid)
+            section_deadlines(srv, pid)
+            section_pieces_and_limits(srv, pid)
+        finally:
+            srv.stop()
+            shutil.rmtree(data, ignore_errors=True)
+        section_full_table(binary)
+        section_shutdown(binary)
+    section_share(binary)
 
     print()
     if e2e.failures:
@@ -150,7 +160,8 @@ def main():
 
 def section_silent(srv, pid, n_silent):
     print("silent connections")
-    check("the server runs three threads", proc_status(pid).get("Threads") == THREADS, proc_status(pid).get("Threads"))
+    check(f"the server runs {THREADS} threads ({LOOPS} loops and two helpers)", proc_status(pid).get("Threads") == THREADS,
+          proc_status(pid).get("Threads"))
     base_fds = fds(pid)
 
     # The thread pool has 16 workers: 32 silent connections held all of them and the next
@@ -181,7 +192,7 @@ def section_silent(srv, pid, n_silent):
     growth = rss_after - rss_before
     check(f"{n_silent} silent connections cost under 2 MB of the server's memory (VmRSS +{growth} kB)",
           growth < 2048, growth)
-    check("the server still runs three threads", proc_status(pid).get("Threads") == THREADS, proc_status(pid).get("Threads"))
+    check(f"the server still runs {THREADS} threads", proc_status(pid).get("Threads") == THREADS, proc_status(pid).get("Threads"))
     [c.close() for c in held]
     check("closed connections give their descriptors back", wait_for_fds(pid, base_fds, 3), (fds(pid), base_fds))
 
@@ -363,36 +374,48 @@ def section_pieces_and_limits(srv, pid):
 
 
 def section_full_table(binary):
-    """A second server with a table of 200: 300 silent connections push out the first 100."""
+    """A second server with a table of 200: 300 silent connections push out the first 100.
+    MAX_CONNS is the limit of all loops together. Each loop can only close a connection of its
+    own, so with several loops the 100 closed are the oldest of the loop each newcomer landed on,
+    not necessarily the first 100: then the check counts them over all 300."""
     print("full table")
     data = Path(tempfile.mkdtemp(prefix="marathon-conns-full-"))
     shutil.copy(ROOT / "data" / "citizens.csv", data / "citizens.csv")
     srv = Server(binary, data)
-    srv.start({"MAX_CONNS": "200"})
+    srv.start({"MAX_CONNS": "200", "LOOPS": LOOPS})
     held = []
     try:
         # `start` itself connected once; that connection is closed already.
         held = silent(srv.port, 300)
         time.sleep(0.3)
+        one_loop = LOOPS == "1"
+        first, rest = (held[:100], held[100:]) if one_loop else ([], held)
         closed = 0
-        for s in held[:100]:
+        for s in first:
             s.settimeout(3)
             try:
                 closed += s.recv(1) == b""
             except OSError:
                 closed += 1  # a reset is a close too
         still_open = 0
-        for s in held[100:]:
+        for s in rest:
             s.setblocking(False)
             try:
-                still_open += s.recv(1) != b""
+                if s.recv(1) != b"":
+                    still_open += 1
+                else:
+                    closed += 0 if one_loop else 1
             except BlockingIOError:
                 still_open += 1  # nothing to read and not closed: still open
             except OSError:
-                pass
+                closed += 0 if one_loop else 1
         status, waited = timed_get(srv)
-        check(f"a full table closes the oldest silent connections ({closed} of the first 100 closed, "
-              f"{still_open} of the other 200 open)", closed == 100 and still_open == 200, (closed, still_open))
+        if one_loop:
+            check(f"a full table closes the oldest silent connections ({closed} of the first 100 closed, "
+                  f"{still_open} of the other 200 open)", closed == 100 and still_open == 200, (closed, still_open))
+        else:
+            check(f"a full table holds 200 connections in all loops together ({closed} of 300 closed, "
+                  f"{still_open} open)", closed == 100 and still_open == 200, (closed, still_open))
         check(f"with a full table a real request is answered at once ({waited:.3f} s)",
               status == 200 and waited < GENEROUS, (status, waited))
     finally:
@@ -405,7 +428,7 @@ class Stopping:
     """A server of its own on a fresh data folder (or on `data`, to start again on the same one),
     for one shutdown check. Its output goes to a log file of its own, outside the data folder."""
 
-    def __init__(self, binary, data=None):
+    def __init__(self, binary, data=None, loops=None):
         self.data = data or Path(tempfile.mkdtemp(prefix="marathon-conns-stop-"))
         if data is None:
             shutil.copy(ROOT / "data" / "citizens.csv", self.data / "citizens.csv")
@@ -413,7 +436,7 @@ class Stopping:
         os.close(handle)
         self.log = Path(name)
         self.srv = Server(binary, self.data)
-        self.srv.start(log=self.log)
+        self.srv.start({"LOOPS": loops or LOOPS}, log=self.log)
         self.signalled = None
 
     def signal(self, which=signal.SIGTERM):
@@ -592,6 +615,65 @@ def section_shutdown(binary):
     finally:
         if again:
             again.close(remove=False)
+        run.close()
+
+
+def section_share(binary):
+    """Four loops share the work and lose nothing (#31). The server is stopped (SIGSTOP) while
+    1,000 clients connect and send a request: the kernel completes every handshake and queues
+    the connections, and since no loop is waiting in `epoll_wait`, EPOLLEXCLUSIVE has nobody to
+    pick, so the listener is marked ready in all four epoll instances. After SIGCONT all four
+    loops run at once against a queue far longer than one round of accepts (64), so every loop
+    accepts some: a count, not a timing. Then 8 client threads send 2,000 more requests while it
+    runs. Every request must get its 200, and the `loop <i>: <n> connections` lines printed at
+    shutdown must add up to at least every connection made."""
+    print("== four loops share the work")
+    run = Stopping(binary, loops="4")
+    burst, threads_requests, clients = 1000, 2000, 8
+    try:
+        threads = proc_status(run.srv.proc.pid).get("Threads")
+        check("with LOOPS=4 the server runs 6 threads", threads == "6", threads)
+        request = b"GET /api/state HTTP/1.1\r\nHost: x\r\n\r\n"
+        run.srv.proc.send_signal(signal.SIGSTOP)
+        held = []
+        try:
+            for _ in range(burst):
+                s = socket.create_connection(("127.0.0.1", run.srv.port), timeout=10)
+                s.sendall(request)
+                held.append(s)
+        finally:
+            run.srv.proc.send_signal(signal.SIGCONT)
+        answers = [whole_answer(s) for s in held]
+        [s.close() for s in held]
+        burst_ok = sum(1 for status, whole in answers if status.startswith(b"HTTP/1.1 200") and whole)
+
+        statuses = []
+        def client(n):
+            for _ in range(n):
+                try:
+                    statuses.append(run.srv.request("GET", "/api/state")[0])
+                except OSError as e:
+                    statuses.append(repr(e))
+        workers = [threading.Thread(target=client, args=(threads_requests // clients,)) for _ in range(clients)]
+        [t.start() for t in workers]
+        [t.join() for t in workers]
+        threads_ok = statuses.count(200)
+
+        run.signal()
+        code, _ = run.exit(GRACE + 3)
+        counts = {}
+        for line in run.output().splitlines():
+            words = line.split()
+            if len(words) == 4 and words[0] == "loop" and words[1].endswith(":") and words[3] == "connections":
+                counts[int(words[1][:-1])] = int(words[2])
+        total = sum(counts.values())
+        made = burst + threads_requests
+        check(f"four loops share the work and lose nothing ({burst_ok} of {burst} and {threads_ok} of "
+              f"{threads_requests} answered, connections per loop {[counts.get(i) for i in range(4)]}, sum {total})",
+              code == 0 and burst_ok == burst and threads_ok == threads_requests and sorted(counts) == [0, 1, 2, 3]
+              and total >= made and all(n > 0 for n in counts.values()),
+              (code, burst_ok, threads_ok, counts, run.output()[-500:]))
+    finally:
         run.close()
 
 

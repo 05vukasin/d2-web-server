@@ -48,20 +48,25 @@ through that proxy, or a visitor connecting from the proxy's address could choos
 The server prints which mode is active; a value that is not one IP address stops it with exit
 code 2. The address is what the rate limits will count by (`src/client.rs`).
 
-`IO` chooses how connections are served. Unset (or `loop`), one thread serves all of them with
-epoll and hands what may wait (a registration's fsync, a log-in's password hash) to two helper
-threads ([docs/EVENT_LOOP.md](docs/EVENT_LOOP.md)); `IO=threads` runs the earlier pool of 16 worker
+`IO` chooses how connections are served. Unset (or `loop`), event loops serve them with epoll and
+hand what may wait (a registration's fsync, a log-in's password hash) to two helper threads
+([docs/EVENT_LOOP.md](docs/EVENT_LOOP.md)); `IO=threads` runs the earlier pool of 16 worker
 threads. Both are kept until a measured comparison decides which one stays (#32); the tests pass
-`IO` on (`IO=threads ./scripts/dev.sh e2e`). `MAX_CONNS` (default 16,384) is the most connections
-the event loop holds at once: it raises its descriptor limit to `MAX_CONNS` + 64 if the hard limit
-allows, or holds fewer, and prints `Connections: at most <n> at a time (descriptor limit <m>)`. When
-the table is full, a new connection closes the oldest one that has not yet sent a whole request.
-Any other value of either stops the server with exit code 2.
+`IO` on (`IO=threads ./scripts/dev.sh e2e`). `LOOPS` is the number of event loops, each a thread
+with its own connections, all sharing one listening socket; the default is one per core the process
+may use (1 on the one-core reference machine), and a measurement sets it (`LOOPS=4`); the server
+prints `Event loops: <n> (LOOPS)` and runs `LOOPS` + 2 threads. The footprint and counter scripts
+use `LOOPS=1` unless it is set, so their numbers do not depend on the machine. `MAX_CONNS` (default
+16,384) is the most connections all loops hold at once: the server raises its descriptor limit to
+`MAX_CONNS` + 64 + 2 per loop if the hard limit allows, or holds fewer, and prints
+`Connections: at most <n> at a time (descriptor limit <m>)`. When every place is taken, a new
+connection closes the oldest connection of its loop that has not yet sent a whole request.
+Any other value of these stops the server with exit code 2.
 
 SIGTERM or SIGINT (Ctrl+C) stops the event loop in order: it closes the listening socket (new
 clients are refused at once) and every connection that has sent nothing, lets the requests under way
-finish for at most 2 s, prints `Shutting down: <n> requests were in flight, <m> finished` and exits
-with status 0; a second signal cuts the 2 s short ([docs/EVENT_LOOP.md](docs/EVENT_LOOP.md),
+finish for at most 2 s, prints `loop <i>: <n> connections` for each loop and
+`Shutting down: <n> requests were in flight, <m> finished`, and exits with status 0; a second signal cuts the 2 s short ([docs/EVENT_LOOP.md](docs/EVENT_LOOP.md),
 "Shutdown"). `IO=threads` still dies on the signal at once.
 
 Every pull request is checked by GitHub Actions with the same `./scripts/dev.sh check`, plus a
@@ -125,7 +130,7 @@ python3 test/fill.py empty    # cancel what the script registered
 | Path | What it is |
 |---|---|
 | `src/main.rs` | start-up: load data, listen, then the event loop or (`IO=threads`) the pool |
-| `src/event_loop.rs`, [docs/EVENT_LOOP.md](docs/EVENT_LOOP.md) | the default: one thread serves every connection with epoll, a state per connection, absolute deadlines |
+| `src/event_loop.rs`, [docs/EVENT_LOOP.md](docs/EVENT_LOOP.md) | the default: each of `LOOPS` threads serves its connections with epoll, a state per connection, absolute deadlines; all share one listening socket |
 | `src/helpers.rs` | two helper threads for the event loop: registrations, log-ins and every other request that may wait for the disk, a password hash or a lock |
 | `src/pool.rs` | fixed thread pool (`IO=threads`) |
 | `src/conns.rs` | connection table: slots with generations, deadline queue |

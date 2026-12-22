@@ -56,7 +56,7 @@ class Server:
         self.proc = None
 
     def env(self, extra_env=None):
-        io = {"IO": os.environ["IO"]} if "IO" in os.environ else {}
+        io = {k: os.environ[k] for k in ("IO", "LOOPS") if k in os.environ}  # LOOPS=1 python3 test/e2e.py ...
         return {"ADDR": f"127.0.0.1:{self.port}", "DATA": str(self.data), "PATH": "/usr/bin:/bin", **io, **(extra_env or {})}
 
     def start(self, extra_env=None, preexec_fn=None, log=None):

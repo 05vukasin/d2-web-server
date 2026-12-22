@@ -1,4 +1,4 @@
-//! The readiness loop: one thread serves every connection (docs/EVENT_LOOP.md).
+//! The readiness loop: one thread serves many connections (docs/EVENT_LOOP.md).
 //!
 //! The thread pool (`IO=threads`, src/pool.rs) parks one thread inside `read` per connection, so
 //! 16 clients that connect and say nothing hold all 16 workers. Here one thread sleeps in
@@ -35,15 +35,23 @@
 //! prepared or merely chosen.
 //!
 //! SIGINT and SIGTERM arrive through a descriptor too (`sys::Signals`, a signalfd), in the same
-//! `epoll_wait` as the sockets. The loop then shuts down in order (`on_signal`): it stops
+//! `epoll_wait` as the sockets. The loop then shuts down in order (`begin_shutdown`): it stops
 //! accepting, closes the connections that have asked for nothing, gives the requests already
 //! under way at most GRACE_SECS to finish, and returns; `main` waits for the helpers and exits 0.
+//!
+//! Several loops (#31, `LOOPS`): each runs this same code on a thread of its own, with its own
+//! epoll instance, connection table, deadline queue, buffers and mailbox. They share the one
+//! listening socket (registered in every epoll instance with EPOLLEXCLUSIVE, so a new connection
+//! wakes one loop, not all), `App`, the helpers, and `Loops` below: the mailboxes, a count of the
+//! open connections of all loops together, and the number of signals seen. A connection stays on
+//! the loop that accepted it until it is closed.
 
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::os::fd::AsFd;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::conns::{Conns, Output, State};
@@ -76,45 +84,102 @@ pub const GRACE_SECS: u64 = 2;
 const OUT_KEEP: usize = 16 * 1024;
 const OUT_START: usize = 4 * 1024;
 
-/// Serves `listener`, handing the requests that can wait to `helpers`, until SIGINT or SIGTERM
-/// arrives on `signals` and the shutdown is over (`on_signal`); then returns Ok, and every
-/// connection still open is closed on the way out. An error means `epoll` itself failed, a bug.
-/// Several loops (#31) can share one `Helpers`: each makes its own mailbox, and every job names
-/// the mailbox it must be answered in.
-pub fn run(
-    listener: TcpListener,
-    app: Arc<App>,
+/// What every loop shares with the others, besides `App` and the helpers. Made once by `main`.
+pub struct Loops {
+    /// Every loop's mailbox, by loop number. Loop `i` registers `mailboxes[i]` in its own epoll;
+    /// loop 0 wakes the others through theirs when a signal arrives, and they wake loop 0 through
+    /// its own when their part of the shutdown is over.
+    mailboxes: Vec<Arc<Mailbox>>,
+    /// MAX_CONNS: the most connections open at once, in all loops together.
     max_conns: usize,
+    /// How many places of `max_conns` the loops hold now (`take_place`). Never below the number
+    /// of connections really open, so the total can never exceed `max_conns`.
+    open: AtomicUsize,
+    /// How many signals loop 0 has read: 0 while serving, 1 during the shutdown, 2 means "now".
+    signals: AtomicU32,
+    /// How many of loops 1 to n-1 have finished their part of the shutdown.
+    over: AtomicUsize,
+}
+
+impl Loops {
+    /// The shared part of `count` loops, with a mailbox for each.
+    pub fn new(count: usize, max_conns: usize) -> io::Result<Loops> {
+        let mut mailboxes = Vec::with_capacity(count);
+        for _ in 0..count {
+            mailboxes.push(Arc::new(Mailbox::new()?));
+        }
+        Ok(Loops { mailboxes, max_conns, open: AtomicUsize::new(0), signals: AtomicU32::new(0), over: AtomicUsize::new(0) })
+    }
+
+    pub fn count(&self) -> usize {
+        self.mailboxes.len()
+    }
+}
+
+/// What one loop tells `main` once it has stopped.
+pub struct Summary {
+    /// Connections this loop accepted in its whole life (`loop <i>: <n> connections`).
+    pub accepted: u64,
+    /// Connections it was still serving when the shutdown began.
+    pub in_flight: usize,
+    /// Of those, how many ended during the grace period: answered, or closed by their client.
+    pub finished: usize,
+}
+
+/// Loop number `index` of `shared.count()`: serves `listener`, handing the requests that can wait
+/// to `helpers`, until the shutdown is over (`begin_shutdown`, `finished`). Only loop 0 gets
+/// `signals`: it reads SIGINT and SIGTERM and tells the others. Returns what the loop counted;
+/// every connection still open is closed by then. An error means `epoll` itself failed, a bug.
+/// All loops share one `Helpers`: every job names the mailbox of the loop it came from.
+pub fn run(
+    index: usize,
+    listener: Arc<TcpListener>,
+    app: Arc<App>,
     helpers: Arc<Helpers>,
-    signals: sys::Signals,
-) -> io::Result<()> {
-    // `accept` must answer "nobody is waiting" instead of waiting itself.
+    shared: Arc<Loops>,
+    signals: Option<sys::Signals>,
+) -> io::Result<Summary> {
+    // `accept` must answer "nobody is waiting" instead of waiting itself. The flag belongs to the
+    // socket, so every loop setting it again changes nothing; it is here so `run` needs no
+    // promise from its caller.
     listener.set_nonblocking(true)?;
-    let mut server = Loop::new(listener, signals, app, max_conns, helpers)?;
-    while !server.done() {
+    let mut server = Loop::new(index, listener, signals, app, helpers, shared)?;
+    while !server.finished() {
         server.turn()?;
     }
-    // "Finished" counts every request that ended during the grace period: answered, or closed by
-    // its own client. The rest are closed now, when `server` is dropped.
-    let left = server.conns.len();
-    println!("Shutting down: {} requests were in flight, {} finished", server.in_flight, server.in_flight - left);
-    Ok(())
+    let left = server.left.unwrap_or(0); // set by `finished`
+    Ok(Summary { accepted: server.accepted, in_flight: server.in_flight, finished: server.in_flight - left })
 }
 
 /// Everything the loop owns. Every buffer is made once, here; serving a prepared answer
 /// allocates nothing (`a_prepared_answer_on_the_loop_allocates_nothing` below).
 struct Loop {
+    /// This loop's number: 0 runs on the main thread and reads the signals.
+    index: usize,
     epoll: sys::Epoll,
-    /// None from the moment a signal arrived: dropping it closed the listening socket, so the
-    /// kernel refuses every new connection at once.
-    listener: Option<TcpListener>,
-    /// SIGINT and SIGTERM, as a readable descriptor (src/sys.rs).
-    signals: sys::Signals,
-    /// Set by the first signal: when the grace period ends, as time since `start`. A second
+    /// This loop's own clone of the one listening socket. None from the moment the shutdown
+    /// began: it was removed from epoll and dropped, and when the last loop has dropped its
+    /// clone the socket is closed, so the kernel refuses every new connection at once. Holding a
+    /// clone until then also means the descriptor number can never be reused under this loop.
+    listener: Option<Arc<TcpListener>>,
+    /// SIGINT and SIGTERM, as a readable descriptor (src/sys.rs). Loop 0 only.
+    signals: Option<sys::Signals>,
+    /// What all loops share: mailboxes, the connection count, the signals seen.
+    shared: Arc<Loops>,
+    /// How many signals this loop has acted on (`follow_stop`).
+    signals_seen: u32,
+    /// Set when the shutdown began: when the grace period ends, as time since `start`. A second
     /// signal sets it to now, which ends the loop at once.
     stop_at: Option<Duration>,
-    /// How many connections were still being served when the first signal arrived.
+    /// How many connections were still being served when the shutdown began.
     in_flight: usize,
+    /// Set when this loop's part of the shutdown is over: how many connections were still open
+    /// then (they were closed at that moment).
+    left: Option<usize>,
+    /// Connections accepted since start, printed at shutdown: proof that every loop gets work.
+    accepted: u64,
+    /// How many places of `shared.open` this loop holds (`take_place`, `release_places`).
+    counted: usize,
     conns: Conns,
     app: Arc<App>,
     /// The loop's own pointer to the current prepared responses (src/prepared.rs).
@@ -147,24 +212,44 @@ struct Loop {
 
 impl Loop {
     fn new(
-        listener: TcpListener,
-        signals: sys::Signals,
+        index: usize,
+        listener: Arc<TcpListener>,
+        signals: Option<sys::Signals>,
         app: Arc<App>,
-        max_conns: usize,
         helpers: Arc<Helpers>,
+        shared: Arc<Loops>,
     ) -> io::Result<Loop> {
         let epoll = sys::Epoll::new()?;
-        let mailbox = Arc::new(Mailbox::new()?);
-        epoll.add(listener.as_fd(), sys::READABLE, TOKEN_LISTENER)?;
+        let mailbox = Arc::clone(&shared.mailboxes[index]);
+        if shared.count() > 1 {
+            // Every loop waits on the same socket. EPOLLEXCLUSIVE asks the kernel to wake only
+            // one of the epoll instances that have a thread waiting in them for each new
+            // connection, instead of all of them ("thundering herd", docs/EVENT_LOOP.md). The
+            // kernel refuses to modify such an entry, and this code never does; it is only removed.
+            epoll.add_shared(listener.as_fd(), TOKEN_LISTENER)?;
+        } else {
+            // One loop has nobody to share with: the plain entry needs no kernel support.
+            epoll.add(listener.as_fd(), sys::READABLE, TOKEN_LISTENER)?;
+        }
         epoll.add(mailbox.waker().as_fd(), sys::READABLE, TOKEN_WAKER)?;
-        epoll.add(signals.as_fd(), sys::READABLE, TOKEN_SIGNAL)?;
+        if let Some(signals) = &signals {
+            epoll.add(signals.as_fd(), sys::READABLE, TOKEN_SIGNAL)?;
+        }
         Ok(Loop {
+            index,
             epoll,
             listener: Some(listener),
             signals,
+            signals_seen: 0,
             stop_at: None,
             in_flight: 0,
-            conns: Conns::new(max_conns),
+            left: None,
+            accepted: 0,
+            counted: 0,
+            // As large as the whole limit: `take_place` keeps the total of all loops under it,
+            // and a table only grows when connections really arrive.
+            conns: Conns::new(shared.max_conns),
+            shared,
             reader: Reader::new(&app.published),
             app,
             scratch: vec![0u8; request::REQUEST_BUFFER].into_boxed_slice(),
@@ -189,6 +274,9 @@ impl Loop {
         let timeout = self.timeout_ms();
         let ready = self.epoll.wait(timeout)?;
         self.now = self.start.elapsed().as_secs() as u32;
+        // Loop 0 may have read a signal and woken this loop through its mailbox. Checked before
+        // the events, so that a loop told to stop does not accept in this round.
+        self.follow_stop();
         for i in 0..ready {
             let event = self.epoll.event(i);
             if event.token == TOKEN_LISTENER {
@@ -207,6 +295,7 @@ impl Loop {
         while let Some(conn) = self.conns.pop_expired(self.now) {
             drop(conn);
         }
+        self.release_places();
         self.report();
         Ok(())
     }
@@ -217,7 +306,10 @@ impl Loop {
     /// only the end of the grace period bounds the wait.)
     fn timeout_ms(&self) -> i32 {
         let deadline = self.conns.next_deadline().map(|seconds| Duration::from_secs(seconds as u64));
-        let due = match (deadline, self.stop_at) {
+        // The end of the grace period matters only while there is a connection to cut off. Loop
+        // 0, waiting for the other loops after its own part is over, then sleeps until woken.
+        let stop_at = if self.conns.len() > 0 { self.stop_at } else { None };
+        let due = match (deadline, stop_at) {
             (Some(deadline), Some(stop_at)) => deadline.min(stop_at),
             (Some(deadline), None) => deadline,
             (None, Some(stop_at)) => stop_at,
@@ -229,42 +321,84 @@ impl Loop {
         left.as_millis() as i32 + 1
     }
 
-    /// Whether the loop is over: a signal arrived, and either every connection is finished or the
-    /// grace period has run out (a second signal ends it at once).
-    fn done(&self) -> bool {
-        match self.stop_at {
-            None => false,
-            Some(stop_at) => self.conns.len() == 0 || self.start.elapsed() >= stop_at,
+    /// Whether `run` may return. A loop's own part is over when the shutdown has begun and either
+    /// every connection is finished or the grace period has run out (a second signal ends it at
+    /// once); whatever is still open is closed then. Loops 1 to n-1 then return and tell loop 0.
+    /// Loop 0 returns only when all of them have: it holds the signalfd, and a second signal must
+    /// still reach a loop that is waiting for a slow client.
+    fn finished(&mut self) -> bool {
+        if self.left.is_none() {
+            let over = match self.stop_at {
+                None => false,
+                Some(stop_at) => self.conns.len() == 0 || self.start.elapsed() >= stop_at,
+            };
+            if !over {
+                return false;
+            }
+            self.left = Some(self.conns.len());
+            for token in self.conns.tokens() {
+                self.conns.remove(token); // closes the socket
+            }
+            if self.index != 0 {
+                self.shared.over.fetch_add(1, Ordering::Release);
+                self.shared.mailboxes[0].waker().wake();
+            }
         }
+        self.index != 0 || self.shared.over.load(Ordering::Acquire) == self.shared.count() - 1
     }
 
-    /// The signalfd is readable: SIGINT or SIGTERM arrived. Reading the records (`drain`) makes
-    /// it unreadable again, so level-triggered epoll does not report it for ever.
-    ///
-    /// The first signal starts the shutdown, in the order a network service should take it:
-    /// refuse new work, finish the work already accepted within a bound, then stop.
-    /// 1. The listening socket is closed. The kernel now refuses every new connection at once
-    ///    (and resets those still in its queue that were never accepted), so a client learns
-    ///    straight away to try again instead of waiting for an answer that will not come.
+    /// Loop 0's signalfd is readable: SIGINT or SIGTERM arrived. Reading the records (`drain`)
+    /// makes it unreadable again, so level-triggered epoll does not report it for ever. The
+    /// signal is counted where every loop can see it, and every other loop is woken through its
+    /// mailbox to look (`follow_stop`), as this one does at once.
+    fn on_signal(&mut self) {
+        let Some(signals) = &self.signals else { return };
+        if !signals.drain() {
+            return; // nothing was there (cannot happen with level triggering, but costs nothing)
+        }
+        // Release: a loop that sees the new count also sees everything this loop did before.
+        self.shared.signals.fetch_add(1, Ordering::Release);
+        for (index, mailbox) in self.shared.mailboxes.iter().enumerate() {
+            if index != self.index {
+                mailbox.waker().wake();
+            }
+        }
+        self.follow_stop();
+    }
+
+    /// Acts on the signals loop 0 has counted and this loop has not acted on yet: the first one
+    /// begins the shutdown, a second one ends the grace period at once. One atomic load per
+    /// round while serving.
+    fn follow_stop(&mut self) {
+        let seen = self.shared.signals.load(Ordering::Acquire);
+        if seen == self.signals_seen {
+            return;
+        }
+        if self.signals_seen == 0 {
+            self.begin_shutdown();
+        }
+        if seen >= 2 {
+            self.stop_at = Some(self.start.elapsed());
+        }
+        self.signals_seen = seen;
+    }
+
+    /// The shutdown, in the order a network service should take it: refuse new work, finish the
+    /// work already accepted within a bound, then stop.
+    /// 1. This loop stops watching the listening socket and drops its clone. When every loop has
+    ///    done so the socket is closed, and the kernel refuses every new connection at once (and
+    ///    resets those still in its queue that were never accepted), so a client learns straight
+    ///    away to try again instead of waiting for an answer that will not come.
     /// 2. Every connection that has sent nothing is closed: nobody is waiting for an answer
     ///    there. Each gets one last read first, for a request that arrived in this very round.
     /// 3. Everything else (a request partly received, one with a helper thread, an answer being
-    ///    written or drained) carries on as usual, for at most GRACE_SECS (`done`).
-    ///
-    /// A second signal means "now": the grace period ends at once.
-    fn on_signal(&mut self) {
-        if !self.signals.drain() {
-            return; // nothing was there (cannot happen with level triggering, but costs nothing)
-        }
-        if self.stop_at.is_some() {
-            self.stop_at = Some(self.start.elapsed());
-            return;
-        }
+    ///    written or drained) carries on as usual, for at most GRACE_SECS (`finished`).
+    fn begin_shutdown(&mut self) {
         if let Some(listener) = self.listener.take() {
-            // Removing it first is tidy, not needed: closing the only descriptor of a socket
-            // also removes it from epoll.
+            // Removed first, then dropped: an EPOLLEXCLUSIVE entry can only be removed, and while
+            // other loops still hold clones, dropping ours alone would not remove it.
             let _ = self.epoll.remove(listener.as_fd());
-            drop(listener); // closes the listening socket
+            drop(listener); // the last clone of all loops closes the listening socket
         }
         for token in self.conns.tokens() {
             if !self.silent(token) {
@@ -293,9 +427,10 @@ impl Loop {
         self.now + DEADLINE_SECS + 1
     }
 
-    /// Takes up to ACCEPT_BATCH waiting connections and tries to serve each at once. Once a signal
-    /// has closed the listener there is nothing to accept (an event for it from the same round is
-    /// ignored).
+    /// Takes up to ACCEPT_BATCH waiting connections and tries to serve each at once. Once the
+    /// shutdown has dropped this loop's listener there is nothing to accept (an event for it from
+    /// the same round is ignored). With several loops another loop may have taken the connection
+    /// that woke this one: then the first `accept` says nobody is waiting, and that is all.
     fn accept_some(&mut self) {
         for _ in 0..ACCEPT_BATCH {
             let Some(listener) = &self.listener else { return };
@@ -320,10 +455,11 @@ impl Loop {
 
     /// A new connection: into the table, then served as far as it can go right now.
     fn admit(&mut self, stream: TcpStream, peer: IpAddr) {
-        // A full table makes room by closing the oldest connection that has not yet sent a whole
-        // request: whoever holds a slot without asking for anything loses it first. If every
-        // connection is already being answered, the new one is closed at once (dropped here).
-        if self.conns.is_full() && self.conns.evict_oldest_reading().is_none() {
+        self.accepted += 1;
+        // With every place taken, room is made by closing the oldest connection of this loop that
+        // has not yet sent a whole request. If there is none, the new one is closed at once
+        // (dropped here).
+        if !self.take_place() {
             self.refused += 1;
             return;
         }
@@ -337,6 +473,41 @@ impl Loop {
         let added = self.epoll.add(conn.stream.as_fd(), interest(state), token).is_ok();
         if !added {
             self.conns.remove(token);
+        }
+    }
+
+    /// Reserves one of the MAX_CONNS places that all loops share, for a connection about to be
+    /// inserted. When every place is taken (by any loop), the oldest connection of this loop that
+    /// has not yet sent a whole request is closed and its place used: whoever holds a slot without
+    /// asking for anything loses it first. A loop touches only its own table, so with several
+    /// loops "oldest" means the oldest of this loop. False when this loop has no such connection:
+    /// the new one must be refused.
+    ///
+    /// The count is reserved before it is checked (`fetch_add`), so two loops that take the last
+    /// place at the same moment cannot both get it. Relaxed is enough: the number guards nothing
+    /// but itself.
+    fn take_place(&mut self) -> bool {
+        self.release_places();
+        let before = self.shared.open.fetch_add(1, Ordering::Relaxed);
+        self.counted += 1;
+        if before < self.shared.max_conns {
+            return true;
+        }
+        let evicted = self.conns.evict_oldest_reading().is_some();
+        // One place too many is held either way: the evicted connection's, or the one just taken.
+        self.shared.open.fetch_sub(1, Ordering::Relaxed);
+        self.counted -= 1;
+        evicted
+    }
+
+    /// Gives back the places of the connections this loop has closed since it last looked. Called
+    /// before every reservation and once per round, so the shared count is never below the
+    /// connections really open and is above it only by those closed in the current round.
+    fn release_places(&mut self) {
+        let open = self.conns.len();
+        if self.counted > open {
+            self.shared.open.fetch_sub(self.counted - open, Ordering::Relaxed);
+            self.counted = open;
         }
     }
 
@@ -760,12 +931,13 @@ mod tests {
         // No request of this test reaches a helper; one is started because the loop needs them.
         let handle: helpers::Handle = Arc::new(|_: &[u8]| Output::Static(errors::for_status(500)));
         let helpers = Arc::new(Helpers::start(1, handle, Arc::new(|| false)));
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = Arc::new(TcpListener::bind("127.0.0.1:0").unwrap());
         listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap();
         // Blocks SIGTERM for this test thread only; no signal is sent here.
         let signals = sys::watch_signals(&[sys::SIGTERM]).unwrap();
-        let mut server = Loop::new(listener, signals, app, 16, helpers).unwrap();
+        let shared = Arc::new(Loops::new(1, 16).unwrap());
+        let mut server = Loop::new(0, listener, Some(signals), app, helpers, shared).unwrap();
 
         for (name, request) in [
             ("loop-state-200", &b"GET /api/state HTTP/1.1\r\nHost: x\r\n\r\n"[..]),
