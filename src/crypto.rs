@@ -1,15 +1,20 @@
-//! Random bytes from the kernel and SHA-256, without external libraries.
+//! Random bytes from the kernel, SHA-256, HMAC-SHA256 and PBKDF2, without external libraries.
 
 use std::fs::File;
 use std::io::Read;
 
-/// `n` cryptographically random bytes as a hex string (2n characters).
-pub fn random_hex(n: usize) -> String {
+/// `n` cryptographically random bytes, read from the kernel.
+pub fn random_bytes(n: usize) -> Vec<u8> {
     let mut buf = vec![0u8; n];
     File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut buf))
         .expect("/dev/urandom is not available");
-    hex(&buf)
+    buf
+}
+
+/// `n` cryptographically random bytes as a hex string (2n characters).
+pub fn random_hex(n: usize) -> String {
+    hex(&random_bytes(n))
 }
 
 pub fn hex(bytes: &[u8]) -> String {
@@ -33,11 +38,57 @@ const K: [u32; 64] = [
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 
+/// The starting state of SHA-256 (FIPS 180-4, section 5.3.3).
+const IV: [u32; 8] = [
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+];
+
+/// Mixes one 64-byte block into the state `h`. SHA-256 is this step repeated once per block.
+fn compress(h: &mut [u32; 8], block: &[u8]) {
+    let mut w = [0u32; 64];
+    for i in 0..16 {
+        w[i] = u32::from_be_bytes([block[4 * i], block[4 * i + 1], block[4 * i + 2], block[4 * i + 3]]);
+    }
+    for i in 16..64 {
+        let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+        let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+    }
+
+    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
+    for i in 0..64 {
+        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let ch = (e & f) ^ (!e & g);
+        let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let t2 = s0.wrapping_add(maj);
+        hh = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(t1);
+        d = c;
+        c = b;
+        b = a;
+        a = t1.wrapping_add(t2);
+    }
+    for (x, y) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+        *x = x.wrapping_add(y);
+    }
+}
+
+/// The state written out as the 32-byte digest.
+fn state_bytes(h: &[u32; 8]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for (i, v) in h.iter().enumerate() {
+        out[4 * i..4 * i + 4].copy_from_slice(&v.to_be_bytes());
+    }
+    out
+}
+
 /// SHA-256 as specified in FIPS 180-4.
 pub fn sha256(data: &[u8]) -> [u8; 32] {
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-    ];
+    let mut h = IV;
 
     // Padding: a single 1 bit, zeros, then the message length in bits (64 bits),
     // up to a whole number of 64-byte blocks.
@@ -50,41 +101,72 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     msg.extend_from_slice(&bit_len.to_be_bytes());
 
     for block in msg.chunks(64) {
-        let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([block[4 * i], block[4 * i + 1], block[4 * i + 2], block[4 * i + 3]]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
-        }
-
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ (!e & g);
-            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
-        for (x, y) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
-            *x = x.wrapping_add(y);
-        }
+        compress(&mut h, block);
     }
+    state_bytes(&h)
+}
 
-    let mut out = [0u8; 32];
-    for (i, v) in h.iter().enumerate() {
-        out[4 * i..4 * i + 4].copy_from_slice(&v.to_be_bytes());
+/// The two key blocks of HMAC (RFC 2104): the key, zero-padded to 64 bytes, XOR 0x36 (inner)
+/// and XOR 0x5c (outer). A key longer than one block is first replaced by its SHA-256.
+fn pads(key: &[u8]) -> ([u8; 64], [u8; 64]) {
+    let mut block = [0u8; 64];
+    if key.len() > 64 {
+        block[..32].copy_from_slice(&sha256(key));
+    } else {
+        block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = [0u8; 64];
+    let mut outer = [0u8; 64];
+    for i in 0..64 {
+        inner[i] = block[i] ^ 0x36;
+        outer[i] = block[i] ^ 0x5c;
+    }
+    (inner, outer)
+}
+
+/// HMAC-SHA256 (RFC 2104): a hash with a key, `sha256(outer || sha256(inner || msg))`.
+pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    let (inner, outer) = pads(key);
+    let mut first = inner.to_vec();
+    first.extend_from_slice(msg);
+    let mut second = outer.to_vec();
+    second.extend_from_slice(&sha256(&first));
+    sha256(&second)
+}
+
+/// Finishes a SHA-256 whose state already holds one 64-byte block and whose message ends with
+/// the 32 bytes `tail`. The last block is the tail, 0x80, zeros, and the length of the whole
+/// message (64 + 32 bytes = 768 bits, not just the tail) as a big-endian u64.
+fn finish(mut state: [u32; 8], tail: &[u8; 32]) -> [u8; 32] {
+    let mut block = [0u8; 64];
+    block[..32].copy_from_slice(tail);
+    block[32] = 0x80;
+    block[56..].copy_from_slice(&768u64.to_be_bytes());
+    compress(&mut state, &block);
+    state_bytes(&state)
+}
+
+/// PBKDF2-HMAC-SHA256 (RFC 8018), one 32-byte output block. `rounds` below 1 counts as 1.
+///
+/// `U1 = HMAC(password, salt || 00 00 00 01)`, `Un = HMAC(password, Un-1)`, and the result is
+/// the XOR of all `U`. The two key blocks are the same in every round, so they are compressed
+/// once here and each round costs only two calls of `compress`, with no allocation.
+pub fn pbkdf2_sha256(password: &[u8], salt: &[u8], rounds: u32) -> [u8; 32] {
+    let (inner_pad, outer_pad) = pads(password);
+    let mut inner0 = IV;
+    compress(&mut inner0, &inner_pad);
+    let mut outer0 = IV;
+    compress(&mut outer0, &outer_pad);
+
+    let mut first = salt.to_vec();
+    first.extend_from_slice(&1u32.to_be_bytes());
+    let mut u = hmac_sha256(password, &first);
+    let mut out = u;
+    for _ in 1..rounds.max(1) {
+        u = finish(outer0, &finish(inner0, &u));
+        for (o, x) in out.iter_mut().zip(u) {
+            *o ^= x;
+        }
     }
     out
 }
@@ -101,6 +183,50 @@ mod tests {
     fn known_digests() {
         assert_eq!(sha256_hex(b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
         assert_eq!(sha256_hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+
+    /// RFC 4231, test cases 1, 2 and 6.
+    #[test]
+    fn hmac_vectors() {
+        assert_eq!(
+            hex(&hmac_sha256(&[0x0b; 20], b"Hi There")),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+        assert_eq!(
+            hex(&hmac_sha256(b"Jefe", b"what do ya want for nothing?")),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+        assert_eq!(
+            hex(&hmac_sha256(&[0xaa; 131], b"Test Using Larger Than Block-Size Key - Hash Key First")),
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+        );
+    }
+
+    /// The commonly cited PBKDF2-HMAC-SHA256 vectors, the first 32 bytes of the RFC 7914 one,
+    /// and a password longer than one block.
+    #[test]
+    fn pbkdf2_vectors() {
+        assert_eq!(
+            hex(&pbkdf2_sha256(b"password", b"salt", 1)),
+            "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"
+        );
+        assert_eq!(
+            hex(&pbkdf2_sha256(b"password", b"salt", 2)),
+            "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43"
+        );
+        assert_eq!(
+            hex(&pbkdf2_sha256(b"password", b"salt", 4096)),
+            "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a"
+        );
+        assert_eq!(
+            hex(&pbkdf2_sha256(b"passwd", b"salt", 1)),
+            "55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc"
+        );
+        let salt: Vec<u8> = (0u8..16).collect();
+        assert_eq!(
+            hex(&pbkdf2_sha256(&[b'a'; 65], &salt, 3)),
+            "7aaa1dd92e5fc6254f1c77b7aa7c0cb8e7a4d073fc662914f0b3422d779215ab"
+        );
     }
 
     #[test]
