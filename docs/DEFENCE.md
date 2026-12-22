@@ -226,6 +226,7 @@ shows the handshake, the request, the answer and the two `FIN` in Wireshark.
 7. **What does fsync guarantee?** `sync_data` returns only when the line is on the disk, so a power
    cut afterwards cannot lose it. We send the answer only after that, so every `201` the client saw
    is durable. A crash in the middle leaves at most one unfinished last line, cut off at start.
+   Where that stops (a drive that lies about flushes), what it costs (1.5 ms per synced write on the laptop, measured) and the power-cut test: [DURABILITY.md](DURABILITY.md).
 8. **What if the disk is full?** The write fails, the file is cut back to its previous length, the
    state in memory does not change and the client gets `500 storage`. The next attempt fails the
    same way, cleanly. Tested in `test/durability.py` ("full disk: ...").
