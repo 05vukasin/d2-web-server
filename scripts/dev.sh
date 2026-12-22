@@ -24,6 +24,7 @@
 #   ./scripts/dev.sh footprint conn [N]  memory per open connection, kernel and server (N = 10000)
 #   ./scripts/dev.sh footprint check     fail if a number is over its limit in scripts/footprint.budget
 #   ./scripts/dev.sh counters [--check FILE] [--no-alloc]   bytes, packets, system calls, memory (docs/COUNTERS.md)
+#   ./scripts/dev.sh profile [--record] [--reps N] [--smoke]   CPU per request, server and floor (docs/PROFILING.md)
 #   ./.bin/server --page              print the front end as served (joined by build.rs) and exit
 #   .bin/loadgen is the load generator (docs/LOADGEN.md)
 set -euo pipefail
@@ -197,5 +198,20 @@ case "${1:-}" in
   # Not under the lock as a whole: counters.py runs `dev.sh test` for the allocation rows, which
   # takes the lock itself and would otherwise wait for ever on its own parent.
   counters) shift; build; python3 scripts/counters.py "$ROOT/.bin/server" "$ROOT/.bin/loadgen" "$@" ;;
-  *) sed -n '2,28p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 1 ;;
+  # Load on one core under the lock (docs/PROFILING.md). --record also builds .bin/server.prof:
+  # unstripped, with frame pointers, in its own profile folder, so the release build stays as it is.
+  profile)
+    shift; build
+    cp "$CARGO_TARGET_DIR/release/floor" "$ROOT/.bin/floor"
+    prof=()
+    if [ "${1:-}" = --record ]; then
+      shift
+      locked env RUSTFLAGS="-C force-frame-pointers=yes" nice cargo build --quiet --bin d2-web-server \
+        --profile profiling --config 'profile.profiling.inherits="release"' \
+        --config 'profile.profiling.strip="none"' --config 'profile.profiling.debug="line-tables-only"'
+      cp "$CARGO_TARGET_DIR/profiling/d2-web-server" "$ROOT/.bin/server.prof"
+      prof=(--prof "$ROOT/.bin/server.prof")
+    fi
+    locked python3 scripts/profile.py "$ROOT/.bin/server" "$ROOT/.bin/floor" "$ROOT/.bin/loadgen" "${prof[@]}" "$@" ;;
+  *) sed -n '2,29p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac
