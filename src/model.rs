@@ -149,11 +149,6 @@ impl Registration {
         }
     }
 
-    /// One journal line: fields separated by tabs.
-    pub fn to_journal(&self) -> String {
-        format!("R\t{}", self.journal_fields())
-    }
-
     /// The ten fields of a registration joined by tabs, in the order `from_journal` reads them.
     pub fn journal_fields(&self) -> String {
         format!(
@@ -171,7 +166,7 @@ impl Registration {
         )
     }
 
-    /// The reverse of `to_journal` (without the leading "R").
+    /// The reverse of `journal_fields`.
     pub fn from_journal(f: &[&str]) -> Option<Registration> {
         if f.len() != 10 {
             return None;
@@ -213,10 +208,10 @@ mod tests {
     #[test]
     fn journal_round_trip() {
         let reg = sample("0101990715557", Race::Full);
-        let line = reg.to_journal();
+        let line = reg.journal_fields();
         let fields: Vec<&str> = line.split('\t').collect();
-        let back = Registration::from_journal(&fields[1..]).unwrap();
-        assert_eq!(back.to_journal(), line);
+        let back = Registration::from_journal(&fields).unwrap();
+        assert_eq!(back.journal_fields(), line);
     }
 
     #[test]

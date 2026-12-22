@@ -79,7 +79,15 @@ fn main() -> std::io::Result<()> {
     }
 
     // Load the citizens database and replay every registration stored on disk.
-    let app = Arc::new(App::open(&data)?);
+    // Exit status 3 means the journal needs a person (damaged, or written by another version);
+    // 1 stays for every other start-up error, such as a port in use.
+    let app = match App::open(&data) {
+        Ok(app) => Arc::new(app),
+        Err(e) => {
+            eprintln!("cannot start: {}", e);
+            std::process::exit(if e.kind() == std::io::ErrorKind::InvalidData { 3 } else { 1 });
+        }
+    };
 
     let listener = TcpListener::bind(&addr)?;
     sys::set_backlog(&listener, BACKLOG)?;

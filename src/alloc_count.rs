@@ -125,6 +125,7 @@ mod tests {
     fn open_app(name: &str) -> (App, PathBuf) {
         let dir = std::env::temp_dir().join(format!("d2-alloc-{}-{}", std::process::id(), name));
         let _ = std::fs::remove_dir_all(&dir);
+        crate::crypto::init().unwrap(); // a new journal's id is random; every Linux has /dev/urandom
         let app = App::open(dir.to_str().unwrap()).unwrap(); // temp_dir is valid UTF-8 here
         (app, dir)
     }

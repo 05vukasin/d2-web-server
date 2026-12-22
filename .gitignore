@@ -1,7 +1,7 @@
 /target
 /.bin
 # Runtime data and generated files (see README: "Data")
-/data/registrations.log
+/data/registrations.log*
 /data/citizens.bin
 /data/sample.csv
 /test/tokens.json
