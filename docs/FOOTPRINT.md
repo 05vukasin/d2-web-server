@@ -197,6 +197,12 @@ value next to its limit.
 
 Ranges are from 12 more runs of the report on the same executable.
 
+GitHub Actions uses `scripts/footprint.ci.budget` (through `FOOTPRINT_BUDGET` in
+`.github/workflows/ci.yml`). The same rustc 1.100.1 builds a larger file on the ubuntu-24.04
+runner: 613,608 B, with 433,649 B of machine code against 399,489 B on the laptop (measured in
+CI). The laptop's limits fail there, so the runner has its own, set by the same rules from its
+own report. The anonymous memory (448 kB) and the threads (17) are the same on both.
+
 ### What is not budgeted, and why
 
 - `proc.rss`, `proc.pss`, `proc.vm_size`: two thirds of the resident memory is the shared C
@@ -219,7 +225,7 @@ Ranges are from 12 more runs of the report on the same executable.
 ### Changing a limit
 
 - A pull request that makes a number smaller lowers its limit by the same rule and updates the
-  measured value in the comment.
+  measured value in the comment, in both budget files (the CI one from the report in the CI log).
 - A pull request that makes a number larger on purpose (a new feature embedded in the executable,
   more workers) raises the limit by the rule, from the new measured value, in
   `scripts/footprint.budget` only, and says in its description which number grew, by how much,
