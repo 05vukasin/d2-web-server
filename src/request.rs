@@ -2,7 +2,7 @@
 //!
 //! `parse` is a function from bytes to one of three answers: "not all of it is here yet", "here is
 //! the request" or "this is wrong, answer with this status". It keeps no state between calls and
-//! does no I/O, so the same function serves a blocking thread and a non-blocking event loop, and it
+//! does no I/O, so the event loop can call it again after every piece of a request, and it
 //! can be tested without opening a socket. Every field of a `Request` is a slice of the caller's
 //! buffer: nothing is copied and nothing is stored for headers the server does not look at.
 //!
@@ -237,7 +237,7 @@ pub fn parse(buf: &[u8]) -> Parsed<'_> {
     let head_len = pos;
 
     // The target was checked to be visible ASCII, so it is valid UTF-8 and these cannot fail;
-    // answering 400 instead of unwrapping keeps a bad client from ever taking the worker down.
+    // answering 400 instead of unwrapping keeps a bad client from ever taking the server down.
     let (path, query) = match target.iter().position(|&b| b == b'?') {
         Some(q) => (&target[..q], &target[q + 1..]),
         None => (target, &b""[..]),

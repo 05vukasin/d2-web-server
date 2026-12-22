@@ -88,18 +88,18 @@ mod tests {
         out.into_bytes()
     }
 
-    /// Answers one request on this thread, the way a worker does once the bytes are in its
+    /// Answers one request on this thread, the way the event loop does once the bytes are in its
     /// buffer, and returns the response bytes together with the allocations and bytes this
     /// thread asked for while answering.
     ///
     /// No socket: the window covers `request::parse` and `http::answer_prepared`, or
     /// `http::answer_dynamic` when there is no prepared answer, and nothing else. Reading and
     /// writing a socket does not allocate; what it costs is counted in system calls, not here.
-    /// The worker's own state (its pointer to the prepared set, its output buffer) is made
-    /// before the window, as a worker makes it once before its first connection.
+    /// The loop's own state (its pointer to the prepared set, its output buffer) is made
+    /// before the window, as a loop makes it once before its first connection.
     fn answer_once(app: &App, bytes: &[u8]) -> (Vec<u8>, u64, u64) {
         let mut reader = Reader::new(&app.published);
-        let mut out = Vec::with_capacity(4 * 1024); // the worker's output buffer, made once
+        let mut out = Vec::with_capacity(4 * 1024); // the loop's output buffer, made once
         let set = reader.current(&app.published);
 
         // Nothing between these two snapshots may allocate except the server itself.

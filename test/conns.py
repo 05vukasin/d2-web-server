@@ -9,13 +9,11 @@ shutdown on SIGINT and SIGTERM.
 Starts its own servers on free ports with temporary data folders, prints one line per check and
 exits with 0 only if all of them pass. Standard library only. The timing bounds are generous on
 purpose (a second where the loop needs milliseconds): they separate "answered at once" from
-"waited for a worker", which took 2.6 s with the thread pool, and they hold on a busy laptop.
+"waited for a free thread", which took 2.6 s with the thread pool this program had until #32
+(docs/BASELINE.md), and they hold on a busy laptop.
 
 Every section runs twice: with one event loop (LOOPS=1) and with four (LOOPS=4, #31). A last
 section proves that four loops share the work: every one of them accepts connections.
-
-With IO=threads the checks are skipped: they describe the event loop, and the pool fails the
-first of them by design (that is why the loop exists).
 """
 import os
 import resource
@@ -120,9 +118,6 @@ def closed_after(sock):
 
 def main():
     binary = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / ".bin" / "server").resolve()
-    if e2e.IO_THREADS:
-        print("conns.py: skipped, IO=threads selects the thread pool; these checks are for the event loop")
-        return
     # This process holds thousands of sockets; raise its own soft limit (the server raises its own).
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
@@ -164,8 +159,8 @@ def section_silent(srv, pid, n_silent):
           proc_status(pid).get("Threads"))
     base_fds = fds(pid)
 
-    # The thread pool has 16 workers: 32 silent connections held all of them and the next
-    # client waited about 2.6 s for a worker (docs/BASELINE.md).
+    # The thread pool this program had until #32 had 16 workers: 32 silent connections held all of
+    # them and the next client waited about 2.6 s for a worker (docs/BASELINE.md).
     held = silent(srv.port, 32)
     time.sleep(0.2)
     t = time.time()

@@ -1,7 +1,7 @@
 //! Marathon 2027: the whole service in one program (HTTP server, API, front end and data).
 //!
-//! Suggested reading order: main.rs -> event_loop.rs -> conns.rs -> http.rs -> router.rs -> assets.rs
-//! -> store.rs -> citizens.rs -> model.rs -> receipt.rs -> qr.rs -> jmbg.rs -> date.rs -> crypto.rs
+//! Suggested reading order: main.rs -> event_loop.rs -> conns.rs -> sys.rs -> helpers.rs -> http.rs
+//! -> router.rs -> assets.rs -> store.rs -> citizens.rs -> model.rs -> receipt.rs -> qr.rs -> jmbg.rs -> date.rs -> crypto.rs
 
 // `unsafe` is allowed in exactly one module, `sys`, where the hand-written system calls live.
 #![deny(unsafe_code)]
@@ -28,7 +28,6 @@ mod jmbg;
 mod journal;
 mod limit;
 mod model;
-mod pool;
 mod prepared;
 mod qr;
 mod receipt;
@@ -44,15 +43,12 @@ use std::net::TcpListener;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
 
-use pool::ThreadPool;
 use store::App;
 
 #[cfg(test)]
 #[global_allocator]
 static COUNTING: alloc_count::Counting = alloc_count::Counting;
 
-/// `IO=threads` only: the pool's workers.
-const WORKERS: usize = 16;
 // How many finished handshakes the kernel queues before we accept them. `std` hard-codes 128;
 // the kernel silently caps this at /proc/sys/net/core/somaxconn (4096 by default since Linux 5.4).
 const BACKLOG: i32 = 4096;
@@ -94,17 +90,14 @@ fn main() -> std::io::Result<()> {
     // TRUSTED_PROXY: whose CF-Connecting-IP header is believed (src/client.rs). Exit code 2 if malformed.
     client::configure();
 
-    // IO chooses how connections are served (docs/EVENT_LOOP.md): one event loop (the default)
-    // or the pool of 16 threads (`IO=threads`). Both live in one program so that they can be
-    // compared on the same build; after that comparison one of them is deleted (#32).
-    let threads = match std::env::var("IO").as_deref() {
-        Err(_) | Ok("loop") => false,
-        Ok("threads") => true,
-        Ok(_) => {
-            eprintln!("IO must be loop or threads");
-            std::process::exit(2);
-        }
-    };
+    // IO used to choose between the event loops and a pool of 16 threads; the pool was removed
+    // after the two were compared (#32, docs/EVENT_LOOP.md). A server still started with it set
+    // stops with exit code 2 instead of ignoring it: a measurement labelled `IO=threads` must not
+    // quietly measure the loops.
+    if std::env::var_os("IO").is_some() {
+        eprintln!("IO no longer exists: connections are always served by the event loops");
+        std::process::exit(2);
+    }
     // MAX_CONNS: the size of the event loop's connection table. Exit code 2 if malformed.
     let max_conns = match std::env::var("MAX_CONNS") {
         Err(_) => DEFAULT_MAX_CONNS,
@@ -117,11 +110,11 @@ fn main() -> std::io::Result<()> {
         },
     };
 
-    // LOOPS: how many event loops (#31, docs/EVENT_LOOP.md, "Several loops"). Default: one per
-    // core this process may run on (`available_parallelism` counts the CPU affinity and a cgroup
-    // quota too), so 1 on the one-core reference machine and 16 on the development laptop. A
-    // measurement sets it explicitly (`LOOPS=4`), so the load generator keeps cores of its own.
-    // Exit code 2 if malformed.
+    // LOOPS: how many event loops (#31, docs/EVENT_LOOP.md, "Several loops", and why this default
+    // in "The default number of loops"). Default: one per core this process may run on
+    // (`available_parallelism` counts the CPU affinity and a cgroup quota too), so 1 on the
+    // one-core reference machine and 16 on the development laptop. A measurement sets it
+    // explicitly (`LOOPS=4`), so the load generator keeps cores of its own. Exit code 2 if malformed.
     let loops = match std::env::var("LOOPS") {
         Err(_) => std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(MAX_LOOPS),
         Ok(text) => match text.parse::<usize>() {
@@ -167,85 +160,81 @@ fn main() -> std::io::Result<()> {
     sys::set_backlog(&listener, BACKLOG)?;
     println!("Marathon server listening on http://{}", addr);
 
-    if threads {
-        serve_with_threads(listener, app)
-    } else {
-        let (max_conns, loops) = connection_limit(max_conns, loops)?;
-        // SIGINT and SIGTERM stop killing the process: they are blocked and arrive as a readable
-        // descriptor that the loop watches like a socket (docs/EVENT_LOOP.md, "Shutdown"). This
-        // must come before the helpers start: the blocked set is per thread and a new thread
-        // inherits it, and a thread started earlier would keep the default action, so a signal
-        // delivered to it would still kill the process at once. No thread exists before this
-        // line. `IO=threads` does not get here and keeps dying on the signal, as before.
-        let signals = sys::watch_signals(&[sys::SIGINT, sys::SIGTERM])?;
-        // The two helper threads take what may wait off the loop (src/helpers.rs): each request
-        // they get is answered exactly as a worker of the pool would answer it.
-        let handle_app = Arc::clone(&app);
-        let poison_app = Arc::clone(&app);
-        let helpers = Arc::new(helpers::Helpers::start(
-            helpers::HELPERS,
-            Arc::new(move |request: &[u8]| helpers::answer(&handle_app, request)),
-            Arc::new(move || poison_app.poisoned()),
-        ));
-        // Loops 1 to n-1 on threads of their own, loop 0 on this one. Each gets a clone of the
-        // listener; `main` keeps none, so the socket closes when the last loop drops its clone.
-        // The threads are started after `watch_signals`, so they inherit the blocked signals.
-        let shared = Arc::new(event_loop::Loops::new(loops, max_conns)?);
-        let listener = Arc::new(listener);
-        let mut others = Vec::with_capacity(loops - 1);
-        for index in 1..loops {
-            let (listener, app) = (Arc::clone(&listener), Arc::clone(&app));
-            let (helpers, shared) = (Arc::clone(&helpers), Arc::clone(&shared));
-            let thread = std::thread::Builder::new()
-                .name(format!("loop-{}", index))
-                .stack_size(LOOP_STACK)
-                .spawn(move || {
-                    let ran = panic::catch_unwind(AssertUnwindSafe(|| {
-                        event_loop::run(index, listener, app, helpers, shared, None)
-                    }));
-                    match ran {
-                        Ok(Ok(summary)) => summary,
-                        // epoll itself failed, or a panic escaped the loop's catch around each
-                        // connection: a bug. One loop on the main thread ended the process then;
-                        // so does any one of several, rather than serve on with one loop fewer.
-                        Ok(Err(e)) => {
-                            eprintln!("loop {}: {}", index, e);
-                            std::process::exit(1);
-                        }
-                        Err(_) => std::process::abort(),
+    let (max_conns, loops) = connection_limit(max_conns, loops)?;
+    // SIGINT and SIGTERM stop killing the process: they are blocked and arrive as a readable
+    // descriptor that the loop watches like a socket (docs/EVENT_LOOP.md, "Shutdown"). This
+    // must come before the helpers start: the blocked set is per thread and a new thread
+    // inherits it, and a thread started earlier would keep the default action, so a signal
+    // delivered to it would still kill the process at once. No thread exists before this
+    // line.
+    let signals = sys::watch_signals(&[sys::SIGINT, sys::SIGTERM])?;
+    // The two helper threads take what may wait off the loops (src/helpers.rs): each request
+    // they get is answered by `http::answer_dynamic`, as the loop answers what does not wait.
+    let handle_app = Arc::clone(&app);
+    let poison_app = Arc::clone(&app);
+    let helpers = Arc::new(helpers::Helpers::start(
+        helpers::HELPERS,
+        Arc::new(move |request: &[u8]| helpers::answer(&handle_app, request)),
+        Arc::new(move || poison_app.poisoned()),
+    ));
+    // Loops 1 to n-1 on threads of their own, loop 0 on this one. Each gets a clone of the
+    // listener; `main` keeps none, so the socket closes when the last loop drops its clone.
+    // The threads are started after `watch_signals`, so they inherit the blocked signals.
+    let shared = Arc::new(event_loop::Loops::new(loops, max_conns)?);
+    let listener = Arc::new(listener);
+    let mut others = Vec::with_capacity(loops - 1);
+    for index in 1..loops {
+        let (listener, app) = (Arc::clone(&listener), Arc::clone(&app));
+        let (helpers, shared) = (Arc::clone(&helpers), Arc::clone(&shared));
+        let thread = std::thread::Builder::new()
+            .name(format!("loop-{}", index))
+            .stack_size(LOOP_STACK)
+            .spawn(move || {
+                let ran = panic::catch_unwind(AssertUnwindSafe(|| {
+                    event_loop::run(index, listener, app, helpers, shared, None)
+                }));
+                match ran {
+                    Ok(Ok(summary)) => summary,
+                    // epoll itself failed, or a panic escaped the loop's catch around each
+                    // connection: a bug. One loop on the main thread ended the process then;
+                    // so does any one of several, rather than serve on with one loop fewer.
+                    Ok(Err(e)) => {
+                        eprintln!("loop {}: {}", index, e);
+                        std::process::exit(1);
                     }
-                })?;
-            others.push(thread);
-        }
-        // Returns once a signal came, the requests in flight finished or ran out of time, and
-        // every other loop has said that it is over.
-        let mut summaries = vec![event_loop::run(0, listener, app, Arc::clone(&helpers), shared, Some(signals))?];
-        for thread in others {
-            match thread.join() {
-                Ok(summary) => summaries.push(summary),
-                // Cannot happen: the thread catches its own panics (above).
-                Err(_) => std::process::exit(1),
-            }
-        }
-        let (mut in_flight, mut finished) = (0, 0);
-        for (index, summary) in summaries.iter().enumerate() {
-            println!("loop {}: {} connections", index, summary.accepted);
-            in_flight += summary.in_flight;
-            finished += summary.finished;
-        }
-        println!("Shutting down: {} requests were in flight, {} finished", in_flight, finished);
-        // Every loop is gone and with it its copy of `helpers`, so this one is the last and
-        // `try_unwrap` succeeds. Each helper finishes the job it is running; jobs not started
-        // are dropped (their connections are closed already).
-        if let Ok(helpers) = Arc::try_unwrap(helpers) {
-            helpers.finish();
-        }
-        // No other thread exists now and nothing touches `App` any more. The journal needs
-        // nothing at this point: every record was written and fsynced before its answer was sent.
-        // Returning drops the last `App`, which closes the data folder and releases its lock
-        // (the kernel would do the same at exit); the exit status is 0.
-        Ok(())
+                    Err(_) => std::process::abort(),
+                }
+            })?;
+        others.push(thread);
     }
+    // Returns once a signal came, the requests in flight finished or ran out of time, and
+    // every other loop has said that it is over.
+    let mut summaries = vec![event_loop::run(0, listener, app, Arc::clone(&helpers), shared, Some(signals))?];
+    for thread in others {
+        match thread.join() {
+            Ok(summary) => summaries.push(summary),
+            // Cannot happen: the thread catches its own panics (above).
+            Err(_) => std::process::exit(1),
+        }
+    }
+    let (mut in_flight, mut finished) = (0, 0);
+    for (index, summary) in summaries.iter().enumerate() {
+        println!("loop {}: {} connections", index, summary.accepted);
+        in_flight += summary.in_flight;
+        finished += summary.finished;
+    }
+    println!("Shutting down: {} requests were in flight, {} finished", in_flight, finished);
+    // Every loop is gone and with it its copy of `helpers`, so this one is the last and
+    // `try_unwrap` succeeds. Each helper finishes the job it is running; jobs not started
+    // are dropped (their connections are closed already).
+    if let Ok(helpers) = Arc::try_unwrap(helpers) {
+        helpers.finish();
+    }
+    // No other thread exists now and nothing touches `App` any more. The journal needs
+    // nothing at this point: every record was written and fsynced before its answer was sent.
+    // Returning drops the last `App`, which closes the data folder and releases its lock
+    // (the kernel would do the same at exit); the exit status is 0.
+    Ok(())
 }
 
 /// Every connection is a file descriptor, and the usual soft limit (1,024) is far below the
@@ -266,24 +255,4 @@ fn connection_limit(wanted: usize, loops: usize) -> std::io::Result<(usize, usiz
     println!("Connections: at most {} at a time (descriptor limit {})", max_conns, limit);
     println!("Event loops: {} (LOOPS)", loops);
     Ok((max_conns, loops))
-}
-
-/// `IO=threads`: the accept loop and the pool of 16 workers, unchanged from before the event loop.
-fn serve_with_threads(listener: TcpListener, app: Arc<App>) -> std::io::Result<()> {
-    // Each worker takes one connection, answers one request and closes it.
-    let pool = ThreadPool::new(WORKERS, app);
-
-    // `accept` also returns the client's address, at no extra cost; the worker receives it.
-    loop {
-        match listener.accept() {
-            Ok((stream, peer)) => pool.execute(stream, peer),
-            Err(e) => {
-                // Usually EMFILE: every file descriptor is in use. The connection stays in the
-                // kernel's queue, so trying again at once fails again and only burns the CPU.
-                // A short pause lets workers finish and free descriptors.
-                eprintln!("accept: {}", e);
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-        }
-    }
 }

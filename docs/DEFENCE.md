@@ -76,8 +76,8 @@ cut -c1-60 /tmp/a.txt /tmp/b.txt
 ```
 
 One line starts `{"registration":{"num":320,...`, the other is `{"error":"full"}` (which one wins
-varies). *Say:* 16 worker threads serve clients in parallel; the check for a free place and the
-write that takes it run under one write lock, so the last place goes to exactly one client. The
+varies). *Say:* the event loops take every connection at once and hand registrations to two helper
+threads; the check for a free place and the write that takes it run under one write lock, so the last place goes to exactly one client. The
 test "exactly 19 succeed and 11 are told it is full" does it with 30 threads. Also open the page
 in two browser windows: a registration in one appears in the other within about 15 s while you
 use it, or at once when you switch to it (it asks then if its last question is older than 5 s).
@@ -206,12 +206,19 @@ shows the handshake, the request, the answer and the two `FIN` in Wireshark.
    `ACK`), the request in one segment and its acknowledgement, the `201` answer after the journal is
    synced, then the server's `FIN` and the client's `FIN`. About ten packets in all. The gap between
    request and answer is mostly the `fdatasync`.
-4. **Why no keep-alive?** An open idle connection would hold one of 16 workers doing nothing
-   between questions that come 15 s to 5 minutes apart. Closing after each answer frees the worker at once. The cost
-   is a new handshake per request, which is small next to a page view.
-5. **Thread pool or a thread per client?** A thread per client lets a flood of connections create
-   unbounded threads and memory. The pool is 16 threads made once; extra connections wait in the
-   kernel's queue (backlog 4,096). Creating a thread per request would also cost time each time.
+4. **Why no keep-alive?** An open idle connection would sit in the table doing nothing between
+   questions that come 15 s to 5 minutes apart, holding a descriptor and a place of `MAX_CONNS`.
+   Closing after each answer keeps one request and one state machine per connection. The cost is a
+   new handshake per request, which is small next to a page view.
+5. **Thread pool, a thread per client, or an event loop?** A thread per client lets a flood of
+   connections create unbounded threads and memory. A pool of threads made once (this server had
+   16 until #32) bounds them, but each thread waits inside `read` on one client, so 16 clients that
+   say nothing stop everybody else. An event loop (`src/event_loop.rs`) waits in `epoll_wait` on all
+   sockets at once and is woken only for those with something to do: a silent connection costs a
+   table slot (88 B) and a descriptor, not a thread. One loop per core, plus two helper threads for
+   the work that must wait for the disk or a password hash. Measured side by side before the pool
+   was removed: the loops were at least as fast, with 6 system calls per request instead of 10 and
+   half the memory (docs/EVENT_LOOP.md, "Before and after").
 6. **How do two clients not take the same last place?** `App::add` takes the state's write lock,
    checks for a free place and the day rule, writes the journal and updates memory, all before
    unlocking. A second client waits on the lock and then sees the place taken. The e2e test races
@@ -250,8 +257,9 @@ shows the handshake, the request, the answer and the two `FIN` in Wireshark.
 16. **What protects against two servers on one data folder?** `Journal::open` takes an exclusive
     `flock` on the folder; the second server stops with "another server is already using". The
     kernel drops the lock when the process dies, even by `kill -9`.
-17. **What does a slow or malicious client cost?** At most 3 seconds of one worker: the whole
-    request must arrive within `REQUEST_DEADLINE`. Heads over 4 KB and bodies over 2 KB are refused
+17. **What does a slow or malicious client cost?** One slot of the connection table for at most 6
+    seconds: the whole request must arrive within `DEADLINE_SECS` (5 s, closed between 5 and 6 s), and
+    when the table is full the oldest connection that has not sent a request is closed first. Heads over 4 KB and bodies over 2 KB are refused
     before they are read. A panic while handling a request loses only that connection.
 18. **How does the page learn about other people's registrations?** It asks `GET /s/<version>`,
     "anything new since this version?"; an unchanged state answers `204` with no body. It asks 15 s
@@ -260,7 +268,7 @@ shows the handshake, the request, the answer and the two `FIN` in Wireshark.
     builds every answer once per change, not per request.
 19. **Where are JMBG and e-mail visible?** Only in the journal (mode 0600), in the owner's answers
     and on the receipt. The public state has number, name and race only; no log line holds them.
-20. **What was written by hand instead of a library?** The HTTP parser, the thread pool, SHA-256,
+20. **What was written by hand instead of a library?** The HTTP parser, the epoll event loop (with hand-written system calls), SHA-256,
     HMAC, PBKDF2, CRC-32, the calendar and Belgrade time, the journal, the QR encoder and the
     citizens file format. `Cargo.toml` has no dependencies.
 21. **What happens to sessions on restart?** They live only in memory, so everyone is logged out;
@@ -279,12 +287,12 @@ shows the handshake, the request, the answer and the two `FIN` in Wireshark.
 | aplikativni / transportni / mrežni sloj | application / transport / network layer | HTTP / TCP / IP |
 | sloj veze podataka | data link layer | Ethernet (`d2tap0` in CAPTURE.md) |
 | uspostavljanje veze (trostruko rukovanje) | three-way handshake | `accept` |
-| raskidanje veze | connection close (`FIN`) | end of `Worker::serve` |
+| raskidanje veze | connection close (`FIN`) | a connection removed from the loop's table (`Conns::remove`) |
 | pouzdan / nepouzdan prenos | reliable / unreliable transfer | TCP / UDP |
 | zahtev, odgovor | request, response | `Request`, `Response` |
 | zaglavlje, telo poruke | header, body | `request::parse`, `prepared::header` |
 | statusni kod | status code | `Rejection(409, ...)` |
-| nit, skup niti | thread, thread pool | `src/pool.rs` |
+| nit | thread: the event loops and two helper threads | `src/event_loop.rs`, `src/helpers.rs` |
 | istovremeni pristup, zaključavanje | concurrency, locking | `RwLock`, `Mutex` |
 | perzistentnost | persistence | `src/journal.rs` |
 | kolačić, sesija | cookie, session | `p<num>`, `s`, `src/sessions.rs` |

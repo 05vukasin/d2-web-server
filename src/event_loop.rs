@@ -1,8 +1,8 @@
 //! The readiness loop: one thread serves many connections (docs/EVENT_LOOP.md).
 //!
-//! The thread pool (`IO=threads`, src/pool.rs) parks one thread inside `read` per connection, so
-//! 16 clients that connect and say nothing hold all 16 workers. Here one thread sleeps in
-//! `epoll_wait` on all sockets at once, and the kernel wakes it only for those that have something
+//! A blocking server parks one thread inside `read` per connection, so a few clients that connect
+//! and say nothing hold all of its threads (the thread pool this program had until #32: 16 of them).
+//! Here one thread sleeps in `epoll_wait` on all sockets at once, and the kernel wakes it only for those that have something
 //! to do. A silent connection is then one entry in the connection table (src/conns.rs), not a
 //! thread.
 //!
@@ -80,7 +80,8 @@ const TOKEN_SIGNAL: u64 = u64::MAX - 2;
 /// holds a request open, and systemd's own patience (`TimeoutStopSec=10`) is far above it.
 pub const GRACE_SECS: u64 = 2;
 /// The output buffer keeps its memory between requests up to this much, and starts with the
-/// smaller amount: the same rule as the workers' buffer in src/http.rs.
+/// smaller amount: one larger answer (a long list) gives its memory back afterwards instead of
+/// pinning it for good, and every answer except the longest lists fits in the start.
 const OUT_KEEP: usize = 16 * 1024;
 const OUT_START: usize = 4 * 1024;
 
@@ -535,10 +536,10 @@ impl Loop {
         }
     }
 
-    /// `advance` with the panic policy of `pool::serve_guarded`: a panic costs its one
-    /// connection, which gets the fixed 500 if nothing was sent to it yet; then, if the panic
-    /// left a lock of the shared state poisoned, the server stops so that a restart replays the
-    /// journal. Without this catch a panic would end the only thread, which is the whole server.
+    /// `advance` with the panic policy of the server (`helpers::stop_if_poisoned`): a panic costs
+    /// its one connection, which gets the fixed 500 if nothing was sent to it yet; then, if the
+    /// panic left a lock of the shared state poisoned, the server stops so that a restart replays
+    /// the journal. Without this catch a panic would end the loop's thread, and with it the server.
     fn advance_guarded(&mut self, token: u64, peer: Option<IpAddr>) -> Option<State> {
         match panic::catch_unwind(AssertUnwindSafe(|| self.advance(token, peer))) {
             Ok(next) => next,
@@ -550,10 +551,7 @@ impl Loop {
                         let _ = (&conn.stream).write(errors::for_status(500));
                     }
                 }
-                if self.app.poisoned() {
-                    eprintln!("fatal: a request panicked while changing shared state; stopping so that a restart replays the journal");
-                    std::process::abort();
-                }
+                helpers::stop_if_poisoned(self.app.poisoned());
                 None
             }
         }
@@ -650,10 +648,10 @@ impl Loop {
                     None => conn.stream.peer_addr().map(|a| a.ip()).unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
                 };
                 let _client = client::key(client::address(&req, ip, self.proxy));
-                // rate-limit (#61): the limiter is asked here with `_client`, as in src/http.rs.
+                // rate-limit (#61): the limiter is asked here with `_client`, before any answer is chosen.
 
-                // The answer, exactly as a worker of the pool chooses it: a prepared one first
-                // (shared bytes, never copied), else one built in `out`.
+                // The answer: a prepared one first (shared bytes, never copied), else one built in
+                // `out`.
                 let set = self.reader.current(&self.app.published);
                 let hot = http::answer_prepared(&req, set);
                 // An answer that can wait (the disk, a password hash, a lock held across an
