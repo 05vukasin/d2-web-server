@@ -71,7 +71,7 @@ starts or ends with white space.
 | `races.js` | banner "races as coins" | `races`, `coin`, `free`, `closed`, `coins`, `tokens`, `info`, `sel`, `days`, `drawTop`, `burst`, the click handler on the coins |
 | `state.js` | banner "participants" | `people`, `lastState`, `skew`, `hasMine`, `load`, `post` |
 | `text.js` | the comment that starts `/* "2027-04-17T09:00" ->` | `DAYS`, `when`, `ERR`, `errText`, `norm`, `esc` |
-| `list.js` | `const list=$('people'),q=$('q');` | `list`, `q`, `fresh`, `show`, `X`, the cancel click handler |
+| `list.js` | `const list=$('people'),q=$('q');` | `list`, `q`, `fresh`, `rows`, `none`, `show`, `X`, the cancel click handler |
 | `form.js` | banner "popup form" | `dlg`, `form`, `done`, `qrv`, `pick`, `sizes`, `err`, `race`, `size`, `go`, `submit`, `mineList`, `setGo`, `drawPick`, `frame`, `views`, `openForm` |
 | `ticket.js` | the comment that starts `/* The server sends the finished QR matrix` | `showQR`, click handlers of `#qrv`, `#go`, `#close` |
 | `register.js` | the comment that starts `/* JMBG: DDMMGGGRRBBBK` | `jmbg`, `age`, `mark`, `shake`, the submit handler |

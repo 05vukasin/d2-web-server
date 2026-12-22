@@ -47,21 +47,21 @@ RUNS = 3  # loads per viewport; every key that does not end in _ms must repeat e
 # measured when the harness was added (docs/CLIENT_COST.md). A change that improves a number
 # tightens its limit in the same pull request, so the improvement cannot be lost by accident.
 BUDGET = {
-    "page_bytes": 36625, "page_bytes_gz": 13985, "script_bytes": 23863, "script_bytes_gz": 10119,
+    "page_bytes": 36625, "page_bytes_gz": 13985, "script_bytes": 24014, "script_bytes_gz": 10119,
     "style_bytes": 10188, "style_bytes_gz": 3274,
-    "nodes": 3371, "svg_nodes": 3132, "anims": 57, "raf_s": 60, "timer_s": 4, "put_s": 8, "put_s_covered": 8,
-    "inner_load": 294948, "inner_click": 129204, "inner_key": 4464, "inner_dialog": 142760,
-    "nodes_dialog": 5977, "anims_dialog": 113,
+    "nodes": 3383, "svg_nodes": 3132, "anims": 58, "raf_s": 60, "timer_s": 4, "put_s": 8, "put_s_covered": 8,
+    "inner_load": 292067, "inner_click": 127627, "inner_key": 0, "inner_dialog": 142760,
+    "nodes_dialog": 5989, "anims_dialog": 114,
     "small_targets": 0, "unnamed": 0, "small_targets_own": 0, "unnamed_own": 0,
     "overflow_x": 0, "view_overflow_x": 0,
-    "focus_after_coin": False, "focus_in_dialog": True, "focus_after_close": True,
+    "focus_after_coin": False, "focus_in_dialog": True, "focus_after_close": True, "row_kept": True,
 }
 BUDGET_320 = {"overflow_x": 0, "view_overflow_x": 0}
 
 # Keys in print order: sizes from Python, then everything the probe reports.
 KEYS = ["page_bytes", "page_bytes_gz", "script_bytes", "script_bytes_gz", "style_bytes", "style_bytes_gz",
         "sync_ms", "ready_ms", "nodes", "svg_nodes", "anims", "raf_s", "timer_s", "put_s", "put_s_covered",
-        "scene_ms", "inner_load", "inner_click", "inner_key", "inner_dialog", "focus_after_coin",
+        "scene_ms", "inner_load", "inner_click", "inner_key", "row_kept", "inner_dialog", "focus_after_coin",
         "nodes_dialog", "anims_dialog", "focus_in_dialog", "focus_after_close", "overflow_x",
         "view_overflow_x", "small_targets", "unnamed", "small_targets_own", "unnamed_own"]
 

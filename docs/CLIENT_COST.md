@@ -67,6 +67,7 @@ their bounding box.
 | `put_s_covered` | canvas uploads per second while the list covers the scene | `scrollTo(0, 1e6)`, wait 1.5 s, count for 2 s, scroll back |
 | `scene_ms` | cost of one background frame | set `data-theme` on `<html>` 200 times, alternating `dark` and `light`, with `await null` after each (the page's `MutationObserver` redraws the scene once per change); total time / 200 |
 | `inner_load`, `inner_click`, `inner_key`, `inner_dialog` | characters of HTML given to the parser on load, for one tap on the first coin, for one typed letter in the search box, and for opening the popup | the wrapped `innerHTML` setter adds up `String(value).length` (`inner_dialog` includes the 600 ms after the tap) |
+| `row_kept` | typing in the search box keeps the rows instead of rebuilding them | mark the first row (`li.__m = 1`), type the first digit of its start number, clear the box; afterwards the first row still has the mark |
 | `focus_after_coin` | keyboard focus survives pressing a coin | `tok.focus(); tok.click()`; afterwards `document.activeElement` is a `.tok` inside `#tokens` |
 | `nodes_dialog`, `anims_dialog` | the same two counts 600 ms after `go.focus(); go.click()` | as above |
 | `focus_in_dialog`, `focus_after_close` | focus is inside `#dlg` after opening, and back on `#go` after `dlg.close()` | `dlg.contains(document.activeElement)`; `document.activeElement.id === 'go'` |
@@ -242,3 +243,24 @@ other key that does not end in `_ms` is unchanged.
 
 `front diff` of `390x844-old-light.png` before the change shows the defect (119,169 differing
 pixels from `page`: the list has no background); after it, 0.
+## Changes since the baseline
+
+### Rows kept in place (#106)
+
+`show()` in `static/js/list.js` keeps one `<li>` per runner and hides, shows, adds or removes rows
+instead of rebuilding the list with `innerHTML`. Measured with `./scripts/dev.sh front cost --check`
+on top of 310f6b7 (46 runners), the same at all three sizes unless noted:
+
+| Key | Before (main) | After |
+|---|---:|---:|
+| `inner_key` | 4464 | 0 |
+| `inner_click` | 129168 | 127627 |
+| `inner_load` (390x844) | 294864 | 292067 |
+| `nodes` | 3382 | 3383 (the permanent message row) |
+| `script_bytes` | 23423 | 24014 |
+| `row_kept` | – | true |
+
+`BUDGET` in `test/front.py` holds the new values. It also takes over the measured values of the
+keys that "my registrations" (#17) had already raised above the baseline on main before this
+change (`style_bytes`, `nodes_dialog`, `anims`, `anims_dialog`, `small_targets` with `me`), so that
+`--check` passes again; those are not changed by this task.

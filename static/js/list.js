@@ -1,9 +1,36 @@
 const list=$('people'),q=$('q');
 let fresh=-1;
+/* One <li> per runner, kept for as long as the runner is on the list, so that a refresh or a
+   keystroke never destroys the row under the visitor's finger, an armed cancel button or the
+   keyboard focus. The server never reuses a start number and lists runners in the order they
+   registered, so a new runner always belongs at the end and no sorting is needed. */
+const rows=new Map();
+/* The two messages share one permanent row, hidden while any runner is shown. */
+const none=document.createElement('li');none.className='none';list.append(none);
+/* Make the list match `people`, the pressed coin and the search box. Rows are reused, never rebuilt.
+   A row that goes from hidden (display:none) back to shown restarts its entrance animation by
+   itself, so only its delay is set here; rows that stay on screen do not move. */
 function show(){
-  const t=norm(q.value.trim());
-  const hit=people.filter(p=>(sel<0||p.r===sel)&&(!t||norm(p.n).includes(t)||String(p.num).startsWith(t)));
-  list.innerHTML=!people.length?'<li class="none">Još nema prijavljenih.</li>':hit.length?hit.map((p,i)=>`<li class="${p.num===fresh?'new ':''}${p.mine?'mine':''}" style="--c:${races[p.r].c};animation-delay:${Math.min(i,12)*18}ms"><i></i><b>${p.num}</b><span>${esc(p.n)}</span>${p.mine&&days(races[p.r].start)>0?`<button class="cx" type="button" data-num="${p.num}" aria-pressed="false" aria-label="Otkaži prijavu ${p.num}">${X}</button>`:''}</li>`).join(''):'<li class="none">Nema nikog pod tim imenom.</li>';
+  const t=norm(q.value.trim()),seen=new Set();let made=0,shown=0;
+  for(const p of people){
+    seen.add(p.num);
+    let li=rows.get(p.num);const key=p.n+'|'+p.r;
+    if(!li){li=document.createElement('li');rows.set(p.num,li);list.append(li);li.style.animationDelay=Math.min(made++,12)*18+'ms'}
+    // Refill first, then decide about the cancel button: refilling removes the button.
+    if(li.dataset.k!==key){li.dataset.k=key;li.style.setProperty('--c',races[p.r].c);li.innerHTML=`<i></i><b>${p.num}</b><span>${esc(p.n)}</span>`}
+    li.className=(p.num===fresh?'new ':'')+(p.mine?'mine':'');
+    const can=p.mine&&days(races[p.r].start)>0,btn=li.querySelector('.cx');
+    if(can&&!btn)li.insertAdjacentHTML('beforeend',`<button class="cx" type="button" data-num="${p.num}" aria-pressed="false" aria-label="Otkaži prijavu ${p.num}">${X}</button>`);
+    else if(!can&&btn)btn.remove();
+    const on=(sel<0||p.r===sel)&&(!t||norm(p.n).includes(t)||String(p.num).startsWith(t));
+    // Coming back from hidden: animate in turn with the other rows that come back.
+    if(on&&li.hidden)li.style.animationDelay=Math.min(shown,12)*18+'ms';
+    if(on)shown++;
+    li.hidden=!on;
+  }
+  for(const [num,li] of rows)if(!seen.has(num)){li.remove();rows.delete(num)}
+  none.hidden=shown>0;
+  none.textContent=people.length?'Nema nikog pod tim imenom.':'Još nema prijavljenih.';
 }
 q.addEventListener('input',show);
 const X=$('close').innerHTML;
