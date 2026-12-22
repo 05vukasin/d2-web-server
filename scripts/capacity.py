@@ -167,8 +167,15 @@ def check(label, got, want, errors):
         errors.append("%s: got %.4f, expected %s" % (label, got, want))
 
 
+# The inputs the expected values below were computed from, where the table has since replaced
+# them by measurements (docs/STATE-PROTOCOL.md, "Measured"). The self-test checks the formulas, so
+# it keeps these; the report uses the table.
+PINNED = {"visit_requests": 2, "poll_period_s": 15, "req_bytes": 450, "page_resp_bytes": 35277}
+
+
 def selftest(base):
     errors = []
+    base = {**base, **PINNED}
     i = dict(base)
     for r, d, u in ((35277, 36793, 1342), (2804, 3124, 744), (74, 342, 718)):
         check("down(%d)" % r, down(i, r), d, errors)

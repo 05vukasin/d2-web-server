@@ -608,3 +608,186 @@ What the page can and cannot remove from the request:
 The path is already as short as it can be (`/s/` and the version). Over HTTP/2 or HTTP/3 behind a
 CDN the headers are compressed against the previous request of the connection, so a repeated
 question costs far less than these 457 B; the table is the honest upper bound of HTTP/1.1.
+
+## Measured: what one visitor costs
+
+The answer to "what does one visitor cost the server, and how do you know?", situation by
+situation, before the roadmap (the page and server of `docs/BASELINE.md`, commit d738b4b) and
+now. Bytes are HTTP bytes on the wire: "up" is every byte of the requests, the request line, the
+headers and the body exactly as the browser sent them; "down" is every byte of the server's
+answers, head and body. TCP and IP are counted separately at the end.
+
+### How the numbers were taken
+
+Every "now" number comes from one of two commands, both a real browser (headless Chromium
+153.0.8010.52, 390x844, HTTP/1.1, `Host: 127.0.0.1` and a five-digit port, 15 characters)
+talking to the real server through the harness's proxy, whose log is the instrument
+(`test/front.py`, `Proxy.wire`): the proxy keeps every request as the browser sent it, forwards a
+POST byte for byte and counts the answer, and sends a GET once more, byte for byte, to weigh the
+answer the browser would get (the copy it forwards lacks `Accept-Encoding`, so that it can read
+the page).
+
+- **`front cost`** (`./scripts/dev.sh front cost`): questions per hour and per visit, counted in
+  the page on a simulated clock with the jitter fixed at 1.0 (`asks_*`); the weight of one
+  question (`ask_req_bytes`, `ask_resp_bytes`); the browser's `GET /` (`page_req_bytes`), and the
+  server's answer to it with no registrations, with 46 and with every place taken
+  (`page_resp_empty`, `page_resp_46`, `page_resp_full`); and the requests the old page made,
+  sent by the same browser with the same calls (`old_*`, `legacy` in `test/front_sync.js`).
+- **`front sync`** (`./scripts/dev.sh front sync`): the requests of every one of the visitor's own
+  actions (part B, `weight:` under each step), the first load (part B), the question the server
+  answers FINAL and the hour after it, and a page loaded after the moment (the part printed as `C: FINAL from the server's clock`).
+
+On the simulated clock an hour of questions passes in real milliseconds, so the browser answers
+most of them from its 5 s cache and the proxy sees only a few. In real time they are at least
+7.5 s apart and every one reaches the server. The bytes of an hour are therefore the count from
+the page times the weight of one question, both measured; the product is marked computed.
+
+Taken on the `src/` and `static/` of a1f296e (main with #42), laptop loopback, 2026-12-22. Other
+work on the page moves its size by a few hundred bytes from commit to commit; the request counts
+do not move. Three runs of `front cost` gave the same value for every key used here.
+
+"Before" is `docs/BASELINE.md` where it measured the number (**B**), the request count read from
+the page of d738b4b (**code**), the request as today's browser sends the same `fetch` (**M**, from
+`front cost`'s `legacy` step), or reconstructed (**R**, with the method in the cell). "Now" is
+measured (**M**) unless it says computed (**C**).
+
+### At a glance
+
+| Situation | before: requests, up + down | now: requests, up + down |
+|---|---:|---:|
+| first visit, every place taken | 3, 39,817 B | 1, 20,743 B |
+| an hour of a tab nobody touches (the first hour) | 240, 145,200 B | 15, 7,755 B |
+| an hour of a tab in use | 240, 145,200 B | 226, 116,842 B |
+| a two-minute visit, every place taken | 11, 44,657 B | 4, 22,294 B |
+| one registration as a guest, the page open | 3, not all measured | 1, 1,796 B |
+| one registration through an account (log in, register) | did not exist | 2, 2,777 B |
+| an hour after everything has closed | 240, 145,200 B | 0 |
+
+### A first visit
+
+| | requests | up | down |
+|---|---|---:|---:|
+| before, empty | 3 (code): `GET /`, `GET /api/state`, `GET /api/mine` | 635 + 496 + 495 = 1,626 (M) | 35,277 (B) + 432 (R) + 110 (M) = 35,819 |
+| before, every place taken | 3 (code) | 1,626 (M) | 35,277 (B) + 2,804 (B) + 110 (M) = 38,191 |
+| now, empty | 1: `GET /` (M, `front sync` part B) | 635 (M) | 19,179 (M) |
+| now, every place taken | 1 | 635 (M) | 20,108 (M) |
+
+The old page asked `/api/mine` on every device that had never answered "none" before
+(`hasMine` was true while `localStorage` was empty). The page was sent uncompressed (35,125 B of
+body, 152 of head). The empty `/api/state` was not in `docs/BASELINE.md`: 432 B is today's answer
+(410 B, `old_state_resp_empty`) plus the 22 B of head that #99 removed (157 B against 135 B, "The
+answer to GET /s" above); the body may have differed by a few bytes. 110 B is today's `[]` of
+`/api/mine`; the baseline's head was longer (before #99) and was not measured. The 635 B of the
+browser's `GET /` do not depend on the server, so they hold for both columns.
+
+### An hour of a tab nobody touches
+
+| | questions | up | down | in all |
+|---|---:|---:|---:|---:|
+| before | 240 (code: `setInterval` of 15 s while visible) | 240 x 531 (R) = 127,440 | 240 x 74 (B) = 17,760 | 145,200 (C) |
+| now, the first hour from loading | 15 (M, `asks_h_idle`) | 15 x 457 (M) = 6,855 | 15 x 60 (M) = 900 | 7,755 (C) |
+| now, every later hour | 12 (C, one per `CAP` of 300 s) | 5,484 | 720 | 6,204 (C) |
+| hidden, before / now | 0 / 0 questions (code / M, `asks_h_hidden`); the 15 s timer still woke 240 times an hour (M by #40 on the page before it, docs/CLIENT_COST.md), the new page's 0 times (M, `wakes_h_hidden`) | | | 0 |
+
+531 B is the old question: `GET /api/state` as this browser sends the same `fetch` (496 B, M,
+`old_state_req_bytes`, with a Referer the old page did not suppress) plus the 35 B of the
+`If-None-Match` header that revalidation adds. That header is reconstructed: through the
+harness's proxy Chromium 153 did **not** revalidate (`old_poll_inm` false, in all three runs) and
+got the whole state again, 1,618 B at 46 runners (`old_poll_resp_bytes`), although the answer
+carries an `ETag` and `Cache-Control: no-cache`, as the baseline's did. The proxy answers the
+browser in HTTP/1.0 (Python's `http.server`), which may be the reason; it is not settled. If a
+real browser behaved the same at the baseline, the old hour was 240 x (496 + 2,804) =
+792,000 B at full state, not 145,200; the table keeps the 304 of `docs/BASELINE.md`, the
+smaller and safer number for "before". The page no longer asks `/api/state`, so nothing now
+depends on it.
+
+### An hour of a tab in use (touched every 2 s, nothing changes)
+
+| | questions | up | down | in all |
+|---|---:|---:|---:|---:|
+| before | 240 (code) | 127,440 (R) | 17,760 (B) | 145,200 (C) |
+| now | 226 (M, `asks_h_active`) | 226 x 457 = 103,282 | 226 x 60 = 13,560 | 116,842 (C) |
+
+A change in that hour makes its one answer 100 B instead of 60 ("The answers byte by byte"), and
+the wait after it is `BASE`, which a tab in use already has.
+
+### A two-minute visit, every place taken
+
+| | requests | up | down |
+|---|---|---:|---:|
+| before | 3 + 8 questions = 11 (code) | 1,626 + 8 x 531 = 5,874 (R) | 38,191 + 8 x 74 = 38,783 (B, R) |
+| now | 1 + 3 questions = 4 (M, `asks_2min`) | 635 + 3 x 457 = 2,006 (C) | 20,108 + 3 x 60 = 20,288 (C) |
+
+A five-minute visit asks 4 times (M, `asks_5min`): `GET /` and 4 questions, 2,463 B up and 20,348
+B down (C), where the old page asked 20 times.
+
+### One registration as a guest (the page already open)
+
+| | requests | up | down |
+|---|---|---:|---:|
+| before (d738b4b) | 3 (code): `POST /api/register`, then `load()`: `GET /api/state` (200, the state changed) and `GET /api/mine` | the POST not measured; 496 + 495 = 991 for the two others (M) | not measured; `/api/state` alone was up to 2,804 B (B, full state) |
+| before #41 | 3: the POST, `GET /s/<N>`, `GET /api/mine` (proxy log, "The visitor's own changes") | | |
+| now | 1: `POST /api/register` (M, `front sync` part B) | 703 (M) | 1,093 (M) |
+| now, another visitor registered just before | 2: the POST and one `GET /s/<N>` past the cache (M) | 1,187 (M) | 1,217 (M) |
+| now, cancelling it from the list | 1: `POST /api/mine/cancel` (M) | 671 (M) | 175 (M) |
+
+The answer of 1,093 B carries the QR matrix and the version. Before, the QR code needed one more
+request the first time the visitor opened it: `GET /qr.js`, 20,387 B of body (B); now none.
+
+### One registration through an account
+
+Accounts did not exist at the baseline; before #41 every action of an account cost 4 requests
+(the POST, `GET /s/<N>`, `GET /api/mine`, `GET /api/account/me`).
+
+| Now (M, `front sync` part B) | requests | up | down |
+|---|---|---:|---:|
+| log in | 1: `POST /api/account/login` | 657 | 546 |
+| register (VIP) | 1: `POST /api/account/reg` | 689 | 885 |
+| together | 2 | 1,346 | 1,431 |
+| an edit to another race | 1 | 690 | 879 |
+| cancelling | 1 | 675 | 128 |
+| log out | 1 | 664 | 192 |
+
+### An hour after everything has closed
+
+| | requests in that hour | up | down |
+|---|---|---:|---:|
+| before | 240 (code: the old page had no final state and asked for ever) | 127,440 (R) | 17,760 (B) |
+| now, a tab open across the moment | the one question the server answers FINAL, then 0 in an hour of touches, returns and events (M, `front sync`, FINAL from the server's clock) | 456, then 0 | 86, then 0 |
+| now, a visitor who arrives after the moment | `GET /`, then 0 in an hour (M, the same part) | 635, then 0 | 19,227 (3 runners), then 0 |
+
+So once the last race has closed, an open tab costs the server nothing, for every hour and day
+after, where the old page cost 145,200 B an hour for as long as it stayed open.
+
+### TCP and IP, and what one request costs on a link
+
+The server answers one request per connection, so every request above is also one TCP connection:
+10 packets for a small exchange (measured on loopback, `packets_fixed` in docs/COST_MODEL.md),
+536 B of IPv4 and TCP headers (computed: 10 x 52 + 16). One question is then 457 + 60 + 536 =
+1,053 B on the link (C), and the idle first hour 15 x 1,053 = 15,795 B (C) against
+240 x (605 + 536) = 273,840 B before (C). A request saved saves its 536 B as well as its bytes.
+
+### What was not measured, and what it would add
+
+- **A real network.** Everything ran on loopback: no loss, no retransmission, no Ethernet
+  framing (38 B per frame with preamble and gap), IPv4 only (IPv6 adds 20 B per packet). The TCP
+  and IP bytes above are computed from loopback packet counts. A real network adds time (two round
+  trips per request on a new connection), not HTTP bytes; the public test's uplink speed is not
+  known, so docs/COST_MODEL.md still assumes 100 Mbit/s.
+- **A real phone, or another browser.** Only headless Chromium on Linux was observed. Chrome on
+  Android sends the same headers with other values (`sec-ch-ua-mobile: ?1`, a platform of
+  `"Android"`, a different User-Agent), a few bytes either way; Safari sends no `sec-ch-ua`
+  headers, so its question is smaller (estimate, over 100 B less). A phone also freezes tabs in
+  the background more readily than a desktop, which can only lower the questions per hour. The
+  `Host` of the public test is a domain, not `127.0.0.1:` and a port: each request grows or
+  shrinks by the difference in length.
+- **TLS in front of the tunnel.** The visitor talks HTTPS (HTTP/2 or HTTP/3) to the tunnel's
+  edge, not HTTP/1.1 to the server: a TLS handshake with the certificate chain on each new
+  connection (a few kilobytes, estimate), then one connection for many requests with the headers
+  compressed against the previous request (HPACK, QPACK), so a repeated question costs the visitor
+  far less than 457 B. The edge talks to the tunnel daemon, and the daemon to the server over the
+  virtual link in HTTP/1.1, with headers of its own added to every request (the visitor's address,
+  a request id, the forwarded scheme: a few hundred bytes, estimate). The server's own link
+  therefore carries somewhat more than the tables above, and the visitor's less. None of this has
+  been captured; `deploy/tunnel.sh` and a capture on `d2tap0` (docs/DEPLOYMENT.md) can measure the
+  server's side during the public test.

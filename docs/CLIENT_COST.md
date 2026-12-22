@@ -42,7 +42,10 @@ again, whatever happens). After each step the page asks (its own `ask`, called a
 coins' labels; the proxy compares them with `GET /api/state` and prints one line per step with the
 `/s` answers the page received. The steps wait 5.5 s, longer than the 5 s a browser may keep an
 answer (`Cache-Control: max-age=5`), except the page's own cancel, which must get past the cache by
-itself. The run also fails if the page asked `/api/state` at all.
+itself. The run also fails if the page asked `/api/state` at all. Under every step of a visitor's own
+action (part B), the first load (part B) and the steps of `C: FINAL from the server's clock`, a `weight:` line gives the
+requests in the proxy's log, their bytes up as the browser sent them and the server's answers
+down (`Proxy.wire`; docs/STATE-PROTOCOL.md, "Measured").
 
 Page B checks when the page asks (docs/STATE-PROTOCOL.md, "When the page asks"), every row of
 its state machine, one step per row. It runs on a simulated clock: the head part of
@@ -116,6 +119,9 @@ their bounding box.
 | `asks_h_idle`, `asks_h_hidden`, `asks_h_active` | questions (`GET /s/<N>`) the page asks in one hour: visible and left alone from loading, hidden, touched every 2 s | the extra load on the simulated clock; questions the browser answers from its cache count too |
 | `wakes_h_hidden` | timer callbacks of the questions during the hidden hour | the same load |
 | `ask_req_bytes`, `ask_req_headers`, `ask_resp_bytes` | one question: the request (request line and headers), the names of its headers, the whole answer | the proxy keeps the request as received; Python sends it again to the server and counts what comes back |
+| `asks_2min`, `asks_5min` | questions in the first 2 and 5 minutes of the tab left alone | the same load; `asks_h_idle` is counted in three parts (2, 5, 60 minutes) |
+| `page_req_bytes`, `page_resp_empty`, `page_resp_46`, `page_resp_full` | the browser's `GET /` of that load, and the server's whole answer to it with no registrations, with the 46 of the harness and with every place taken | `Proxy.wire`: the request as received, sent once more byte for byte (with its `Accept-Encoding`) to this server and to two servers of `scripts/harness.py`, empty and full |
+| `old_state_req_bytes`, `old_state_resp_empty`, `old_state_resp_46`, `old_state_resp_full`, `old_poll_req_bytes`, `old_poll_inm`, `old_poll_resp_bytes`, `old_mine_req_bytes`, `old_mine_resp_bytes` | what the page of docs/BASELINE.md asked, sent by the same browser with the same calls: `/api/state`, `/api/state` again (whether it carried `If-None-Match`), `/api/mine` | `legacy` in `test/front_sync.js`, at the end of the same load; today's server answers |
 
 ## Baseline
 
