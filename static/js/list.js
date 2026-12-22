@@ -45,7 +45,7 @@ async function drop(b,p,idle){
   burst(b,races[p.r].c);
   const res=await post(p.acct?'/api/account/reg/cancel':'/api/mine/cancel',{num:p.num}).catch(()=>null);
   if(!res||!res.ok)info.textContent=res?errText((await res.json()).error).toUpperCase():'NEMA VEZE SA SERVEROM';
-  load();
+  ask(1);
 }
 list.addEventListener('click',e=>{const b=e.target.closest('.cx'),p=b&&people.find(p=>p.num===+b.dataset.num);if(p)drop(b,p,X)});
 

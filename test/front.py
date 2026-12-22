@@ -4,6 +4,7 @@
   ./scripts/dev.sh front cost [--check] [--json FILE]   numbers per viewport (docs/CLIENT_COST.md)
   ./scripts/dev.sh front shots DIR                      deterministic screenshots, one PNG per case
   ./scripts/dev.sh front diff DIR_A DIR_B [--max N]     compare two sets of screenshots pixel by pixel
+  ./scripts/dev.sh front sync                           the page's copy of the state against the server
 
 How it sees inside the page without a debugging protocol: the real server runs on a free port with
 a temporary data folder, and a small proxy stands in front of it, the way a caching proxy would.
@@ -38,6 +39,7 @@ SHARED = Path(os.environ.get("MARATHON_SHARED") or Path.home() / ".cache" / "d2-
 LOCK = str(SHARED / "heavy.lock")
 PROBE = (ROOT / "test" / "front_probe.js").read_text(encoding="utf-8")
 HEAD, TAIL = PROBE.split("//---TAIL---\n")
+SYNC_HEAD, SYNC_TAIL = (ROOT / "test" / "front_sync.js").read_text(encoding="utf-8").split("//---TAIL---\n")
 
 VIEWPORTS = ["320x568", "390x844", "1280x800"]
 RUNS = 3  # loads per viewport; every key that does not end in _ms must repeat exactly
@@ -47,7 +49,7 @@ RUNS = 3  # loads per viewport; every key that does not end in _ms must repeat e
 # measured last (docs/CLIENT_COST.md, "Changes"). A change that improves a number
 # tightens its limit in the same pull request, so the improvement cannot be lost by accident.
 BUDGET = {
-    "page_bytes": 45829, "page_bytes_gz": 16923, "script_bytes": 30525, "script_bytes_gz": 12390,
+    "page_bytes": 46564, "page_bytes_gz": 17283, "script_bytes": 31260, "script_bytes_gz": 12752,
     "style_bytes": 10863, "style_bytes_gz": 3428,
     "nodes": 2935, "svg_nodes": 2652, "anims": 73, "raf_s": 0, "timer_s": 8, "put_s": 8, "put_s_covered": 0,
     "inner_load": 267148, "inner_click": 129302, "inner_key": 0, "inner_dialog": 144391,
@@ -139,6 +141,9 @@ class Proxy:
     def __init__(self, upstream, cookie):
         self.upstream, self.cookie = upstream, cookie
         self.reports = []
+        # `sync` mode: another script is injected, POST /__sync goes to on_sync, and every
+        # request the page makes is logged as (method, path, status, body).
+        self.inject, self.on_sync, self.log = (HEAD, TAIL), None, []
         self.got = threading.Event()
         proxy = self
 
@@ -167,6 +172,9 @@ class Proxy:
             self.got.set()
             self.answer(h, 204, [], b"")
             return
+        if h.command == "POST" and path == "/__sync":
+            self.answer(h, 200, [("Content-Type", "application/json")], json.dumps(self.on_sync(json.loads(body))).encode())
+            return
         # Accept-Encoding is never forwarded, so the HTML arrives uncompressed and can be edited.
         sent = {k: h.headers[k] for k in ("Cookie", "Content-Type", "If-None-Match") if h.headers.get(k)}
         conn = http.client.HTTPConnection("127.0.0.1", self.upstream, timeout=10)
@@ -174,11 +182,13 @@ class Proxy:
         r = conn.getresponse()
         data = r.read()
         conn.close()
+        self.log.append((h.command, h.path, r.status, data if h.path.startswith("/s") else b""))
         keep = ("Content-Type", "Set-Cookie", "ETag", "Cache-Control", "Content-Disposition")
         headers = [(k, v) for k, v in r.getheaders() if k.title() in [x.title() for x in keep]]  # drops CSP too
         if r.status == 200 and path == "/":
             i = data.find(b"<script")
-            data = data[:i] + b"<script>" + HEAD.encode() + b"</script>" + data[i:] + b"<script>" + TAIL.encode() + b"</script>"
+            head, tail = self.inject
+            data = data[:i] + b"<script>" + head.encode() + b"</script>" + data[i:] + b"<script>" + tail.encode() + b"</script>"
             q = urllib.parse.parse_qs(query)
             if q.get("old") == ["1"] or q.get("scene") == ["old"]:
                 # Imitates a browser that does not know light-dark(): an unknown function makes
@@ -202,7 +212,7 @@ class Proxy:
 
 # ---------- Chromium, always under the machine-wide lock ----------
 
-def chromium_cost(proxy, url, size):
+def chromium_cost(proxy, url, size, limit=45):
     """Loads one page and waits up to 45 s for the probe's report. No --virtual-time-budget:
     it would falsify the clocks. The debugging port only keeps headless Chromium alive."""
     tmp = tempfile.mkdtemp(prefix="marathon-front-")
@@ -219,9 +229,9 @@ def chromium_cost(proxy, url, size):
             if p.poll() is not None:
                 raise RuntimeError(f"Chromium exited before the probe reported ({url} at {size})")
             if deadline is None and lock_is_ours(p.pid):
-                deadline = time.time() + 45
+                deadline = time.time() + limit
             if deadline and time.time() > deadline:
-                raise RuntimeError(f"no report from the probe within 45 s ({url} at {size})")
+                raise RuntimeError(f"no report from the probe within {limit} s ({url} at {size})")
             proxy.got.wait(0.25)
         return proxy.reports[-1]
     finally:
@@ -351,6 +361,111 @@ def shots(proxy, out):
     print(f"{n} screenshots in {out}")
 
 
+# ---------- sync: the page's copy of the state against the server ----------
+
+def sync(proxy, srv):
+    """One page (390x844, owning registration 46 through its cookie) stays open while the server
+    changes. After every step the page asks (its own 15 s function, called now) and reports what it
+    shows; that must equal GET /api/state. The waits are longer than the 5 s the browser may keep
+    an answer of /s/<N> (Cache-Control: max-age=5), so every question reaches the server, except
+    after the page's own cancel, which must go past the cache by itself. Returns the failures."""
+    with open(ROOT / "data" / "citizens.csv", encoding="utf-8") as f:
+        people = list(csv.DictReader(f))
+    names = ["Polumaraton", "Trka na 10 km", "Maraton"]
+    session = {}
+
+    def register(i, race):
+        c = people[i]
+        status, _, body = srv.request("POST", "/api/register", {
+            "name": f'{c["first_name"]} {c["last_name"]}', "jmbg": c["jmbg"],
+            "email": f'runner{c["jmbg"][-5:]}@example.rs', "race": race, "shirt": "M"})
+        assert status == 201, (i, status, body)
+
+    def account(path, form):
+        status, h, body = srv.request("POST", "/api/account/" + path, form, {"Cookie": session["s"]} if "s" in session else {})
+        assert status in (200, 201), (path, status, body)
+        if h.get("set-cookie"):
+            session["s"] = h["set-cookie"].split(";")[0]
+        return json.loads(body)
+
+    def sign_up():
+        c = people[47]
+        account("register", {"username": "sync_47", "password": "password 47", "jmbg": c["jmbg"],
+                             "name": f'{c["first_name"]} {c["last_name"]}', "email": "sync47@example.rs"})
+
+    def vip():
+        session["num"] = account("reg", {"race": "21", "shirt": "M", "package": "vip"})["registration"]["num"]
+
+    def move():
+        account("reg/edit", {"num": session["num"], "race": "42", "shirt": "L"})
+
+    def many():
+        # 35 changes while the page does not ask: more than the 32 the server can answer as a list.
+        for i in range(48, 83):
+            register(i, "21" if i < 60 else "10" if i < 75 else "42")
+
+    def restart():
+        srv.stop()
+        srv.start()
+
+    # (what the step does, the server change, what the page does next); the observation after
+    # step k is checked at the start of step k + 1.
+    steps = [
+        ("first load", lambda: register(46, "10"), "poll"),
+        ("a guest registers", sign_up, "poll"),
+        ("an account is opened (nothing public)", vip, "poll"),
+        ("a VIP registration", move, "poll"),
+        ("an edit to another race (remove + put)", None, "click"),
+        ("the page cancels its own registration", many, "poll"),
+        ("35 changes while the page did not ask", restart, "poll"),
+        ("the server restarted", lambda: register(83, "21"), "poll"),
+        ("a registration after the restart", None, None),
+    ]
+    bad, marks = [], [0]
+
+    def expected():
+        s = srv.request("GET", "/api/state")[2]
+        s = json.loads(s)
+        rows = [[e[0], e[1], 1 if len(e) > 3 and e[3] else 0, 0] for e in s["list"]]
+        vtaken = [sum(1 for e in s["list"] if e[2] == i and len(e) > 3 and e[3]) for i in range(3)]
+        free = [r["capacity"] - r["taken"] for r in s["races"]]
+        vfree = [s["vip"] - v for v in vtaken]
+        coins = [f"{names[i]}, {free[i]} slobodnih mesta, {vfree[i]} VIP" for i in range(3)]
+        return {"rows": rows, "info": f"3 TRKE · {sum(free)} SLOBODNIH MESTA · {sum(vfree)} VIP", "coins": coins}
+
+    def on_sync(report):
+        k = report["step"]
+        name, change, then = steps[k]
+        want, got = expected(), report["seen"]
+        asked = [(m, p, st, b) for m, p, st, b in proxy.log[marks[0]:] if p.startswith(("/s", "/api/state"))]
+        marks[0] = len(proxy.log)
+        ok = got == want
+        if not ok:
+            bad.append(name)
+        answers = "; ".join(f"{p} {st} {len(b)} B {b[:3].decode()!r}" for _, p, st, b in asked) or "no question"
+        print(f'  {"ok  " if ok else "FAIL"} {name}: {len(got["rows"])} rows  [{answers}]')
+        if not ok:
+            print(f"       page   {json.dumps(got, ensure_ascii=False)[:600]}\n       server {json.dumps(want, ensure_ascii=False)[:600]}")
+        if change:
+            change()
+        if then is None:
+            proxy.reports.append({"done": True})
+            proxy.got.set()
+            return {"done": True}
+        if then == "click":
+            return {"click": session["own"], "wait": 1500}
+        return {"poll": True, "wait": 5500}
+
+    status, _, mine = srv.request("GET", "/api/mine", headers={"Cookie": proxy.cookie})
+    session["own"] = json.loads(mine)[0]["num"]
+    proxy.inject, proxy.on_sync = (SYNC_HEAD, SYNC_TAIL), on_sync
+    chromium_cost(proxy, f"http://127.0.0.1:{proxy.port}/?own=1", "390x844", limit=120)
+    if any(p.startswith("/api/state") for _, p, _, _ in proxy.log):
+        bad.append("the page requested /api/state")
+        print("  FAIL the page requested /api/state")
+    return bad
+
+
 # ---------- diff: a small PNG decoder ----------
 
 def png_pixels(path):
@@ -461,7 +576,7 @@ def main():
         if len(args) != 2:
             sys.exit(__doc__)
         sys.exit(1 if diff(Path(args[0]), Path(args[1]), most) else 0)
-    if mode not in ("cost", "shots"):
+    if mode not in ("cost", "shots", "sync"):
         sys.exit(__doc__)
     if not shutil.which("chromium"):
         print("Chromium is not installed (no `chromium` on PATH), so the page cannot be measured.")
@@ -473,6 +588,10 @@ def main():
             sys.exit(__doc__)
         with_server(binary, lambda proxy, srv: shots(proxy, Path(args[0])))
         return
+    if mode == "sync":
+        bad = with_server(binary, sync)
+        print("sync: " + ("ok" if not bad else f"{len(bad)} step(s) differ"))
+        sys.exit(1 if bad else 0)
     json_file = option(args, "--json", None)
     results = with_server(binary, cost)
     show(results)

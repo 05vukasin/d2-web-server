@@ -43,7 +43,8 @@ curl -s $U/api/state | python3 -c 'import json,sys; s=json.load(sys.stdin); [pri
 ```
 
 prints `21 km: 30 free of 30`, `10 km: 40 free of 40`, `42 km: 20 free of 20`. *Say:* the page
-reads the same `GET /api/state` every 15 s; an unchanged state answers `304` without a body.
+reads the same numbers from `GET /s` (the line format, docs/STATE-PROTOCOL.md) and then asks
+`GET /s/<version>` every 15 s; an unchanged state answers `204` without a body.
 
 **5. A registration and its text file.**
 

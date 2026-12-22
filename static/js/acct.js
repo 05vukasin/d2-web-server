@@ -11,7 +11,7 @@ let acct=null,acctRegs=[],mode=false,relog='';
 const auth=$('acct'),aErr=$('a-err'),sw=$('a-sw'),aGo=$('a-go');
 /* the same yellow button as the registration form's, as its own element */
 aGo.innerHTML=submit.innerHTML;
-/* Called by load() after the public state changed. A 401 means the server no longer knows the
+/* Called by ask() after the public state changed. A 401 means the server no longer knows the
    session (logged out elsewhere, expired, or the server restarted). */
 async function fetchAcct(){
   if(!flag.get())return;
@@ -53,7 +53,7 @@ function openAcct(n,msg=''){
 }
 async function logout(){
   await post('/api/account/logout').catch(()=>0);
-  gone();lastState='';load();
+  gone();ask(1);
 }
 /* every chip with data-a inside the popup */
 dlg.addEventListener('click',e=>{
@@ -62,7 +62,7 @@ dlg.addEventListener('click',e=>{
   if(a==='b')openMy();
   if(a==='o')logout();
   if(a==='f'){openForm();frame()}
-  /* the registration by its number now: after an edit it may have a new one (load) */
+  /* the registration by its number now: after an edit it may have a new one (ask) */
   if(a==='q')showQR(p);
   if(a==='e'){openForm(acctRegs.find(x=>x.num===n));frame()}
   if(a==='c')drop(b,p,X);
@@ -85,5 +85,5 @@ auth.addEventListener('submit',async e=>{
   aErr.textContent=msg;
   if(msg){shake(aGo);frame();return}
   flag.set(d.account.username);acct=d.account;auth.reset();
-  lastState='';await load();openMy();
+  await ask(1);openMy();
 });
