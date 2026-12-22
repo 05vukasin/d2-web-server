@@ -1,13 +1,50 @@
 //! Dates without external libraries: days since 1970-01-01 and Belgrade time (CET/CEST).
 
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// The current time in seconds since 1970-01-01 UTC.
+/// Seconds added to the real clock. Zero in normal use; set once at start-up from `FAKE_NOW`
+/// so that the 48-hour rule can be tested and shown without waiting for April 2027.
+/// (Not called `offset`: that name is Belgrade's distance from UTC.)
+static SHIFT: AtomicI64 = AtomicI64::new(0);
+
+pub fn set_shift(seconds: i64) {
+    SHIFT.store(seconds, Ordering::Relaxed);
+}
+
+pub fn shift() -> i64 {
+    SHIFT.load(Ordering::Relaxed)
+}
+
+/// The current time in seconds since 1970-01-01 UTC, moved by the test shift if one is set.
 pub fn now() -> i64 {
-    SystemTime::now()
+    let real = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+        .unwrap_or(0);
+    real + shift()
+}
+
+/// `YYYY-MM-DDTHH:MM` in Belgrade local time -> Unix seconds, or `None` if it is not a real moment.
+pub fn parse_local(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    if b.len() != 16 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' {
+        return None;
+    }
+    // Every other byte must be a digit; `parse` alone would also accept a leading `+`.
+    let digits = |from: usize, to: usize| -> Option<u32> {
+        let part = &s[from..to];
+        if !part.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        part.parse().ok()
+    };
+    let (y, m, d) = (digits(0, 4)? as i32, digits(5, 7)?, digits(8, 10)?);
+    let (h, min) = (digits(11, 13)?, digits(14, 16)?);
+    if !is_valid(y, m, d) || h >= 24 || min >= 60 {
+        return None;
+    }
+    Some(local_to_unix(y, m, d, h, min))
 }
 
 pub fn is_leap(y: i32) -> bool {
@@ -109,5 +146,17 @@ mod tests {
         assert_eq!(t.rem_euclid(86400), 7 * 3600);
         // 2026-12-22 12:00 (winter, +1h) is 11:00 UTC.
         assert_eq!(local_to_unix(2026, 12, 22, 12, 0).rem_euclid(86400), 11 * 3600);
+    }
+
+    // No test here calls `set_shift`: tests run in parallel and share the clock.
+    // The shift itself is proven end to end (test/e2e.py, "clock").
+    #[test]
+    fn parses_local_time() {
+        assert_eq!(parse_local("2027-04-15T09:00"), Some(local_to_unix(2027, 4, 15, 9, 0)));
+        assert_eq!(parse_local("2027-04-15T9:00"), None); // wrong length
+        assert_eq!(parse_local("2027-04-15T09:00:00"), None); // wrong length
+        assert_eq!(parse_local("2027-13-15T09:00"), None); // month 13
+        assert_eq!(parse_local("2027-04-15T24:00"), None); // hour 24
+        assert_eq!(parse_local("2027-04-15 09:00"), None); // wrong separator
     }
 }

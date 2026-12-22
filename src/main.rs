@@ -60,6 +60,17 @@ fn main() -> std::io::Result<()> {
     let addr = std::env::var("ADDR").unwrap_or_else(|_| "127.0.0.1:7878".to_string());
     let data = std::env::var("DATA").unwrap_or_else(|_| "data".to_string());
 
+    // Testing only: FAKE_NOW=2027-04-15T09:00 (Belgrade time) starts the clock at that moment.
+    // It is read before the state is built, so the first snapshot already carries the skew.
+    if let Ok(fake) = std::env::var("FAKE_NOW") {
+        let Some(at) = date::parse_local(&fake) else {
+            eprintln!("FAKE_NOW must look like 2027-04-15T09:00");
+            std::process::exit(2);
+        };
+        date::set_shift(at - date::now());
+        eprintln!("WARNING: FAKE_NOW is set, the clock is shifted by {} seconds (testing only)", date::shift());
+    }
+
     // Load the citizens database and replay every registration stored on disk.
     let app = Arc::new(App::open(&data)?);
 

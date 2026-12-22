@@ -24,6 +24,11 @@ All data in this repository is synthetic. This is a school project, not an offic
 `ADDR` and `DATA` change the listening address and the data folder:
 `ADDR=127.0.0.1:8080 DATA=/tmp/try ./scripts/dev.sh run`.
 
+For testing only, `FAKE_NOW=2027-04-15T09:00` (Belgrade local time) starts the server's clock at that
+moment; it keeps running from there. The server prints a warning with the shift in seconds, and a
+malformed value stops it with exit code 2. This makes the 48-hour rule and the statuses `locked` and
+`finished` reachable before the race.
+
 Every pull request is checked by GitHub Actions with the same `./scripts/dev.sh check`, plus a
 size report in the job summary; no benchmarks run there because shared runners are too noisy.
 
@@ -79,7 +84,7 @@ python3 test/fill.py empty    # cancel what the script registered
 | Request | Answer |
 |---|---|
 | `GET /` | the page |
-| `GET /api/state` | races and the public start list; `ETag` and `304` when nothing changed |
+| `GET /api/state` | races and the public start list; `ETag` and `304` when nothing changed; with `FAKE_NOW` it ends with `"skew":<seconds>` |
 | `POST /api/register` (`name, jmbg, email, race, shirt`) | `201` with the registration, the cancellation code and the receipt; sets the cookie |
 | `GET /api/mine` | registrations this device holds a cookie for |
 | `POST /api/mine/cancel` (`num`, optional `code`) | cancels a registration |

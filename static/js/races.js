@@ -27,7 +27,7 @@ const closed=r=>days(r.start)<=0;
 const coins=(cur)=>races.map((r,i)=>`<button class="tok" type="button" data-i="${i}" aria-pressed="${i===cur}" ${free(r)&&!closed(r)?'':'disabled'} aria-label="${r.name}, ${free(r)} slobodnih mesta">${coin(r)}</button>`).join('');
 const tokens=$('tokens'),info=$('info');
 let sel=-1;
-function days(d){return Math.max(0,Math.ceil((d-48*3600e3-Date.now())/864e5))}
+function days(d){return Math.max(0,Math.ceil((d-48*3600e3-(Date.now()+skew*1e3))/864e5))}
 function drawTop(){
   tokens.innerHTML=coins(sel).replaceAll(' disabled','');tokens.classList.toggle('sel',sel>=0);
   if(sel<0){info.textContent=`3 TRKE · ${races.reduce((s,r)=>s+free(r),0)} SLOBODNIH MESTA`;return}
