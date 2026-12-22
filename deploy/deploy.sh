@@ -22,7 +22,6 @@ set -euo pipefail
 VM_DIR="${D2_VM_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/d2-vm}"
 GUEST_IP="${D2_GUEST_IP:-10.77.0.2}"
 PORT=8080          # must match ADDR in deploy/guest/env
-METRICS_PORT=9101  # must match METRICS_ADDR in deploy/guest/env
 KEEP_RELEASES=5
 KEEP_BACKUPS=10
 DRY_RUN="${D2_DRY_RUN:-0}"
@@ -42,7 +41,6 @@ DATA=/var/lib/d2
 JOURNAL="$DATA/registrations.log"
 BACKUP_DIR="$DATA/backup"
 STATE_URL="http://$GUEST_IP:$PORT/api/state"
-METRICS_URL="http://$GUEST_IP:$METRICS_PORT/metrics"
 
 # --- Helpers -------------------------------------------------------------------------------------
 
@@ -100,32 +98,19 @@ set_link() {
 
 # --- Reading the state ---------------------------------------------------------------------------
 
-# Fills CUR_VERSION and CUR_REGS from the metrics endpoint (empty if the build has none) and
-# CUR_COUNT from the public state (the number of entries in "list"; empty if it does not answer).
-CUR_VERSION="" CUR_REGS="" CUR_COUNT=""
+# Fills CUR_COUNT from the public state: the number of entries in "list" (empty if it does not
+# answer). There is no metrics endpoint; the public state is the only counter the server offers.
+CUR_COUNT=""
 capture_counters() {
-    local metrics
-    CUR_VERSION="" CUR_REGS="" CUR_COUNT=""
-    note "+ curl -s --max-time 2 $METRICS_URL   (d2_state_version, d2_registrations_active)"
+    CUR_COUNT=""
     note "+ curl -s --max-time 2 $STATE_URL | python3: number of entries in \"list\""
     dry && return 0
-    # A registrations metric may be split by labels (one line per race); the lines are added up.
-    metrics="$(curl -s --fail --max-time 2 "$METRICS_URL" 2>/dev/null | awk '
-        $1 == "d2_state_version" { v = $2 }
-        $1 == "d2_registrations_active" || index($1, "d2_registrations_active{") == 1 { r += $2; seen = 1 }
-        END { if (v != "") print v, (seen ? r : "") }' || true)"
-    if [[ -n "$metrics" ]]; then
-        read -r CUR_VERSION CUR_REGS <<<"$metrics"
-    fi
     CUR_COUNT="$(curl -s --fail --max-time 2 "$STATE_URL" 2>/dev/null |
         python3 -c 'import json, sys; print(len(json.load(sys.stdin)["list"]))' 2>/dev/null || true)"
 }
 
 describe_counters() {
-    local text="registrations in the state: ${CUR_COUNT:-unknown}"
-    [[ -n "$CUR_VERSION" ]] && text+=", d2_state_version $CUR_VERSION"
-    [[ -n "$CUR_REGS" ]] && text+=", d2_registrations_active $CUR_REGS"
-    note "$text"
+    note "registrations in the state: ${CUR_COUNT:-unknown}"
 }
 
 # Prints "<size> <SHA-256 of the first <size> bytes>" of the journal, or "0 -" if there is none.
@@ -196,7 +181,7 @@ restart_measured() {
 }
 
 # Step 10. Compares with BEFORE_* and returns non-zero if the new release does not serve.
-BEFORE_VERSION="" BEFORE_REGS="" BEFORE_COUNT="" BEFORE_SIZE=0 BEFORE_SHA="-"
+BEFORE_COUNT="" BEFORE_SIZE=0 BEFORE_SHA="-"
 verify() {
     local failed=0 active code sha
     active="$(remote_out "systemctl is-active d2 || true")"
@@ -213,14 +198,6 @@ verify() {
     [[ "$code" == 200 ]] || { note "GET /api/state: ${code:-no answer} (expected 200)"; failed=1; }
     capture_counters
     describe_counters
-    if [[ -n "$BEFORE_VERSION" && -n "$CUR_VERSION" ]] && ((CUR_VERSION < BEFORE_VERSION)); then
-        note "d2_state_version went back: $BEFORE_VERSION -> $CUR_VERSION"
-        failed=1
-    fi
-    if [[ -n "$BEFORE_REGS" && -n "$CUR_REGS" ]] && ((CUR_REGS < BEFORE_REGS)); then
-        note "d2_registrations_active went down: $BEFORE_REGS -> $CUR_REGS"
-        failed=1
-    fi
     if [[ -n "$BEFORE_COUNT" ]]; then
         if [[ -z "$CUR_COUNT" ]] || ((CUR_COUNT < BEFORE_COUNT)); then
             note "registrations in the state: $BEFORE_COUNT before, ${CUR_COUNT:-unknown} after"
@@ -292,7 +269,7 @@ cmd_push() {
     step 3 "record the state before the update"
     if dry || [[ "$(remote_out "systemctl is-active d2 || true")" == active ]]; then
         capture_counters
-        BEFORE_VERSION="$CUR_VERSION" BEFORE_REGS="$CUR_REGS" BEFORE_COUNT="$CUR_COUNT"
+        BEFORE_COUNT="$CUR_COUNT"
         dry || describe_counters
     else
         note "the service is not running; nothing to compare with"
@@ -419,7 +396,7 @@ cmd_rollback() {
 
     step 3 "record the state before the switch"
     capture_counters
-    BEFORE_VERSION="$CUR_VERSION" BEFORE_REGS="$CUR_REGS" BEFORE_COUNT="$CUR_COUNT"
+    BEFORE_COUNT="$CUR_COUNT"
     dry || describe_counters
     fp="$(journal_fingerprint)"
     if [[ -n "$fp" ]]; then read -r BEFORE_SIZE BEFORE_SHA <<<"$fp"; fi

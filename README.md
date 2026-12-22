@@ -138,6 +138,7 @@ python3 test/fill.py empty    # cancel what the script registered
 | `docs/COST_MODEL.md`, `scripts/capacity.py`, `scripts/bounds.py` | the cost of one visitor, the capacity it leaves per resource, and the bound for each (inputs in `docs/cost_inputs.tsv`) |
 | `scripts/dev.sh` | the only way to build and test (one build at a time, shared target directory) |
 | `deploy/`, `docs/DEPLOYMENT.md` | the reference virtual machine (1 vCPU, 1 GB) and how to create, start and stop it |
+| `deploy/tunnel.sh`, `deploy/btop.sh`, `docs/PUBLIC-TEST.md` | the short public test through a Cloudflare tunnel, and watching the machine live with `btop` |
 | `scripts/footprint.py`, `scripts/footprint.budget`, `docs/FOOTPRINT.md` | footprint report: the executable and the resident memory broken down (`./scripts/dev.sh footprint`), and its limits (`footprint check`) |
 
 ## API
