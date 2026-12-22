@@ -11,6 +11,7 @@ It needs nothing but the Python standard library.
 import calendar
 import http.client
 import json
+import resource
 import shutil
 import socket
 import subprocess
@@ -45,9 +46,11 @@ class Server:
     def env(self, extra_env=None):
         return {"ADDR": f"127.0.0.1:{self.port}", "DATA": str(self.data), "PATH": "/usr/bin:/bin", **(extra_env or {})}
 
-    def start(self, extra_env=None):
+    def start(self, extra_env=None, preexec_fn=None):
+        """`preexec_fn` runs in the child before the server starts, e.g. to lower a limit."""
         env = self.env(extra_env)
-        self.proc = subprocess.Popen([str(self.binary)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.proc = subprocess.Popen([str(self.binary)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                     preexec_fn=preexec_fn)
         for _ in range(100):
             try:
                 socket.create_connection(("127.0.0.1", self.port), timeout=0.2).close()
@@ -247,6 +250,8 @@ def run(srv):
 
     section_clock(srv, code_103, people)
 
+    section_out_of_fds(srv.binary)
+
     loadgen_checks(srv, Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / ".bin" / "server").resolve().parent / "loadgen")
 
 
@@ -284,6 +289,49 @@ def section_clock(srv, petar_code, people):
     check("a malformed FAKE_NOW stops the server with exit code 2", p.returncode == 2, p.returncode)
 
     srv.start()
+
+
+def section_out_of_fds(binary):
+    """A server with only 40 file descriptors, flooded with idle connections. Tokens used to
+    open /dev/urandom per registration, so a full descriptor table failed the registration and
+    poisoned the state lock for good. Runs on its own server and data folder."""
+    print("out of file descriptors")
+    data = Path(tempfile.mkdtemp(prefix="marathon-e2e-fds-"))
+    shutil.copy(ROOT / "data" / "citizens.csv", data / "citizens.csv")
+    srv = Server(binary, data)
+    srv.start(preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (40, 40)))
+    flood = []
+    try:
+        # 1) R connects first and gets a worker, but sends nothing yet.
+        r = socket.create_connection(("127.0.0.1", srv.port), timeout=5)
+        # 2) 80 idle connections: more than the server has descriptors for. The kernel completes
+        #    the handshakes the server cannot accept and keeps them in the listen queue.
+        flood = [socket.create_connection(("127.0.0.1", srv.port), timeout=5) for _ in range(80)]
+        time.sleep(0.3)
+        # 3) A complete registration on R, well within the server's 3-second read timeout.
+        body = urllib.parse.urlencode({**ANA, "race": "10", "shirt": "M"}).encode()
+        r.sendall(b"POST /api/register HTTP/1.1\r\nHost: x\r\nContent-Type: application/x-www-form-urlencoded\r\n"
+                  + b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
+        try:
+            answer = r.recv(4096)
+        except OSError as e:
+            answer = repr(e).encode()
+        r.close()
+        check("registration succeeds while the server is out of file descriptors",
+              answer.startswith(b"HTTP/1.1 201"), answer[:80])
+
+        [c.close() for c in flood]
+        flood = []
+        time.sleep(0.3)
+        try:
+            status, _, mine = srv.json("GET", "/api/mine")
+        except (OSError, http.client.HTTPException, ValueError) as e:
+            status, mine = None, repr(e)
+        check("the server still answers /api/mine after the flood", (status, mine) == (200, []), (status, mine))
+    finally:
+        [c.close() for c in flood]
+        srv.stop()
+        shutil.rmtree(data, ignore_errors=True)
 
 
 def loadgen_checks(srv, binary):
