@@ -9,15 +9,18 @@
 //! Each connection is in one of these states (`conns::State`):
 //!
 //! ```text
-//! accept -> Reading --request complete--> answer -> write --all sent--> close
-//!             |   \                                     \--would block--> Writing --all sent--> close
-//!             |    \--request invalid--> fixed error answer, shut down our side -> Draining -> close
+//! accept -> Reading --request complete--> answer ----------> write --all sent--> close
+//!             |  |  \                                       ^     \--would block--> Writing --all sent--> close
+//!             |  |   \--needs a helper--> Handling --answer--/
+//!             |  |                           \--error or hang-up--> close
+//!             |   \--request invalid--> fixed error answer, shut down our side -> Draining -> close
 //!             \--client closed, error or deadline--> close
 //! ```
 //!
 //! Reading it from the top: `run` sets up, `turn` is one sleep and everything that follows it,
 //! `accept_some` takes new connections, `advance` moves one connection as far as it can go
-//! without waiting, and `write_some` is the one place that writes to a socket.
+//! without waiting, `hand_off` and `deliver` take a request to a helper thread and its answer
+//! back, and `write_some` is the one place that writes to a socket.
 //!
 //! Level-triggered epoll, chosen on purpose: the kernel reports a socket on every `epoll_wait`
 //! for as long as it is ready, so the loop may read once per wake-up and never lose an event.
@@ -26,9 +29,10 @@
 //! that the interest must always match the state: a connection that is not being read must not
 //! be watched for "readable", or `epoll_wait` returns at once, for ever (`interest` below).
 //!
-//! Nothing on this thread may wait, except `epoll_wait` itself. A registration's `fsync` and the
-//! password hash of a log-in still run here (`http::answer_dynamic`) and stop every other client
-//! while they last; moving them to helper threads is #29 (`State::Handling` is for that).
+//! Nothing on this thread may wait, except `epoll_wait` itself. A request whose answer can wait
+//! (a registration's `fsync`, the password hash of a log-in, a lock held across either) goes to a
+//! helper thread (src/helpers.rs, `router::needs_helper`); the loop keeps only the answers that are
+//! prepared or merely chosen.
 
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, TcpListener, TcpStream};
@@ -38,10 +42,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::conns::{Conns, Output, State};
+use crate::helpers::{self, Helpers, Job, Mailbox};
 use crate::prepared::Reader;
 use crate::request::{self, Parsed};
 use crate::store::App;
-use crate::{client, errors, http, sys};
+use crate::{client, errors, http, router, sys};
 
 /// The whole request must arrive within this many seconds of accept; partial data does not
 /// extend it. While an answer is being written, each write the client accepts gives this much
@@ -51,18 +56,22 @@ pub const DEADLINE_SECS: u32 = 5;
 /// next `epoll_wait` (level-triggered), so the loop also serves the connections it already has.
 const ACCEPT_BATCH: usize = 64;
 /// The token of the listening socket. The table never hands out tokens this high (conns.rs,
-/// `RESERVED`). #29 adds TOKEN_WAKER = MAX - 1, #30 TOKEN_SIGNAL = MAX - 2.
+/// `RESERVED`). #30 adds TOKEN_SIGNAL = MAX - 2.
 const TOKEN_LISTENER: u64 = u64::MAX;
+/// The token of this loop's mailbox: its eventfd is readable when a helper has left answers.
+const TOKEN_WAKER: u64 = u64::MAX - 1;
 /// The output buffer keeps its memory between requests up to this much, and starts with the
 /// smaller amount: the same rule as the workers' buffer in src/http.rs.
 const OUT_KEEP: usize = 16 * 1024;
 const OUT_START: usize = 4 * 1024;
 
-/// Serves `listener` for ever. Returns only if `epoll` itself fails, which means a bug.
-pub fn run(listener: TcpListener, app: Arc<App>, max_conns: usize) -> io::Result<()> {
+/// Serves `listener` for ever, handing the requests that can wait to `helpers`. Returns only if
+/// `epoll` itself fails, which means a bug. Several loops (#31) can share one `Helpers`: each
+/// makes its own mailbox, and every job names the mailbox it must be answered in.
+pub fn run(listener: TcpListener, app: Arc<App>, max_conns: usize, helpers: Arc<Helpers>) -> io::Result<()> {
     // `accept` must answer "nobody is waiting" instead of waiting itself.
     listener.set_nonblocking(true)?;
-    let mut server = Loop::new(app, max_conns)?;
+    let mut server = Loop::new(app, max_conns, helpers)?;
     server.epoll.add(listener.as_fd(), sys::READABLE, TOKEN_LISTENER)?;
     loop {
         server.turn(&listener)?;
@@ -84,6 +93,12 @@ struct Loop {
     out: Vec<u8>,
     /// `TRUSTED_PROXY`, read once (src/client.rs).
     proxy: Option<IpAddr>,
+    /// The threads that answer what may wait, and where they leave the answers for this loop.
+    helpers: Arc<Helpers>,
+    mailbox: Arc<Mailbox>,
+    /// The answers taken out of the mailbox in one round. Kept between rounds, so after the first
+    /// few answers taking them allocates nothing.
+    finished: Vec<(u64, Output)>,
     /// The clock of the deadlines: whole seconds since `start`, read once per wake-up.
     start: Instant,
     now: u32,
@@ -92,24 +107,33 @@ struct Loop {
     accept_failures: u64,
     refused: u64,
     panics: u64,
+    /// Requests answered 503 because the helpers' queue was full.
+    busy: u64,
     reported_at: u32,
 }
 
 impl Loop {
-    fn new(app: Arc<App>, max_conns: usize) -> io::Result<Loop> {
+    fn new(app: Arc<App>, max_conns: usize, helpers: Arc<Helpers>) -> io::Result<Loop> {
+        let epoll = sys::Epoll::new()?;
+        let mailbox = Arc::new(Mailbox::new()?);
+        epoll.add(mailbox.waker().as_fd(), sys::READABLE, TOKEN_WAKER)?;
         Ok(Loop {
-            epoll: sys::Epoll::new()?,
+            epoll,
             conns: Conns::new(max_conns),
             reader: Reader::new(&app.published),
             app,
             scratch: vec![0u8; request::REQUEST_BUFFER].into_boxed_slice(),
             out: Vec::with_capacity(OUT_START),
             proxy: client::trusted_proxy(),
+            helpers,
+            mailbox,
+            finished: Vec::new(),
             start: Instant::now(),
             now: 0,
             accept_failures: 0,
             refused: 0,
             panics: 0,
+            busy: 0,
             reported_at: 0,
         })
     }
@@ -124,6 +148,8 @@ impl Loop {
             let event = self.epoll.event(i);
             if event.token == TOKEN_LISTENER {
                 self.accept_some(listener);
+            } else if event.token == TOKEN_WAKER {
+                self.deliver();
             } else {
                 self.on_event(event);
             }
@@ -257,7 +283,7 @@ impl Loop {
             State::Reading => self.read_request(token, peer),
             State::Writing => self.write_rest(token),
             State::Draining => self.drain(token),
-            // A helper thread holds the request (#29); nothing to do until it hands it back.
+            // A helper thread holds the request; nothing to do until its answer comes (`deliver`).
             State::Handling => Some(State::Handling),
         };
         if next.is_none() {
@@ -345,6 +371,13 @@ impl Loop {
                 // (shared bytes, never copied), else one built in `out`.
                 let set = self.reader.current(&self.app.published);
                 let hot = http::answer_prepared(&req, set);
+                // An answer that can wait (the disk, a password hash, a lock held across an
+                // fsync) is built by a helper thread, which gets its own copy of the request.
+                // Prepared answers never come here: they stay a few microseconds on this thread.
+                if hot.is_none() && router::needs_helper(&req) {
+                    let request = if pieces { std::mem::take(&mut conn.input) } else { self.scratch[..n].to_vec() };
+                    return self.hand_off(token, request);
+                }
                 let bytes: &[u8] = match &hot {
                     Some(hot) => hot.bytes(),
                     None => {
@@ -389,6 +422,70 @@ impl Loop {
         }
     }
 
+    /// Gives a complete request to a helper thread. Until its answer comes back (`deliver`), the
+    /// connection waits in state Handling: no deadline, because how long the disk or a hash takes
+    /// is not the client's fault, and watched for nothing, because a level-triggered "readable"
+    /// left on would wake the loop at once, for ever, for a client that sends more or closes. An
+    /// error or a hang-up is still reported, and closes the connection (`on_event`).
+    fn hand_off(&mut self, token: u64, request: Vec<u8>) -> Option<State> {
+        let job = Job { token, request, reply_to: Arc::clone(&self.mailbox) };
+        if self.helpers.submit(job).is_err() {
+            // QUEUE requests already wait for the helpers. Rather than queue without end, this
+            // client hears at once to try again in a second.
+            self.busy += 1;
+            return self.start_writing(token, Output::Static(helpers::busy()));
+        }
+        self.conns.get(token)?.state = State::Handling;
+        self.conns.disarm(token);
+        Some(State::Handling)
+    }
+
+    /// The mailbox's eventfd is readable: helpers have finished answers. Each one goes to its
+    /// connection. If the client left meanwhile, its connection was closed and the token now finds
+    /// nothing (the slot's generation moved on, even if a new connection lives in it): the answer
+    /// is dropped. What the request changed stays changed; a registration answered 201 is on disk.
+    fn deliver(&mut self) {
+        let mut finished = std::mem::take(&mut self.finished);
+        self.mailbox.take_all(&mut finished);
+        for (token, output) in finished.drain(..) {
+            let handling = matches!(self.conns.get(token), Some(conn) if conn.state == State::Handling);
+            if !handling {
+                continue;
+            }
+            match self.start_writing(token, output) {
+                None => {
+                    self.conns.remove(token); // all sent, or the client is gone: close
+                }
+                Some(state) => {
+                    let Some(conn) = self.conns.get(token) else { continue };
+                    if self.epoll.modify(conn.stream.as_fd(), interest(state), token).is_err() {
+                        self.conns.remove(token);
+                    }
+                }
+            }
+        }
+        self.finished = finished; // empty again, with its memory kept for the next round
+    }
+
+    /// The first write of an answer that is not prepared: a helper's, or the 503 of a full queue.
+    /// None when it is all sent or the client is gone (the caller closes); otherwise the rest is
+    /// kept and the connection waits in Writing, with a deadline, as after an inline answer.
+    fn start_writing(&mut self, token: u64, output: Output) -> Option<State> {
+        let deadline = self.deadline();
+        let conn = self.conns.get(token)?;
+        let mut sent = 0;
+        match write_some(&conn.stream, output.bytes(), &mut sent) {
+            Ok(Progress::Done) | Err(_) => None,
+            Ok(Progress::Blocked) => {
+                conn.output = output;
+                conn.sent = sent;
+                conn.state = State::Writing;
+                self.conns.rearm(token, deadline);
+                Some(State::Writing)
+            }
+        }
+    }
+
     /// Writing: the client's receive window has room again. Each write it accepts gives it
     /// another DEADLINE_SECS; a client that accepts nothing is closed when they run out.
     fn write_rest(&mut self, token: u64) -> Option<State> {
@@ -421,16 +518,17 @@ impl Loop {
 
     /// One line on standard error, at most once per second, and only when something happened.
     fn report(&mut self) {
-        if self.now == self.reported_at || self.accept_failures + self.refused + self.panics == 0 {
+        if self.now == self.reported_at || self.accept_failures + self.refused + self.panics + self.busy == 0 {
             return;
         }
         eprintln!(
-            "event loop: {} failed accepts, {} connections refused with a full table, {} handler panics",
-            self.accept_failures, self.refused, self.panics
+            "event loop: {} failed accepts, {} connections refused with a full table, {} handler panics, {} answered busy with a full helper queue",
+            self.accept_failures, self.refused, self.panics, self.busy
         );
         self.accept_failures = 0;
         self.refused = 0;
         self.panics = 0;
+        self.busy = 0;
         self.reported_at = self.now;
     }
 }
@@ -545,7 +643,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         crate::crypto::init().unwrap(); // a new journal's id is random; every Linux has /dev/urandom
         let app = Arc::new(App::open(dir.to_str().unwrap()).unwrap()); // temp_dir is valid UTF-8 here
-        let mut server = Loop::new(app, 16).unwrap();
+        // No request of this test reaches a helper; one is started because the loop needs them.
+        let handle: helpers::Handle = Arc::new(|_: &[u8]| Output::Static(errors::for_status(500)));
+        let helpers = Arc::new(Helpers::start(1, handle, Arc::new(|| false)));
+        let mut server = Loop::new(app, 16, helpers).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         server.epoll.add(listener.as_fd(), sys::READABLE, TOKEN_LISTENER).unwrap();

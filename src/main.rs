@@ -22,6 +22,7 @@ mod crypto;
 mod date;
 mod errors;
 mod event_loop;
+mod helpers;
 mod http;
 mod jmbg;
 mod journal;
@@ -146,7 +147,16 @@ fn main() -> std::io::Result<()> {
         serve_with_threads(listener, app)
     } else {
         let max_conns = connection_limit(max_conns)?;
-        event_loop::run(listener, app, max_conns)
+        // The two helper threads take what may wait off the loop (src/helpers.rs): each request
+        // they get is answered exactly as a worker of the pool would answer it.
+        let handle_app = Arc::clone(&app);
+        let poison_app = Arc::clone(&app);
+        let helpers = helpers::Helpers::start(
+            helpers::HELPERS,
+            Arc::new(move |request: &[u8]| helpers::answer(&handle_app, request)),
+            Arc::new(move || poison_app.poisoned()),
+        );
+        event_loop::run(listener, app, max_conns, Arc::new(helpers))
     }
 }
 
