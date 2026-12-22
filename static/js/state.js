@@ -16,12 +16,15 @@ async function load(){
     if(st===lastState)return;
     const own=hasMine.get()?await fetch('/api/mine').then(r=>r.json()):[];
     hasMine.set(own.length>0);
-    const s=JSON.parse(st),m=new Map(own.map(x=>[x.num,x]));
+    await fetchAcct();
+    /* Owned through the cookie or through the account; the cookie wins, because only that one
+       can be cancelled from the list (acct marks the others). */
+    const s=JSON.parse(st),m=new Map(acctRegs.map(x=>[x.num,{...x,acct:1}]));own.forEach(x=>m.set(x.num,x));
     skew=s.skew||0;
     s.races.forEach((t,i)=>Object.assign(races[i],{taken:t.taken,cap:t.capacity,day:when(t.local),start:new Date(t.start*1000)}));
-    people=s.list.map(([num,n,r])=>{const x=m.get(num);return x?{num,n,r,mine:true,fee:x.fee,size:x.shirt,ref:x.ref,qr:x.qr}:{num,n,r}});
+    people=s.list.map(([num,n,r])=>{const x=m.get(num);return x?{num,n,r,mine:true,acct:x.acct,fee:x.fee,size:x.shirt,ref:x.ref,qr:x.qr}:{num,n,r}});
     lastState=st;
-    drawTop();show();setGo();if(dlg.open&&!form.hidden)drawPick();
+    drawTop();show();setGo();drawMy();if(dlg.open&&!form.hidden)drawPick();
   }catch{info.textContent='NEMA VEZE SA SERVEROM'}
 }
 const post=(url,data)=>fetch(url,{method:'POST',body:new URLSearchParams(data)});

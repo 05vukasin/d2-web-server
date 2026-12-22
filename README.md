@@ -58,9 +58,12 @@ python3 test/fill.py empty    # cancel what the script registered
   printed on the receipt, until 48 hours before the start.
 - MOJE PRIJAVE (also `/#moje`) lists a person's registrations by JMBG and e-mail, each with its
   status: in processing, locked in the last 48 hours, or finished.
-- User accounts (server side; the page's views come later): sign-up with username, password,
-  name, JMBG and e-mail, log-in with username and password, then registering by choosing only the
-  race and the shirt size. No two accounts share a username (in any letter case) or a JMBG.
+- User accounts: sign-up with username, password, name, JMBG and e-mail, log-in with username
+  and password, then registering by choosing only the race and the shirt size. On the page they
+  live under MOJE PRIJAVE: a guest finds ULAZ and NOVI NALOG under the lookup; a logged-in visitor
+  sees their registrations there, and the registration form asks only for race and shirt. The page
+  cannot read the session cookie, so it keeps only the username in `localStorage` as a hint to ask
+  `GET /api/account/me`; a device that never logged in makes no request to `/api/account/`. No two accounts share a username (in any letter case) or a JMBG.
   Passwords are stored only as a salted PBKDF2-HMAC-SHA256 hash (600,000 rounds), accounts are
   in the journal and survive a restart, sessions live in memory and do not. The session cookie
   `s` is `HttpOnly; SameSite=Strict; Path=/api/account`, and the server keeps only its SHA-256.

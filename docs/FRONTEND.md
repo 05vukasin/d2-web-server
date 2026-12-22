@@ -57,7 +57,7 @@ starts or ends with white space.
 |---|---|---|
 | `base.css` | `:root{` | custom properties, theme, body, `#bg`, `.gut`, `svg` |
 | `top.css` | the banner comment "first screen" | `.top`, `#logo`, coins (`.tok`), `#info`, `.pbtn` |
-| `dialog.css` | the banner comment "popup" | `dialog`, `.shape`, `.view`, `.x`, `.pick`, `.sizes`, `.px`, `.chip`, `.field`, `.err`, `#done`, `#qrv`, `.qr`, `#me`, `.ttl`, `#found`, `.tk`, `.st` |
+| `dialog.css` | the banner comment "popup" | `dialog`, `.shape`, `.view`, `.x`, `.pick`, `.sizes`, `.px`, `.chip`, `.field`, `.err`, `#done`, `#qrv`, `.qr`, `#me`, `.ttl`, `#found`, `.tk`, `.st`, `.who`, `.dash` |
 | `list.css` | the banner comment "list panel" | `.panel` to `.note`, `.spark` |
 | `motion.css` | the line that defines the keyframes named `bob` | all keyframes, the reduced-motion rule, `[hidden]` |
 
@@ -76,6 +76,7 @@ starts or ends with white space.
 | `ticket.js` | the comment that starts `/* The server sends the finished QR matrix` | `showQR`, click handlers of `#qrv`, `#go`, `#close` |
 | `register.js` | the comment that starts `/* JMBG: DDMMGGGRRBBBK` | `jmbg`, `age`, `mark`, `shake`, the submit handler |
 | `lookup.js` | banner "my registrations" | `MAIL`, `my`, `found`, `mErr`, `me`, `ST`, `openMy`, `ticketRow`, click handler of `#me`, submit handler of `#my` |
+| `acct.js` | banner "account" | `flag`, `acct`, `acctRegs`, `mode`, `relog`, `auth`, `aErr`, `sw`, `aGo`, `fetchAcct`, `gone`, `drawMy`, `openAcct`, `logout`, click handler of the `data-a` chips, submit handler of `#acct` |
 | `scene.js` | banner "background scene" | `P`, `KEYS`, `toU32`, `pal`, `PAL`, `I`, `bg`, `bx`, `S`, `t`, `build`, `SPR`, `render`, `tick`, `sync` and its listeners |
 | `edge.js` | banner "crumbling diagonal edge" | `edge` |
 | `boot.js` | `let lastW=0;` | `lastW`, the ResizeObserver on body, the four start-up calls, the 15 second timer, opening `#moje` |
