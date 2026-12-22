@@ -1,0 +1,220 @@
+# Client cost: what the page costs on the visitor's device
+
+`./scripts/dev.sh front` measures the page in a real browser (headless Chromium) with one command,
+so that every front-end change can be judged by numbers and no later change can silently undo an
+improvement. The code is `test/front.py` and `test/front_probe.js`.
+
+## How it works
+
+A browser cannot be asked from the command line how many elements a page has. So `test/front.py`
+starts the real server on a free port with a temporary data folder, registers 46 runners
+(citizens 1-15 of `data/citizens.csv` for 21 km, 16-35 for 10 km, 36-46 for 42 km), and puts a
+small proxy in front of it. The proxy forwards every request unchanged, except that it adds two
+`<script>` elements to the HTML of `GET /`: the head part of `test/front_probe.js` just before the
+page's own script, and the tail part at the very end. The head part wraps `requestAnimationFrame`,
+`setTimeout`, `setInterval`, `CanvasRenderingContext2D.prototype.putImageData` and the
+`innerHTML` setter so that it can count them; the tail part measures and sends the result back
+with `POST /__probe`. For the scenes where the browser owns a registration (`?own=1`,
+`?scene=own`, `?scene=qr`), the proxy hands the browser the cookie of registration 46.
+
+Every Chromium start holds the machine-wide lock (`~/.cache/d2-web-server/heavy.lock`), so the
+harness never runs two browsers at once and never runs next to a build. It is not part of
+`./scripts/dev.sh check`, which stays free of Chromium.
+
+## Commands
+
+```
+./scripts/dev.sh front cost [--check] [--json FILE]   one line per key and viewport (about 2 minutes)
+./scripts/dev.sh front shots DIR                      56 deterministic screenshots
+./scripts/dev.sh front diff DIR_A DIR_B [--max N]     differing pixels per file; status 1 above N (default 0)
+```
+
+`cost` loads the page at 320x568, 390x844 and 1280x800, three times each, plus once at 390x844
+with `?own=1`. Every key that does not end in `_ms` must be identical in the three loads, or the
+run fails. For the `_ms` keys it prints the median. The `_ms` keys are indications only: the
+laptop is not a phone and other work may run on it (CLAUDE.md, rule 4), so they have no limit.
+
+`--check` compares the 390x844 values (and `overflow_x`, `view_overflow_x` at 320x568) with the
+`BUDGET` table at the top of `test/front.py` and exits with status 1 if a number is above its
+limit or a key that must be `true` is not. The limits are the values measured below. A pull
+request that improves a number lowers its limit in the same change.
+
+`shots` writes `<width>x<height>-<scene>-<theme>.png` for the sizes 320x568, 360x740, 390x844,
+430x932, 844x390 and 1280x800; the scenes `page`, `sel` (first coin pressed), `list` (scrolled to
+the bottom), `dialog` (popup open), `error` (popup open, submitted empty), `own` (the browser owns
+registration 46) and `qr` (as `own`, then the button pressed); the theme `light` everywhere and
+`dark` as well at 390x844 and 1280x800. Chromium runs with `--force-prefers-reduced-motion`, so
+nothing moves and two runs of the same code give the same pixels. `diff` decodes the PNG files
+itself (8-bit RGB or RGBA, not interlaced) and prints, per file, the number of differing pixels and
+their bounding box.
+
+## Keys
+
+| Key | Meaning | Obtained by |
+|---|---|---|
+| `page_bytes`, `script_bytes`, `style_bytes`, and each with `_gz` | size of the served document and of the text inside its `<script>` and `<style>` elements | Python, from the body of `GET /` sent without `Accept-Encoding`; `gzip.compress(data, 9)` |
+| `sync_ms` | time the page's own script blocks the first paint | `performance.now()` at the end of the document minus the value the head probe took just before the first `<script` |
+| `ready_ms` | time until the first frame that shows the state | `performance.now()` in the first animation frame after `#people li:not(.none)` exists |
+| `nodes`, `svg_nodes` | elements in the document, and inside `svg` | `document.querySelectorAll('*').length` minus the two injected scripts; `querySelectorAll('svg *').length` |
+| `anims` | animations still running when the page is idle | `document.getAnimations().filter(a => a.playState === 'running').length`, 4 s after ready |
+| `raf_s`, `timer_s`, `put_s` | callbacks per second of `requestAnimationFrame`, of `setInterval` plus `setTimeout`, and canvas uploads per second | counted by the wrapped functions over a 4 s idle window, rounded to a whole number |
+| `put_s_covered` | canvas uploads per second while the list covers the scene | `scrollTo(0, 1e6)`, wait 1.5 s, count for 2 s, scroll back |
+| `scene_ms` | cost of one background frame | set `data-theme` on `<html>` 200 times, alternating `dark` and `light`, with `await null` after each (the page's `MutationObserver` redraws the scene once per change); total time / 200 |
+| `inner_load`, `inner_click`, `inner_key`, `inner_dialog` | characters of HTML given to the parser on load, for one tap on the first coin, for one typed letter in the search box, and for opening the popup | the wrapped `innerHTML` setter adds up `String(value).length` (`inner_dialog` includes the 600 ms after the tap) |
+| `focus_after_coin` | keyboard focus survives pressing a coin | `tok.focus(); tok.click()`; afterwards `document.activeElement` is a `.tok` inside `#tokens` |
+| `nodes_dialog`, `anims_dialog` | the same two counts 600 ms after `go.focus(); go.click()` | as above |
+| `focus_in_dialog`, `focus_after_close` | focus is inside `#dlg` after opening, and back on `#go` after `dlg.close()` | `dlg.contains(document.activeElement)`; `document.activeElement.id === 'go'` |
+| `overflow_x`, `view_overflow_x` | horizontal overflow of the page, and of the popup's scrolling box while it is open | `documentElement.scrollWidth - innerWidth`; largest `scrollWidth - clientWidth` over visible `.view` |
+| `small_targets` | visible controls that are hard to hit | every visible `button, a[href], input` narrower than 44 px or lower than 36 px: the whole page with the popup closed, plus the popup alone while it is open; a count and the `id` or class of each |
+| `unnamed` | controls a screen reader cannot name | every visible `button, a[href], input, [role=img]` with no `aria-label`, no text and no `<label>`, scanned the same way; a count and a list |
+| `small_targets_own`, `unnamed_own` | the same two scans when the browser owns a registration | one extra load at 390x844 with `?own=1`; the open popup shows the QR code |
+
+## Baseline
+
+Measured on commit 4130306 (the commit this harness was added to), 46 runners on the list (15, 20
+and 11 places taken). This is the output of `./scripts/dev.sh front cost --check`, as a table; the
+second run of the command gave identical values for every key that does not end in `_ms`.
+
+| Key | 320x568 | 390x844 | 1280x800 |
+|---|---:|---:|---:|
+| `page_bytes` | 35208 | 35208 | 35208 |
+| `page_bytes_gz` | 13858 | 13858 | 13858 |
+| `script_bytes` | 23863 | 23863 | 23863 |
+| `script_bytes_gz` | 10119 | 10119 | 10119 |
+| `style_bytes` | 8848 | 8848 | 8848 |
+| `style_bytes_gz` | 2976 | 2976 | 2976 |
+| `sync_ms` | 199.7 | 210.6 | 216 |
+| `ready_ms` | 431 | 439 | 433.4 |
+| `nodes` | 3371 | 3371 | 3371 |
+| `svg_nodes` | 3132 | 3132 | 3132 |
+| `anims` | 57 | 57 | 57 |
+| `raf_s` | 60 | 60 | 60 |
+| `timer_s` | 4 | 4 | 4 |
+| `put_s` | 8 | 8 | 8 |
+| `put_s_covered` | 8 | 8 | 8 |
+| `scene_ms` | 0.116 | 0.153 | 0.214 |
+| `inner_load` | 294948 | 294948 | 296565 |
+| `inner_click` | 129204 | 129204 | 129204 |
+| `inner_key` | 4464 | 4464 | 4464 |
+| `inner_dialog` | 141270 | 142760 | 140250 |
+| `focus_after_coin` | false | false | false |
+| `nodes_dialog` | 5977 | 5977 | 5977 |
+| `anims_dialog` | 113 | 113 | 113 |
+| `focus_in_dialog` | true | true | true |
+| `focus_after_close` | true | true | true |
+| `overflow_x` | 0 | 0 | 0 |
+| `view_overflow_x` | 0 | 0 | 0 |
+| `small_targets` | 0 | 0 | 0 |
+| `unnamed` | 0 | 0 | 0 |
+| `small_targets_own` | – | 1 (cx) | – |
+| `unnamed_own` | – | 0 | – |
+
+### Compared with the numbers computed during planning
+
+Planning could not start a browser and computed its numbers by running the page's drawing
+functions under Node against a stub DOM. All of them match within 2 % (3,371 and 5,977 elements,
+57 and 113 animations, 294,948, 129,204 and about 142,000 characters of HTML, 60 frame callbacks per
+second, 23,863 and 8,848 bytes of script and style), except one:
+
+- `scene_ms` is 0.12 to 0.15 ms at 390x844, not 0.027 ms: the planning figure timed only the
+  pixel loop in Node, while the browser number also includes `putImageData`, the upload of the
+  canvas, and the restyle that a change of `data-theme` causes. At 1280x800 it is about 0.21 ms.
+
+Two numbers the planning table did not have: the logo's sparkle timer makes `timer_s` 4 (one
+`setInterval` every 450 ms plus one `setTimeout` per sparkle), and the canvas is uploaded 8 times
+per second even while the list covers the scene (`put_s_covered`).
+
+### Full output
+
+```
+320x568   page_bytes         35208
+320x568   page_bytes_gz      13858
+320x568   script_bytes       23863
+320x568   script_bytes_gz    10119
+320x568   style_bytes        8848
+320x568   style_bytes_gz     2976
+320x568   sync_ms            199.7
+320x568   ready_ms           431
+320x568   nodes              3371
+320x568   svg_nodes          3132
+320x568   anims              57
+320x568   raf_s              60
+320x568   timer_s            4
+320x568   put_s              8
+320x568   put_s_covered      8
+320x568   scene_ms           0.116
+320x568   inner_load         294948
+320x568   inner_click        129204
+320x568   inner_key          4464
+320x568   inner_dialog       141270
+320x568   focus_after_coin   False
+320x568   nodes_dialog       5977
+320x568   anims_dialog       113
+320x568   focus_in_dialog    True
+320x568   focus_after_close  True
+320x568   overflow_x         0
+320x568   view_overflow_x    0
+320x568   small_targets      0  
+320x568   unnamed            0  
+390x844   page_bytes         35208
+390x844   page_bytes_gz      13858
+390x844   script_bytes       23863
+390x844   script_bytes_gz    10119
+390x844   style_bytes        8848
+390x844   style_bytes_gz     2976
+390x844   sync_ms            210.6
+390x844   ready_ms           439
+390x844   nodes              3371
+390x844   svg_nodes          3132
+390x844   anims              57
+390x844   raf_s              60
+390x844   timer_s            4
+390x844   put_s              8
+390x844   put_s_covered      8
+390x844   scene_ms           0.153
+390x844   inner_load         294948
+390x844   inner_click        129204
+390x844   inner_key          4464
+390x844   inner_dialog       142760
+390x844   focus_after_coin   False
+390x844   nodes_dialog       5977
+390x844   anims_dialog       113
+390x844   focus_in_dialog    True
+390x844   focus_after_close  True
+390x844   overflow_x         0
+390x844   view_overflow_x    0
+390x844   small_targets      0  
+390x844   unnamed            0  
+390x844   small_targets_own  1  cx
+390x844   unnamed_own        0  
+1280x800  page_bytes         35208
+1280x800  page_bytes_gz      13858
+1280x800  script_bytes       23863
+1280x800  script_bytes_gz    10119
+1280x800  style_bytes        8848
+1280x800  style_bytes_gz     2976
+1280x800  sync_ms            216
+1280x800  ready_ms           433.4
+1280x800  nodes              3371
+1280x800  svg_nodes          3132
+1280x800  anims              57
+1280x800  raf_s              60
+1280x800  timer_s            4
+1280x800  put_s              8
+1280x800  put_s_covered      8
+1280x800  scene_ms           0.214
+1280x800  inner_load         296565
+1280x800  inner_click        129204
+1280x800  inner_key          4464
+1280x800  inner_dialog       140250
+1280x800  focus_after_coin   False
+1280x800  nodes_dialog       5977
+1280x800  anims_dialog       113
+1280x800  focus_in_dialog    True
+1280x800  focus_after_close  True
+1280x800  overflow_x         0
+1280x800  view_overflow_x    0
+1280x800  small_targets      0  
+1280x800  unnamed            0  
+budget: ok
+```
