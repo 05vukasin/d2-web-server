@@ -57,7 +57,7 @@ topic delivers a repeatable method.
 |---|---|---|
 | Connections handled at the same moment | 16 (one per worker) | by design |
 | 16 connections that send nothing, then one real client | the client waits 2.6 s (until the 3 s read timeout frees a worker) | measured |
-| Allocations per request | about 30 to 40 (buffer, strings for the method, path and every header, response headers, output buffer) | estimate |
+| Allocations per request | 34 (`/api/state`, 304), 33 (`/api/state`, 200), 33 (`/`, 200), 34 (`/`, 304), 76 (`POST /api/register` rejected, 400); see `docs/COUNTERS.md` | measured, `./scripts/dev.sh test alloc_ -- --nocapture` |
 | System calls per request | about 7 (accept, two socket options, read, write, close, plus waking a worker) | estimate |
 | One lookup in the 8-million-citizen file | 1.3 microseconds: one 2 KB read and a binary search | measured |
 
