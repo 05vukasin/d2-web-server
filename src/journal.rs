@@ -23,12 +23,13 @@
 //! crash can leave at most one unfinished record, and only at the very end (a "torn tail").
 //! Anything else that fails its checksum is damage, and `scan` says so instead of skipping it.
 
-// remove when src/store.rs uses this module
-#![allow(dead_code)]
-
-use std::io;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 
 use crate::crc32::checksum;
+use crate::crypto;
 use crate::model::{Race, Registration};
 
 pub const FORMAT_VERSION: u32 = 1;
@@ -298,6 +299,186 @@ fn number(s: &str) -> Option<u64> {
     s.parse().ok()
 }
 
+/// The journal's name inside the data directory.
+pub const FILE_NAME: &str = "registrations.log";
+
+/// The open journal: one file handle for reading at start and appending afterwards.
+pub struct Journal {
+    /// Opened for reading and appending (O_APPEND: every write goes to the current end).
+    file: File,
+    /// The data directory, kept open: a directory is synced through a handle to it, and the
+    /// later durability tasks (the lock, the rewrite) need it again after creating a file.
+    #[allow(dead_code)]
+    dir: File,
+    #[allow(dead_code)] // read by the later durability tasks
+    path: PathBuf,
+    id: String,
+    /// Sequence number of the last record (`base_seq` if there is none): the version of the state.
+    seq: u64,
+    /// File length after the last record known to be on disk. A failed write is cut back to it.
+    len: u64,
+    /// Records in the file, the header not counted.
+    records: usize,
+    /// Set when a failed write could not be undone; from then on every append is refused.
+    failed: bool,
+}
+
+/// What `Journal::open` found: the journal, ready to append, and what to replay.
+pub struct Opened {
+    pub journal: Journal,
+    pub header: Header,
+    pub records: Vec<Record>,
+}
+
+impl Journal {
+    /// Opens `registrations.log` in `dir`, creating it if it is missing, and checks it record by
+    /// record. An unfinished record at the very end is cut off and kept in `registrations.log.cut`.
+    /// Damage anywhere else, and a file this version cannot read, fail with
+    /// ErrorKind::InvalidData: `main` then refuses to start. Messages never hold record contents.
+    pub fn open(dir: &Path) -> io::Result<Opened> {
+        let dir_file = File::open(dir)?;
+        let path = dir.join(FILE_NAME);
+        // One handle for both reading and appending. Mode 0600 (applied only when the file is
+        // created here): the journal holds JMBGs and e-mail addresses, other local users must
+        // not read it.
+        let mut file = OpenOptions::new().read(true).append(true).create(true).mode(0o600).open(&path)?;
+        // O_APPEND moves only writes to the end; reading starts at the beginning.
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        let found = scan(&bytes);
+
+        match found.verdict {
+            Verdict::Clean | Verdict::TornTail => {}
+            Verdict::Damaged { line } => {
+                // A skipped line could have been a registration or a cancellation; only a person
+                // can tell which, so the server does not guess.
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "journal: {} is damaged at line {} and intact records follow it. A crash cannot \
+                         cause this, so the server will not guess what the line was. Restore a backup \
+                         or repair the file.",
+                        path.display(),
+                        line
+                    ),
+                ));
+            }
+            Verdict::Foreign { line, reason } => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "journal: {}, line {}: {}. The file is intact but this version of the server \
+                         cannot use it.",
+                        path.display(),
+                        line,
+                        reason
+                    ),
+                ));
+            }
+        }
+
+        if found.verdict == Verdict::TornTail {
+            // The trace of a crash in the middle of a write that no client was told about. Keep
+            // the bytes aside first (and on disk), only then remove them from the journal.
+            let tail = &bytes[found.good_len..];
+            let mut cut_path = path.clone().into_os_string();
+            cut_path.push(".cut");
+            let mut cut = OpenOptions::new().append(true).create(true).mode(0o600).open(&cut_path)?;
+            cut.write_all(tail)?;
+            cut.sync_all()?;
+            // `set_len` works on a file opened with O_APPEND; later writes go to the new end.
+            file.set_len(found.good_len as u64)?;
+            file.sync_all()?;
+            eprintln!(
+                "journal: removed {} bytes of an unfinished record at the end of {}. The server stopped \
+                 in the middle of a write; no client was told that it succeeded. The bytes are kept in {}",
+                tail.len(),
+                path.display(),
+                Path::new(&cut_path).display()
+            );
+        }
+
+        // No header: the file is empty, or its header line was never finished. Start a new journal.
+        let (header, records, len) = match found.header {
+            Some(header) => (header, found.records, found.good_len as u64),
+            None => {
+                let header = Header { id: crypto::random_hex(8)?, base_seq: 0, next: Race::ALL.map(Race::first_number) };
+                let line = encode_header(&header);
+                file.write_all(&line)?;
+                file.sync_all()?;
+                (header, Vec::new(), line.len() as u64)
+            }
+        };
+
+        // Always, not only after creating the file: POSIX promises that the name of a new file
+        // survives a power cut only after its directory was synced, and an earlier run may have
+        // created the file (or the .cut file) and died before doing so.
+        dir_file.sync_all()?;
+
+        let seq = records.last().map_or(header.base_seq, |r| r.seq);
+        let journal = Journal {
+            file,
+            dir: dir_file,
+            path,
+            id: header.id.clone(),
+            seq,
+            len,
+            records: records.len(),
+            failed: false,
+        };
+        Ok(Opened { journal, header, records })
+    }
+
+    /// Writes one record and waits until it is on disk. Returns its sequence number.
+    ///
+    /// The whole record, line feed included, goes out in one write call, then fdatasync. If either
+    /// fails, the file is cut back to where it was, so the next record is not glued to half a
+    /// line. A failed fdatasync is never retried: on Linux the kernel may drop the unwritten
+    /// pages and report success on the next call, which would acknowledge data that is not on disk.
+    pub fn append(&mut self, event: &Event) -> io::Result<u64> {
+        if self.failed {
+            return Err(io::Error::other("the journal is closed after a write error"));
+        }
+        let line = encode_event(self.seq + 1, event)?; // nothing was written if this fails
+        // sync_data (fdatasync) writes the data and the new length but skips the modification
+        // time, which nothing here needs.
+        let written = self.file.write_all(&line).and_then(|_| self.file.sync_data());
+        if let Err(e) = written {
+            // Leave no half record behind: the next record would be glued to it.
+            if self.file.set_len(self.len).and_then(|_| self.file.sync_data()).is_err() {
+                self.failed = true;
+                eprintln!(
+                    "journal: writing failed ({}) and could not be undone; no further changes are \
+                     accepted until the server is restarted",
+                    e
+                );
+            }
+            return Err(e);
+        }
+        self.len += line.len() as u64;
+        self.seq += 1;
+        self.records += 1;
+        Ok(self.seq)
+    }
+
+    /// The version of the state: the sequence number of the last record. It is the same before
+    /// and after a restart.
+    pub fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    /// The journal's random id; it changes only when a journal is created anew.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Records in the file, the header not counted.
+    #[allow(dead_code)] // read by the rewrite task, which compares it with the live registrations
+    pub fn records(&self) -> usize {
+        self.records
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -485,7 +666,7 @@ mod tests {
 
     #[test]
     fn old_format_is_refused() {
-        let a = reg(101, Race::Half, "Ana", "Petrović", "a@example.rs").to_journal();
+        let a = format!("R\t{}", reg(101, Race::Half, "Ana", "Petrović", "a@example.rs").journal_fields());
         let input = format!("{}\nC\t101\n", a);
         let s = scan(input.as_bytes());
         assert_eq!(s.verdict, Verdict::Foreign { line: 1, reason: "old format without checksums" });

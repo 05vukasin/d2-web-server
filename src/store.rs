@@ -1,12 +1,13 @@
 //! Application state: everything lives in memory, and every change is first written
 //! to a journal on disk.
 
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Write};
+use std::fs;
+use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
 
 use crate::citizens::Citizens;
+use crate::journal::{Event, Journal, Opened};
 use crate::model::{Race, Registration, Shirt};
 use crate::{crypto, date, jmbg};
 
@@ -33,7 +34,9 @@ pub struct App {
     citizens: Citizens,
     state: RwLock<State>,
     snapshot: RwLock<Snapshot>,
-    journal: Mutex<File>,
+    /// Every caller of `log` already holds the state write lock, so this mutex is never
+    /// contended. It is here only because it lets `App` hand out `&mut Journal` through `&self`.
+    journal: Mutex<Journal>,
 }
 
 pub struct NewRegistration<'a> {
@@ -45,44 +48,30 @@ pub struct NewRegistration<'a> {
 }
 
 impl App {
-    /// Loads the citizens, then replays the journal line by line to rebuild the state.
+    /// Loads the citizens, then opens the journal (repairing an unfinished last record) and
+    /// replays it record by record to rebuild the state. A damaged or foreign journal fails with
+    /// ErrorKind::InvalidData, and `main` refuses to start.
     pub fn open(dir: &str) -> io::Result<App> {
         let dir = Path::new(dir);
         fs::create_dir_all(dir)?;
 
         let citizens = Citizens::open(dir)?;
 
-        let path = dir.join("registrations.log");
-        let mut state = State { regs: Vec::new(), next: Race::ALL.map(Race::first_number) };
-        if path.exists() {
-            for line in BufReader::new(File::open(&path)?).lines() {
-                let line = line?;
-                let f: Vec<&str> = line.split('\t').collect();
-                match f[0] {
-                    // R = registered, C = cancelled
-                    "R" => {
-                        if let Some(reg) = Registration::from_journal(&f[1..]) {
-                            state.apply_add(reg);
-                        }
-                    }
-                    "C" => {
-                        if let Some(num) = f.get(1).and_then(|n| n.parse().ok()) {
-                            state.regs.retain(|r| r.num != num);
-                        }
-                    }
-                    _ => {} // a half-written last line after a crash: skip it
-                }
-            }
+        let Opened { journal, header, records } = Journal::open(dir)?;
+        let mut state = State { regs: Vec::new(), next: header.next };
+        for record in &records {
+            state.apply(&record.event);
         }
         let (extra, big) = citizens.counts();
         println!(
-            "Citizens: {} from citizens.csv, {} from citizens.bin. Registrations: {}",
+            "Citizens: {} from citizens.csv, {} from citizens.bin. Journal {}: version {}, {} registrations",
             extra,
             big,
+            journal.id(),
+            journal.seq(),
             state.regs.len()
         );
 
-        let journal = OpenOptions::new().create(true).append(true).open(&path)?;
         let snapshot = RwLock::new(state.snapshot());
         Ok(App { citizens, state: RwLock::new(state), snapshot, journal: Mutex::new(journal) })
     }
@@ -93,11 +82,11 @@ impl App {
         (Arc::clone(&s.json), s.etag.clone())
     }
 
-    /// A change goes to disk first (fsync) and only then takes effect.
-    fn log(&self, line: &str) -> io::Result<()> {
-        let mut f = self.journal.lock().unwrap();
-        writeln!(f, "{}", line)?;
-        f.sync_data()
+    /// A change goes to disk first (one write, then fdatasync) and only then takes effect.
+    /// Returns the change's sequence number, the new version of the state.
+    fn log(&self, event: &Event) -> io::Result<u64> {
+        // `append` never panics, so the mutex cannot be poisoned.
+        self.journal.lock().unwrap().append(event)
     }
 
     /// A new registration. Returns it together with the secret token, which the server does not keep.
@@ -152,10 +141,11 @@ impl App {
             pay_ref: pay_ref.to_uppercase(),
         };
 
-        if self.log(&reg.to_journal()).is_err() {
+        let event = Event::Registered(reg.clone());
+        if self.log(&event).is_err() {
             return Err(Rejection(500, "storage"));
         }
-        state.apply_add(reg.clone());
+        state.apply(&event);
         *self.snapshot.write().unwrap() = state.snapshot();
         Ok((reg, token))
     }
@@ -171,10 +161,11 @@ impl App {
         if !reg.race.is_open(date::now()) {
             return Err(Rejection(409, "cancel_closed"));
         }
-        if self.log(&format!("C\t{}", num)).is_err() {
+        let event = Event::Cancelled { num, at: date::now() };
+        if self.log(&event).is_err() {
             return Err(Rejection(500, "storage"));
         }
-        state.regs.retain(|r| r.num != num);
+        state.apply(&event);
         *self.snapshot.write().unwrap() = state.snapshot();
         Ok(())
     }
@@ -217,6 +208,15 @@ impl State {
             num = after(race, num);
         }
         num
+    }
+
+    /// The only function that changes the state, for the replay at start and for live requests
+    /// alike: the state after a restart is therefore exactly the state before it.
+    fn apply(&mut self, event: &Event) {
+        match event {
+            Event::Registered(reg) => self.apply_add(reg.clone()),
+            Event::Cancelled { num, .. } => self.regs.retain(|r| r.num != *num),
+        }
     }
 
     /// The counter moves to the number after the one just used, so replaying the journal

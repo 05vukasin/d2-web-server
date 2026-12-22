@@ -105,6 +105,11 @@ def main():
     finally:
         srv.stop()
         shutil.rmtree(data, ignore_errors=True)
+    # durability.py imports this file as `e2e`; under that name it must be this very module, or
+    # its checks would record their failures in a second copy of `failures`.
+    sys.modules.setdefault("e2e", sys.modules[__name__])
+    import durability
+    durability.run(binary)
     print(f"\n{'ALL PASSED' if not failures else 'FAILED: ' + ', '.join(failures)}")
     sys.exit(1 if failures else 0)
 

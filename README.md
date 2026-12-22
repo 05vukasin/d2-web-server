@@ -54,8 +54,8 @@ python3 test/fill.py empty    # cancel what the script registered
   printed on the receipt, until 48 hours before the start.
 - MOJE PRIJAVE (also `/#moje`) lists a person's registrations by JMBG and e-mail, each with its
   status: in processing, locked in the last 48 hours, or finished.
-- Everything survives a restart: each change is appended to a journal and fsynced before
-  the client gets its answer.
+- Everything survives a restart: each change is appended to a checksummed journal in one write
+  and fdatasynced before the state in memory changes and the client gets its answer.
 
 ## Layout
 
@@ -68,6 +68,8 @@ python3 test/fill.py empty    # cancel what the script registered
 | `src/router.rs` | routes and the JSON API |
 | `src/assets.rs` | the front end, compiled into the binary |
 | `src/store.rs` | in-memory state, journal, the rules that need a lock |
+| `src/journal.rs` | the journal: record format, scanner, opening with repair of an unfinished last record, appending |
+| `src/crc32.rs` | CRC-32, the checksum at the end of every journal line |
 | `src/citizens.rs` | citizens database: small CSV plus a 5-bytes-per-person binary file |
 | `src/model.rs` | races, shirts, a registration |
 | `src/receipt.rs` | the text receipt (Serbian) |
@@ -107,6 +109,12 @@ into Serbian text. The user interface is in Serbian; code, comments and document
 rebuild it with `python3 test/gen_citizens.py` (needs numpy, about 10 to 25 seconds). Every person
 is a pure function of their JMBG and a fixed seed, so the file always comes out identical, with
 SHA-256 `840acfd636cb1eacf0db3d2472f890acccc3c8d8840f9073c87be797537c28b2`.
-`data/registrations.log` is the journal.
+`data/registrations.log` is the journal: a header line, then one line per registration or
+cancellation, each ending with its CRC-32 and carrying a sequence number one higher than the line
+before (the format is described at the top of `src/journal.rs`). An unfinished last record, the
+trace of a crash in the middle of a write that no client was told about, is cut off at start and
+kept in `data/registrations.log.cut`. Damage anywhere else, or a journal in the old format without
+checksums, makes the server refuse to start with exit status 3 instead of guessing, and the file is
+left untouched for a person to restore or repair.
 
 Third-party code: see [THIRD_PARTY.md](THIRD_PARTY.md).
