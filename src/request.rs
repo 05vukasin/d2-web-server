@@ -39,6 +39,13 @@ pub struct Request<'a> {
     pub cookie: Option<&'a [u8]>,
     /// `X-Forwarded-Proto: https`: a proxy in front of us received the request over TLS.
     pub forwarded_https: bool,
+    /// `CF-Connecting-IP`: the visitor's address as a Cloudflare tunnel writes it. Any client can
+    /// send this header too, so only `client::address` reads it, and believes it only when the
+    /// connection comes from the trusted proxy. The first value; see `connecting_ip_count`.
+    pub connecting_ip: Option<&'a [u8]>,
+    /// How many `CF-Connecting-IP` lines the request had (counting stops at 255). A proxy writes
+    /// exactly one; two mean that one of them came from somebody else.
+    pub connecting_ip_count: u8,
     pub body: &'a [u8],
     /// Head plus body: how much of the buffer this request used.
     pub consumed: usize,
@@ -137,6 +144,8 @@ pub fn parse(buf: &[u8]) -> Parsed<'_> {
     let mut accept_encoding = None;
     let mut cookie = None;
     let mut forwarded_proto: Option<&[u8]> = None;
+    let mut connecting_ip = None;
+    let mut connecting_ip_count: u8 = 0;
     let mut content_length: Option<usize> = None;
 
     let mut pos = 0; // start of the next line
@@ -208,6 +217,13 @@ pub fn parse(buf: &[u8]) -> Parsed<'_> {
                     accept_encoding = Some(value);
                 }
             }
+            // Counted as well as kept: `client::address` must tell "once" from "twice".
+            16 if name.eq_ignore_ascii_case(b"CF-Connecting-IP") => {
+                if connecting_ip.is_none() {
+                    connecting_ip = Some(value);
+                }
+                connecting_ip_count = connecting_ip_count.saturating_add(1);
+            }
             17 if name.eq_ignore_ascii_case(b"X-Forwarded-Proto") => {
                 if forwarded_proto.is_none() {
                     forwarded_proto = Some(value);
@@ -246,6 +262,8 @@ pub fn parse(buf: &[u8]) -> Parsed<'_> {
         accept_encoding,
         cookie,
         forwarded_https: forwarded_proto == Some(&b"https"[..]),
+        connecting_ip,
+        connecting_ip_count,
         body,
         consumed: head_len + n,
     })
@@ -354,6 +372,8 @@ mod tests {
             accept_encoding: None,
             cookie: None,
             forwarded_https: false,
+            connecting_ip: None,
+            connecting_ip_count: 0,
             body: b"",
             consumed,
         }
@@ -443,6 +463,15 @@ mod tests {
                 "values trimmed of spaces and tabs; https only when exact",
                 b"GET /a?b?c HTTP/1.1\r\nCookie: \t p101=x; y=z \t\r\nX-Forwarded-Proto: HTTPS\r\n\r\n".to_vec(),
                 Request { cookie: Some(b"p101=x; y=z"), ..get(b"/a?b?c", "/a", "b?c", 74) },
+            ),
+            (
+                "CF-Connecting-IP: the first value is kept and every line counted",
+                b"GET / HTTP/1.1\r\nCF-Connecting-IP: 198.51.100.7\r\ncf-connecting-ip: \t2001:db8::1 \r\n\r\n".to_vec(),
+                Request {
+                    connecting_ip: Some(b"198.51.100.7"),
+                    connecting_ip_count: 2,
+                    ..get(b"/", "/", "", 83)
+                },
             ),
             (
                 "unknown method",
@@ -654,11 +683,11 @@ mod tests {
 
         // (c) Pieces of HTTP glued together at random.
         let many_a = [b'a'; 300];
-        let pieces: [&[u8]; 29] = [
+        let pieces: [&[u8]; 30] = [
             b"GET", b"POST", b"HEAD", b" ", b"/", b"?", b"\r\n", b"\n", b"\r", b":", b"HTTP/1.1",
             b"HTTP/9.9", b"Content-Length", b"0", b"7", b"99999999999999999999", b"Transfer-Encoding",
             b"chunked", b"Cookie", b"p101=", b";", b"If-None-Match", b"\"", b"W/", b",", b"*", b"\x00",
-            b"\xFF", &many_a,
+            b"\xFF", &many_a, b"CF-Connecting-IP",
         ];
         for case in 0..100_000 {
             let mut buf = Vec::new();

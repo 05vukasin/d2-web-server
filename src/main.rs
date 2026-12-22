@@ -15,6 +15,7 @@ mod accounts;
 mod alloc_count;
 mod assets;
 mod citizens;
+mod client;
 // Used by the readiness loop (#28); until then only its unit tests use it.
 #[allow(dead_code)]
 mod conns;
@@ -75,6 +76,9 @@ fn main() -> std::io::Result<()> {
         date::set_shift(at - date::now());
         eprintln!("WARNING: FAKE_NOW is set, the clock is shifted by {} seconds (testing only)", date::shift());
     }
+
+    // TRUSTED_PROXY: whose CF-Connecting-IP header is believed (src/client.rs). Exit code 2 if malformed.
+    client::configure();
 
     // Open /dev/urandom once, now, so that tokens never need a free file descriptor later.
     if let Err(e) = crypto::init() {
