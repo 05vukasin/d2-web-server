@@ -52,8 +52,9 @@ and bandwidth as possible, and to prove every claim with a measurement.
 1. Work in your own git worktree and on a branch named `issue-<number>-<short-name>`.
 2. Do exactly what the issue says. If the issue is wrong or incomplete, say so in a comment on the
    issue and stop, rather than guessing.
-3. Before you open a pull request: `./scripts/dev.sh check` must pass, new behaviour must have a
-   test, and `README.md` / `docs/` must match the code.
+3. Before you open a pull request: `./scripts/dev.sh check` must pass (it includes the footprint
+   budget, `scripts/footprint.budget`; a pull request that changes a limit says why), new
+   behaviour must have a test, and `README.md` / `docs/` must match the code.
 4. One issue, one pull request, with `Closes #<number>` in the description. Describe what changed,
    why, and how you verified it, with before/after numbers where the issue asks for them.
 5. Do not write `@name` anywhere on GitHub; it notifies people.

@@ -19,7 +19,7 @@ All data in this repository is synthetic. This is a school project, not an offic
 
 ```
 ./scripts/dev.sh run          # builds, then serves http://127.0.0.1:7878
-./scripts/dev.sh check        # build + unit tests + end-to-end API test
+./scripts/dev.sh check        # build + unit tests + end-to-end API test + footprint budget
 ./scripts/dev.sh front cost   # what the page costs in a browser (docs/CLIENT_COST.md)
 ./scripts/dev.sh counters     # bytes, packets, system calls, memory per request (docs/COUNTERS.md)
 ```
@@ -99,7 +99,7 @@ python3 test/fill.py empty    # cancel what the script registered
 | `docs/COST_MODEL.md`, `scripts/capacity.py`, `scripts/bounds.py` | the cost of one visitor, the capacity it leaves per resource, and the bound for each (inputs in `docs/cost_inputs.tsv`) |
 | `scripts/dev.sh` | the only way to build and test (one build at a time, shared target directory) |
 | `deploy/`, `docs/DEPLOYMENT.md` | the reference virtual machine (1 vCPU, 1 GB) and how to create, start and stop it |
-| `scripts/footprint.py`, `docs/FOOTPRINT.md` | footprint report: the executable and the resident memory broken down (`./scripts/dev.sh footprint`) |
+| `scripts/footprint.py`, `scripts/footprint.budget`, `docs/FOOTPRINT.md` | footprint report: the executable and the resident memory broken down (`./scripts/dev.sh footprint`), and its limits (`footprint check`) |
 
 ## API
 

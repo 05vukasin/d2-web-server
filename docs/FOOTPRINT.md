@@ -11,12 +11,13 @@ command, so that every claim about memory in this project is a number anyone can
 ./scripts/dev.sh footprint symbols   # build an unstripped copy, then group its symbols
 ./scripts/dev.sh footprint matrix    # build eight release profiles, print bytes and seconds of each
 ./scripts/dev.sh footprint conn [N]  # memory per open connection (N = 10,000 by default)
+./scripts/dev.sh footprint check     # the report, then fail if a number is over its budget
 ```
 
 `footprint` (also `footprint report`) runs `scripts/footprint.py report .bin/server` under the
 build lock. It reads the ELF section table of the executable itself (no external tool), starts the
-server on a free port with a temporary data folder holding a copy of `data/citizens.csv`, reads
-`/proc`, sends a fixed amount of work, reads `/proc` again, then stops the server and removes the
+server on a free port with a temporary data folder holding a copy of `data/citizens.csv`, waits
+until its thread count has not changed for 0.3 s (see "Budget" for why), reads `/proc`, sends a fixed amount of work, reads `/proc` again, then stops the server and removes the
 folder, also on failure. It takes well under a second after the build. It is not a benchmark: it
 measures bytes, not speed.
 
@@ -157,6 +158,88 @@ warm.map.stacks                  140 kB
   growth is in the arenas, from 68 kB to 788 kB in total, because every worker once held a read
   buffer and a copy of the 35 KB page. Stacks did not grow. It is a high-water mark per thread,
   not a leak.
+
+## Budget
+
+`./scripts/dev.sh footprint check` builds, prints the report, then compares five of its numbers
+with the limits in `scripts/footprint.budget` and prints one line per limit. `./scripts/dev.sh
+check` runs the same comparison after the end-to-end test, so a pull request that makes the
+executable or the server's own memory grow fails its check. `./scripts/dev.sh size` is unchanged;
+it is about bytes on the wire.
+
+```
+budget scripts/footprint.budget
+budget exe.file           574216 of   585728 B   ok, 11512 below
+budget exe.loaded         570833 of   585728 B   ok, 14895 below
+budget map.exe               544 of      580 kB  ok, 36 below
+budget proc.rss_anon         448 of      560 kB  ok, 112 below
+budget proc.threads           17 of       17     ok
+```
+
+A number over its limit prints `OVER by <n>` on its line, then a sentence naming the number, how
+far it is over, how much it grew since the limit was set, and the file to change, and the command
+exits 1. A key in the budget that the report does not print exits 2 with the name, so that
+renaming a key in the report cannot silently switch a limit off. The environment variable
+`FOOTPRINT_BUDGET` names another budget file, for a machine with another C library.
+
+### The five limits
+
+Measured on commit 4067f4d (rustc 1.100.1, glibc 2.44, Linux 6.18). The file keeps each measured
+value next to its limit.
+
+| Key | Measured | Limit | Rule |
+|---|---|---|---|
+| `exe.file` | 574,216 B | 585,728 B | measured times 1.02, rounded up to a multiple of 4,096 |
+| `exe.loaded` | 570,833 B | 585,728 B | the same |
+| `map.exe` | 544 kB (504 to 556 kB) | 580 kB | the executable's mappings, 572 kB, plus 8 kB |
+| `proc.rss_anon` | 448 kB (440 to 448 kB) | 560 kB | measured times 1.25, rounded up to a multiple of 4 kB |
+| `proc.threads` | 17 | 17 | exactly the measured value: the main thread and 16 workers |
+
+Ranges are from 12 more runs of the report on the same executable.
+
+### What is not budgeted, and why
+
+- `proc.rss`, `proc.pss`, `proc.vm_size`: two thirds of the resident memory is the shared C
+  library, which differs from machine to machine. These numbers measure the machine, not the code.
+- The `warm.*` numbers: they depend on how the 1,024 requests happen to spread over the workers.
+- `map.exe` has a loose limit on purpose. Which pages of the executable are resident at start
+  depends on what the page cache already holds (the kernel maps cached neighbours of every page it
+  faults in), not only on the code: the same file gave 504 to 556 kB in 12 runs. On commit
+  e3fd484 a limit of measured plus 8 kB (524 kB), as first planned, failed on the second trial
+  run with 552 kB. The limit is therefore the whole mapped executable (572 kB, the sum of `Size`
+  of its mappings in `smaps`) plus 8 kB, which
+  chance cannot exceed; it fails only when the executable's mappings grow. `exe.loaded` is the
+  tight limit on the same thing.
+- The server accepts connections as soon as it has bound its port, before all workers have
+  started. Read at once, the executable of commit e3fd484 gave 5 to 17 threads and 364 to 468 kB
+  of anonymous memory (12 runs). The report therefore waits until the thread count has not
+  changed for 0.3 s (at most 3 s); after that, 12 runs gave 17 threads and 464 to 472 kB every
+  time.
+
+### Changing a limit
+
+- A pull request that makes a number smaller lowers its limit by the same rule and updates the
+  measured value in the comment.
+- A pull request that makes a number larger on purpose (a new feature embedded in the executable,
+  more workers) raises the limit by the rule, from the new measured value, in
+  `scripts/footprint.budget` only, and says in its description which number grew, by how much,
+  and why.
+- When the check fails unexpectedly, find the cause first. For `exe.*`, compare
+  `./scripts/dev.sh footprint symbols` before and after the change. For `proc.rss_anon`, compare
+  `map.heap_main`, `map.heap_arenas` and `map.stacks` in the report. For `proc.threads`, look for
+  a new `thread::spawn` or a changed pool size.
+
+### Relation to the budget of `counters` (#115)
+
+`./scripts/dev.sh counters --check docs/budgets.tsv` compares its own table of maxima in
+`docs/budgets.tsv` (shared with `test/size.py`), and CI runs it. Most of its rows are taken while
+the server works: bytes and packets per answer, system calls per request, anonymous memory per
+open connection and per request. Two of its rows look like ours, `binary_bytes` and `threads`,
+but they have no head-room and are read by its own code. This budget covers what the server is
+before any work, with the head-room of the rules above: the file and the loaded part of the
+executable, its resident pages, and the anonymous memory and the threads right after start. The
+two commands share no code and no file; a pull request can fail either one alone, and one that
+changes the executable's size updates both.
 
 ## Compiler profile
 

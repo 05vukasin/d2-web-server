@@ -4,18 +4,23 @@
   ./scripts/dev.sh footprint            builds, then runs `report .bin/server`
   ./scripts/dev.sh footprint symbols    builds an unstripped copy, then runs `symbols` on it
   ./scripts/dev.sh footprint conn [N]   builds, then runs `conn .bin/server N` (default 10,000)
+  ./scripts/dev.sh footprint check      builds, then runs `check .bin/server`
 
   python3 scripts/footprint.py report  BINARY
+  python3 scripts/footprint.py check   BINARY [BUDGET]
   python3 scripts/footprint.py symbols BINARY
   python3 scripts/footprint.py conn    BINARY [N]
 
 `report` prints one `key value unit` line per number, in three blocks (executable, process at
 start, process after a fixed amount of work). The keys are fixed: other scripts parse them.
 `conn` measures the memory one open connection costs, in the kernel and in the server.
+`check` prints the report, then compares some of its keys with the limits in a budget file
+(BUDGET, else $FOOTPRINT_BUDGET, else scripts/footprint.budget) and exits 1 if one is over.
 See docs/FOOTPRINT.md for what each key means. It needs nothing but the Python standard library.
 """
 import http.client
 import os
+import re
 import resource
 import socket
 import statistics
@@ -95,6 +100,9 @@ def executable_block(binary, shown):
     line("exe.reloc", parts["reloc"], "B", "loaded relocation sections")
     line("exe.other", parts["other"], "B", "every other loaded section")
     line("exe.not_loaded", file_size - loaded, "B", "exe.file - exe.loaded")
+    return {"exe.file": (file_size, "B"), "exe.loaded": (loaded, "B"),
+            **{"exe." + k: (v, "B") for k, v in parts.items()},
+            "exe.not_loaded": (file_size - loaded, "B")}
 
 
 def cross_check_with_size(binary, loaded):
@@ -243,9 +251,26 @@ def warm_up(port):
         sys.exit(f"{len(errors)} of {CLIENTS * PER_CLIENT} requests failed, first: {errors[0]}")
 
 
+def wait_until_settled(pid, quiet=0.3, limit=3.0):
+    """Waits until the thread count of `pid` has not changed for `quiet` seconds (at most `limit`).
+    The server accepts connections as soon as it has bound its port, before it has started all
+    of its workers, so a reading taken at once caught anywhere from 5 to 17 threads and 364 to
+    468 kB of anonymous memory (measured, 12 runs). A budget needs the state after start-up."""
+    deadline = time.monotonic() + limit
+    last, since = None, time.monotonic()
+    while time.monotonic() < deadline:
+        now = kb_fields(f"/proc/{pid}/status")["Threads"]
+        if now != last:
+            last, since = now, time.monotonic()
+        elif time.monotonic() - since >= quiet:
+            return
+        time.sleep(0.02)
+
+
 def report(shown):
+    """Prints the report and returns every number in it as {key: (value, unit)}."""
     binary = Path(shown).resolve()
-    executable_block(binary, shown)
+    numbers = executable_block(binary, shown)
     bucket = classify(binary)
     data = Path(tempfile.mkdtemp(prefix="marathon-footprint-"))
     srv = None
@@ -253,7 +278,9 @@ def report(shown):
         shutil.copy(ROOT / "data" / "citizens.csv", data / "citizens.csv")
         srv = Server(binary, data)
         srv.start()
+        wait_until_settled(srv.proc.pid)
         start = process_numbers(srv.proc.pid, bucket)
+        numbers.update(start)
         print("process at start")
         for key, (value, unit) in start.items():
             line(key, value, unit)
@@ -263,11 +290,77 @@ def report(shown):
         for key in ("proc.rss", "proc.rss_anon", "map.heap_main", "map.heap_arenas", "map.stacks"):
             value, unit = warm[key]
             line("warm." + key, value, unit)
+            numbers["warm." + key] = (value, unit)
     finally:
         if srv is not None and srv.proc is not None:
             srv.proc.kill()
             srv.proc.wait(timeout=5)
         shutil.rmtree(data, ignore_errors=True)
+    return numbers
+
+
+# ---------------------------------------------------------------- budget
+
+DEFAULT_BUDGET = ROOT / "scripts" / "footprint.budget"
+
+
+def read_budget(path):
+    """Parses `key limit  # measured value ...` lines. Returns [(key, limit, measured or None)].
+    The measured value is optional; when present, a failure can say how much the number grew
+    since the limit was set, not only how far it is over the limit."""
+    entries = []
+    for number, row in enumerate(Path(path).read_text().splitlines(), 1):
+        text, _, comment = row.partition("#")
+        fields = text.split()
+        if not fields:
+            continue
+        if len(fields) != 2 or not fields[1].isdigit():
+            print(f"{path}:{number}: expected `key limit`, got: {row.strip()}", file=sys.stderr)
+            sys.exit(2)
+        found = re.search(r"measured ([\d,]+)", comment)
+        measured = int(found.group(1).replace(",", "")) if found else None
+        entries.append((fields[0], int(fields[1]), measured))
+    return entries
+
+
+def check(shown, budget_path):
+    path = Path(budget_path).resolve()
+    # The name shown in every message: relative to the repository when the file is inside it.
+    budget_path = path.relative_to(ROOT) if path.is_relative_to(ROOT) else path
+    # Read the budget before starting anything, so that a broken file fails at once.
+    if not path.is_file():
+        print(f"budget file {budget_path} does not exist", file=sys.stderr)
+        sys.exit(2)
+    entries = read_budget(path)
+    numbers = report(shown)
+    # A key the report does not print would never be over its limit. That must be an error, or
+    # renaming a key in the report would silently switch its limit off.
+    unknown = [key for key, _, _ in entries if key not in numbers]
+    if unknown:
+        sys.stdout.flush()
+        print(f"{budget_path}: the report has no key {', '.join(unknown)}; "
+              "fix the name or remove the line", file=sys.stderr)
+        sys.exit(2)
+    print(f"budget {budget_path}")
+    over = []
+    for key, limit, measured in entries:
+        value, unit = numbers[key]
+        verdict = f"OVER by {value - limit}" if value > limit else (
+            f"ok, {limit - value} below" if value < limit else "ok")
+        print(f"budget {key:<16} {value:>8} of {limit:>8} {unit:<3} {verdict}")
+        if value > limit:
+            over.append((key, value, limit, measured, unit))
+    for key, value, limit, measured, unit in over:
+        unit = f" {unit}" if unit else ""
+        grew = (f"; it was {measured}{unit} when the limit was set, so it grew by "
+                f"{value - measured}{unit}") if measured is not None else ""
+        print(f"\nFAILED: {key} is {value}{unit}, {value - limit}{unit} over its limit of "
+              f"{limit}{unit}{grew}.")
+    if over:
+        print(f"Find what made it grow (docs/FOOTPRINT.md, section Budget, says where to look). "
+              f"If the growth is intended, raise the limit in {budget_path} on purpose and say "
+              f"why in the pull request.")
+        sys.exit(1)
 
 
 # ---------------------------------------------------------------- memory per connection
@@ -531,12 +624,16 @@ def symbols(binary):
 def main():
     args = sys.argv[1:]
     if not (len(args) == 2 and args[0] in ("report", "symbols")
-            or len(args) in (2, 3) and args[0] == "conn"):
-        sys.exit("usage: footprint.py report|symbols BINARY, or footprint.py conn BINARY [N]")
+            or len(args) in (2, 3) and args[0] in ("conn", "check")):
+        sys.exit("usage: footprint.py report|symbols BINARY, footprint.py conn BINARY [N], "
+                 "or footprint.py check BINARY [BUDGET]")
     if not Path(args[1]).exists():
         sys.exit(f"{args[1]} does not exist. Run ./scripts/dev.sh footprint, which builds it.")
     if args[0] == "conn":
         conn(args[1], int(args[2]) if len(args) == 3 else 10000)
+    elif args[0] == "check":
+        budget = args[2] if len(args) == 3 else os.environ.get("FOOTPRINT_BUDGET", DEFAULT_BUDGET)
+        check(args[1], budget)
     else:
         (report if args[0] == "report" else symbols)(args[1])
 

@@ -11,7 +11,7 @@
 #   ./scripts/dev.sh build            compile (release) and copy the binary to ./.bin/server
 #   ./scripts/dev.sh test [args]      unit tests (release profile), e.g. `test jmbg`
 #   ./scripts/dev.sh e2e              build, then run the end-to-end API test
-#   ./scripts/dev.sh check            build + test + e2e + size: run this before opening a pull request
+#   ./scripts/dev.sh check            build + test + e2e + size + footprint check: run this before a pull request
 #   ./scripts/dev.sh run              build, then run the server (ADDR and DATA are respected)
 #   ./scripts/dev.sh shot URL OUT.png [WIDTH,HEIGHT]   screenshot with headless Chromium
 #   ./scripts/dev.sh front cost|shots|diff   client cost in headless Chromium (docs/CLIENT_COST.md)
@@ -20,6 +20,7 @@
 #   ./scripts/dev.sh footprint symbols   code and data per part of the program (docs/FOOTPRINT.md)
 #   ./scripts/dev.sh footprint matrix    build eight release profiles, print bytes and seconds of each
 #   ./scripts/dev.sh footprint conn [N]  memory per open connection, kernel and server (N = 10000)
+#   ./scripts/dev.sh footprint check     fail if a number is over its limit in scripts/footprint.budget
 #   ./scripts/dev.sh counters [--check FILE] [--no-alloc]   bytes, packets, system calls, memory (docs/COUNTERS.md)
 #   ./.bin/server --page              print the front end as served (joined by build.rs) and exit
 #   .bin/loadgen is the load generator (docs/LOADGEN.md)
@@ -49,7 +50,8 @@ case "${1:-}" in
   build) build ;;
   test)  shift; locked nice cargo test --release --quiet "$@" ;;
   e2e)   build; python3 test/e2e.py "$ROOT/.bin/server" ;;
-  check) build; locked nice cargo test --release --quiet; python3 test/e2e.py "$ROOT/.bin/server"; python3 test/size.py "$ROOT/.bin/server" ;;
+  check) build; locked nice cargo test --release --quiet; python3 test/e2e.py "$ROOT/.bin/server"; python3 test/size.py "$ROOT/.bin/server"
+         locked python3 scripts/footprint.py check "$ROOT/.bin/server" ;;
   run)   build; exec "$ROOT/.bin/server" ;;
   shot)
     url="${2:?URL}"; out="${3:?output.png}"; size="${4:-390,844}"
@@ -104,11 +106,13 @@ case "${1:-}" in
         ;;
       # Holds tens of megabytes of kernel memory for a few seconds, so it runs under the lock too.
       conn) build; locked python3 scripts/footprint.py conn .bin/server "${3:-10000}" ;;
-      *) echo "usage: ./scripts/dev.sh footprint [report|symbols|matrix|conn [N]]"; exit 1 ;;
+      # The limits are in scripts/footprint.budget, or in the file $FOOTPRINT_BUDGET names.
+      check) build; locked python3 scripts/footprint.py check .bin/server ;;
+      *) echo "usage: ./scripts/dev.sh footprint [report|symbols|matrix|conn [N]|check]"; exit 1 ;;
     esac
     ;;
   # Not under the lock as a whole: counters.py runs `dev.sh test` for the allocation rows, which
   # takes the lock itself and would otherwise wait for ever on its own parent.
   counters) shift; build; python3 scripts/counters.py "$ROOT/.bin/server" "$ROOT/.bin/loadgen" "$@" ;;
-  *) sed -n '2,25p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 1 ;;
+  *) sed -n '2,26p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac
