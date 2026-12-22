@@ -71,18 +71,18 @@ The `abuse-protection` topic is not finished. As of 2026-12-22:
 
 | Protection | State | What it means for a public test |
 |---|---|---|
-| The client's identity behind the tunnel (#59, `TRUSTED_PROXY`) | pull request #182, **not merged** | without it every public visitor is `10.77.0.1` to the server. Today nothing counts by client yet, so this changes no answer; it matters as soon as #61 and #62 exist |
+| The client's identity behind the tunnel (#59, `TRUSTED_PROXY`) | **merged** (`src/client.rs`); off until you set it, see below | while it is unset every public visitor is `10.77.0.1` to the server. Today nothing counts by client yet, so this changes no answer; it matters as soon as #61 and #62 exist |
 | Rate limits per client and endpoint, answer `429` (#61) | **not merged** (`src/limit.rs` exists, nothing calls it) | one visitor can send requests as fast as the tunnel carries them; each registration attempt is a write with `fsync` |
 | Caps on open connections per client and in total (#62) | **not merged** | one visitor can hold as many connections as the tunnel lets through |
 | What already holds | merged | 16 worker threads, a 3 s deadline to receive a whole request, at most 4,096 B of request head and 2,048 B of body, one request per connection (`docs/HTTP.md`); the guest has 1 vCPU and 1 GB, so the laptop itself is not at risk; a quick tunnel carries at most 200 requests in flight and answers `429` beyond that [1] |
 
-**The rule: a test with visitors you do not control waits for #59, #61 and #62.** Before they are
+**The rule: a test with visitors you do not control waits for #61 and #62** (#59 is merged). Before they are
 merged, go ahead only with people you invited, for a few minutes, while you watch `btop`, and stop
 the tunnel at the first sign of traffic you did not expect. The worst realistic outcome is that the
 site becomes slow or unavailable for the length of the test, and that junk registrations land in
 the journal, which is deleted afterwards.
 
-When #182 is merged, switch the trust on before the test: in `deploy/guest/env` uncomment
+Switch the trust on before the test: in `deploy/guest/env` uncomment
 `TRUSTED_PROXY=10.77.0.1`, then `deploy/deploy.sh` (it installs the changed settings and restarts
 the service). `deploy/tunnel.sh` prints a warning while it is not set. Undo: comment it out again and
 deploy. Set it only while the guest is reachable solely through the tunnel; the guard rules ensure
