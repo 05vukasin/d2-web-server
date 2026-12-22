@@ -59,7 +59,7 @@ topic delivers a repeatable method.
 | Connections handled at the same moment | 16 (one per worker) | by design |
 | 16 connections that send nothing, then one real client | the client waits 2.6 s (until the 3 s read timeout frees a worker) | measured |
 | Allocations per request | 34 (`/api/state`, 304), 33 (`/api/state`, 200), 33 (`/`, 200), 34 (`/`, 304), 76 (`POST /api/register` rejected, 400); see `docs/COUNTERS.md` | measured, `./scripts/dev.sh test alloc_ -- --nocapture` |
-| System calls per request | about 7 (accept, two socket options, read, write, close, plus waking a worker) | estimate |
+| System calls per request | 10.0 for `GET /api/state` (304) and for `GET /`: `accept4` 1, `setsockopt` 2, `recvfrom` 1, `sendto` 1, `close` 1, `futex` 4 (handing the connection to a worker and waking it) | measured in CI with `strace -f -c`, `./scripts/dev.sh counters` (`docs/COUNTERS.md`) |
 | One lookup in the 8-million-citizen file | 1.3 microseconds: one 2 KB read and a binary search | measured |
 
 ## Correctness

@@ -129,9 +129,10 @@ decimals, bytes with one.
 Loopback has an MTU of 65,536 bytes, so the page travels in one or two segments here. On a real
 link a segment carries about 1,448 bytes; the cost model computes segments from bytes.
 
-The state rows repeat exactly from run to run. The page rows move in the second decimal (for
-example 11.98 and 11.99): with a 35 KB answer, how often the client's kernel sends a window update
-depends on when the client reads, which is scheduling, not code.
+`packets_state_304` repeats exactly (10.00). The other three rows move a little between runs,
+which is the kernel's timing, not the code: `ip_bytes_state_304` by 0.1 (1049.9 or 1050.0), and
+the page rows in the first decimal (packets between 11.90 and 11.99), because with a 35 KB answer
+how often the client's kernel sends a window update depends on when the client reads.
 
 ### System calls per request
 
