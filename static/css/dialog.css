@@ -36,7 +36,7 @@ dialog::backdrop{background:rgb(5 7 15/.6)}
 #done svg{width:min(70%,240px);margin:6px auto 14px}
 #done p{margin:4px 0}
 #done .code{display:inline-block;margin:10px 0 2px;padding:6px 10px;background:var(--shade);color:var(--yel);letter-spacing:.12em}
-#done .small,#qrv .small{color:var(--soft);font-size:12px;margin-top:12px}
+#done .small,#qrv .small,#acct .small{color:var(--soft);font-size:12px;margin-top:12px}
 #qrv{text-align:center}
 #qrv p{margin:4px 0}
 #qrv .sizes{margin-bottom:10px;flex-wrap:wrap}
@@ -48,7 +48,7 @@ dialog::backdrop{background:rgb(5 7 15/.6)}
 #me::before{content:">";color:var(--pink);margin-right:1ch;animation:blink 1s steps(1) infinite}
 #me:focus-visible{outline:var(--p) solid var(--yel);outline-offset:-5px}
 .ttl{margin:0;font-size:11px;letter-spacing:.12em;color:var(--soft);text-align:center}
-#found .none{text-align:center;margin:8px 0}
+#my .none{text-align:center;margin:8px 0}
 .tk{padding:10px 0;border-bottom:2px dashed var(--line)}
 .tk p{margin:0;display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px}
 .tk i{width:10px;height:10px;background:var(--c);flex:none}
@@ -56,3 +56,6 @@ dialog::backdrop{background:rgb(5 7 15/.6)}
 .st{font-size:11px;font-weight:700;padding:2px 6px;color:#121826;background:var(--grn)}
 .st.locked{background:var(--yel)}
 .st.finished{background:var(--line);color:var(--soft)}
+/* account (static/js/acct.js): who is logged in, and the line above "IMAŠ NALOG?" */
+.who{display:flex;flex-wrap:wrap;justify-content:center;align-items:center;gap:0 14px;margin:10px 0 0;font-size:12px;letter-spacing:.12em;text-align:center}
+.dash{margin-top:18px;padding-top:12px;border-top:2px dashed var(--line)}

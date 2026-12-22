@@ -19,7 +19,7 @@ function show(){
     // Refill first, then decide about the cancel button: refilling removes the button.
     if(li.dataset.k!==key){li.dataset.k=key;li.style.setProperty('--c',races[p.r].c);li.innerHTML=`<i></i><b>${p.num}</b><span>${esc(p.n)}</span>`}
     li.className=(p.num===fresh?'new ':'')+(p.mine?'mine':'');
-    const can=p.mine&&days(races[p.r].start)>0,btn=li.querySelector('.cx');
+    const can=p.mine&&!p.acct&&days(races[p.r].start)>0,btn=li.querySelector('.cx');
     if(can&&!btn)li.insertAdjacentHTML('beforeend',`<button class="cx" type="button" data-num="${p.num}" aria-pressed="false" aria-label="Otkaži prijavu ${p.num}">${X}</button>`);
     else if(!can&&btn)btn.remove();
     const on=(sel<0||p.r===sel)&&(!t||norm(p.n).includes(t)||String(p.num).startsWith(t));

@@ -5,7 +5,10 @@ const when=l=>{const [y,m,d]=l.slice(0,10).split('-');return `${DAYS[new Date(Da
 const ERR={bad_race:'Izaberi trku.',bad_shirt:'Izaberi veličinu majice.',bad_jmbg:'JMBG nije ispravan.',bad_email:'E-mail adresa nije ispravna.',
   unknown_citizen:'JMBG nije u bazi građana.',name_mismatch:'Ime i prezime ne odgovaraju JMBG-u.',closed:'Prijave za ovu trku su zatvorene.',
   full:'Nema više slobodnih mesta.',day_taken:'Već imaš prijavu za taj dan.',storage:'Greška pri čuvanju. Pokušaj ponovo.',
-  bad_code:'Prijava nije pronađena ili kod nije ispravan.',cancel_closed:'Otkazivanje je moguće najkasnije 48 h pre starta.'};
+  bad_code:'Prijava nije pronađena ili kod nije ispravan.',cancel_closed:'Otkazivanje je moguće najkasnije 48 h pre starta.',
+  bad_username:'Korisničko ime: 3–20 malih slova, cifara ili _.',bad_password:'Lozinka mora imati najmanje 8 znakova.',
+  username_taken:'Korisničko ime je zauzeto.',jmbg_taken:'Za ovaj JMBG već postoji nalog.',bad_login:'Pogrešno korisničko ime ili lozinka.',
+  no_session:'Prijavi se ponovo.',accounts_full:'Trenutno nije moguće otvoriti nalog.'};
 const errText=code=>ERR[code]||'Nešto nije u redu. Pokušaj ponovo.';
 const norm=s=>s.toLowerCase().replace(/đ/g,'dj').normalize('NFD').replace(/[\u0300-\u036f]/g,'');
 const esc=s=>s.replace(/[&<>"']/g,c=>`&#${c.charCodeAt(0)};`);
