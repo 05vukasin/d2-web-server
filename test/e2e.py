@@ -22,6 +22,8 @@ import time
 import urllib.parse
 from pathlib import Path
 
+import gen_citizens
+
 ROOT = Path(__file__).resolve().parent.parent
 ANA = {"name": "Ana Petrović", "jmbg": "0101990715557", "email": "ana@example.rs"}   # born 1990: pays the fee
 PETAR = {"name": "Petar Simić", "jmbg": "1503950712045", "email": "petar@example.rs"}  # born 1950: no fee
@@ -149,6 +151,7 @@ def main():
     sys.modules.setdefault("e2e", sys.modules[__name__])
     import durability
     durability.run(binary)
+    big_file(binary)
     print(f"\n{'ALL PASSED' if not failures else 'FAILED: ' + ', '.join(failures)}")
     sys.exit(1 if failures else 0)
 
@@ -327,6 +330,72 @@ def run(srv):
     section_out_of_fds(srv.binary)
 
     loadgen_checks(srv, Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / ".bin" / "server").resolve().parent / "loadgen")
+
+
+def big_file(binary):
+    """citizens.bin written by the Python writer (test/gen_citizens.py) and read by the Rust
+    reader, through the HTTP API: four hand-made people in two days and two regions, on a server
+    with its own data folder. The fourth person is the corner of the 24-bit record (serial 999 and
+    the last name of two lists); the second has Ana's JMBG with another name, so citizens.csv must win."""
+    print("citizens.bin")
+    g = gen_citizens
+    folder = Path(tempfile.mkdtemp(prefix="marathon-e2e-bin-"))
+    srv = None
+    try:
+        (folder / "citizens.csv").write_text("jmbg,first_name,last_name\n0101990715557,Ana,Petrović\n", encoding="utf-8")
+        n_last = len(g.LAST)
+        # Records inside a block are ordered by region, then serial number.
+        day0 = g.block([2, 1], [g.record(10, 2, 17, n_last), g.record(555, 1, 0, n_last), g.record(3, 19, 7, n_last)])
+        day1 = g.block([0, 1], [g.record(999, 103, 143, n_last)])
+        g.write_file(folder / "citizens.bin", 7305, [71, 72], g.MALE, g.FEMALE, g.LAST, [day0, day1])
+        srv = Server(binary, folder)
+        srv.start()
+
+        def register(jmbg, name, race="21"):
+            status, _, d = srv.json("POST", "/api/register", {"name": name, "jmbg": jmbg, "email": "x@example.rs",
+                                                              "race": race, "shirt": "M"})
+            return status, d or {}
+
+        status, d = register("0101990710105", "Stefan Mitrović")
+        check("a person who is only in citizens.bin can register",
+              status == 201 and d.get("registration", {}).get("name") == "Stefan Mitrović", (status, d))
+        status, d = register("0201990729994", "Živka Čolić", "42")
+        check("the last serial number and the last names in the lists decode correctly",
+              status == 201 and d.get("registration", {}).get("name") == "Živka Čolić", (status, d))
+        status, d = register("0101990720038", "Goran Petrović")
+        check("a wrong name for a person in citizens.bin is a name mismatch",
+              (status, d.get("error")) == (403, "name_mismatch"), (status, d))
+        status, d = register("0101990710008", "Stefan Mitrović")
+        check("a free serial number is an unknown citizen", (status, d.get("error")) == (403, "unknown_citizen"), (status, d))
+        status, d = register("0101990730106", "Stefan Mitrović")
+        check("a region the file does not hold is an unknown citizen",
+              (status, d.get("error")) == (403, "unknown_citizen"), (status, d))
+        answers = [register(j, "Stefan Mitrović") for j in ("3112989710102", "0301990710104")]
+        check("days before and after the file are unknown citizens",
+              all((s, d.get("error")) == (403, "unknown_citizen") for s, d in answers), answers)
+        milica = register("0101990715557", "Milica Jovanović")
+        ana = register("0101990715557", "Ana Petrović", "10")
+        check("citizens.csv wins over citizens.bin",
+              (milica[0], milica[1].get("error")) == (403, "name_mismatch") and ana[0] == 201, (milica, ana))
+    finally:
+        if srv is not None and srv.proc is not None:
+            srv.stop()
+        shutil.rmtree(folder, ignore_errors=True)
+
+    # The server opens its data before it binds the socket, so the address does not matter.
+    folder = Path(tempfile.mkdtemp(prefix="marathon-e2e-bin-"))
+    try:
+        (folder / "citizens.csv").write_text("jmbg,first_name,last_name\n0101990715557,Ana,Petrović\n", encoding="utf-8")
+        (folder / "citizens.bin").write_bytes(b"GRD1" + bytes(60))
+        try:
+            r = subprocess.run([str(binary)], env={"ADDR": "127.0.0.1:0", "DATA": str(folder), "PATH": "/usr/bin:/bin"},
+                               capture_output=True, timeout=5)
+            ok, detail = r.returncode != 0 and b"format version 1" in r.stderr, (r.returncode, r.stderr)
+        except subprocess.TimeoutExpired:
+            ok, detail = False, "the server kept running for 5 seconds with a GRD1 file"
+        check("a citizens.bin of another format version stops the server", ok, detail)
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
 
 
 def section_lookup(srv):
