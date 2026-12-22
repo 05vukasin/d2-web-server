@@ -112,6 +112,8 @@ seconds). Every person is a pure function of their JMBG and a fixed seed, so the
 out identical, with SHA-256 `f9b369d2f79b48888a06fd31b6740f561d31097efb43096723fd077db79d78cf`.
 The file carries a format version: a file of another format version stops the server with a
 message that says how to rebuild it. A missing `citizens.bin` is fine: only `citizens.csv` is used.
+[docs/CITIZENS.md](docs/CITIZENS.md) shows, with `test/citizens_bound.py`, that the data holds
+20.1 bits per person, so the 24.5-bit file is 22 % above its information bound.
 `data/registrations.log` is the journal.
 
 Third-party code: see [THIRD_PARTY.md](THIRD_PARTY.md).
