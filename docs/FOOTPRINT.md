@@ -10,6 +10,7 @@ command, so that every claim about memory in this project is a number anyone can
 ./scripts/dev.sh footprint           # build, then report on .bin/server
 ./scripts/dev.sh footprint symbols   # build an unstripped copy, then group its symbols
 ./scripts/dev.sh footprint matrix    # build eight release profiles, print bytes and seconds of each
+./scripts/dev.sh footprint small     # the rows of the smallest build (nightly, see "The smallest build")
 ./scripts/dev.sh footprint conn [N]  # memory per open connection (N = 10,000 by default)
 ./scripts/dev.sh footprint check     # the report, then fail if a number is over its budget
 ```
@@ -382,6 +383,131 @@ link-time optimisation too.
 Stripping changes only the file. Link-time optimisation also shrinks what is loaded, by
 69,601 B, and the executable's resident pages by 96 kB.
 
+## The smallest build
+
+An optional second executable, as small as this source can be made without changing a line of
+it (#181). The stable build stays what `check`, CI and the deployment use; nothing below changes
+it.
+
+```
+./scripts/dev.sh build-small       # nightly + rebuilt standard library, copied to ./.bin/server-small
+./scripts/dev.sh footprint small   # the rows of the table below, one build after another
+```
+
+Both take the machine-wide build lock and build into their own target directory
+(`~/.cache/d2-web-server/target-small-<hash of the worktree>`), so a nightly-built file can never
+land where the stable build looks for its own, and neither touches `.bin/server`, `Cargo.toml` or
+the default toolchain. They need the nightly toolchain with the `rust-src` component; without it
+they print one line with the `rustup` command that installs it and exit with status 2. CI does
+not run them.
+
+The command that `build-small` runs, verified with `cargo +nightly -Z help` and the standard
+library's own `Cargo.toml` files of rustc 1.103.0-nightly (bd0fb336e 2026-12-21); the toolchain
+ships no other documentation of these flags, and they are unstable, so a later nightly may rename
+them:
+
+```
+RUSTFLAGS="-Cforce-unwind-tables=no" cargo +nightly build --release --bin d2-web-server \
+  --target x86_64-unknown-linux-gnu \
+  --config 'profile.release.panic="immediate-abort"' --config 'profile.release.opt-level="z"' \
+  -Z panic-immediate-abort -Z build-std=std,panic_abort -Z build-std-features=
+```
+
+`--target` is required by `-Z build-std`, and it keeps `RUSTFLAGS` away from `build.rs`, which
+still runs on the precompiled standard library. The rest of the profile (`strip`,
+`codegen-units = 1`, `lto = true`) comes from `[profile.release]`. The older
+`build-std-features=panic_immediate_abort` no longer exists: in this nightly `core` stops with a
+compile error that says to use the panic strategy `immediate-abort` instead.
+
+### One setting at a time (measured)
+
+All rows from commit `feea10d`, one run of `footprint small` (rows N0 to N6) and the two builds of
+`build-small` while its settings were being chosen (N7, N8), with `.bin/server` built from the
+same commit by `./scripts/dev.sh build`. Seconds are wall time of one build, a rough guide only; N7 waited for the lock, so its time is left out.
+
+| Row | Compiler, standard library | panic | std features | opt-level | unwind tables | Executable | Seconds |
+|---|---|---|---|---|---|---|---|
+| stable | 1.100.1, precompiled | unwind | | 3 | yes | 648,744 B | 13 |
+| N0 | nightly, precompiled | unwind | | 3 | yes | 649,432 B | 9 |
+| N1 | nightly, rebuilt | unwind | `panic-unwind` | 3 | yes | 435,808 B | 33 |
+| N2 | nightly, rebuilt | abort | none | 3 | yes | 391,632 B | 31 |
+| N3 | nightly, rebuilt | immediate-abort | none | 3 | yes | 334,696 B | 33 |
+| N4 | nightly, rebuilt | immediate-abort | `optimize_for_size` | 3 | yes | 332,184 B | 33 |
+| N5 | nightly, rebuilt | immediate-abort | `optimize_for_size` | s | yes | 277,280 B | 40 |
+| N6 | nightly, rebuilt | immediate-abort | `optimize_for_size` | z | yes | 248,376 B | 38 |
+| N7 | nightly, rebuilt | immediate-abort | none | z | yes | 249,904 B | |
+| **N8, `build-small`** | nightly, rebuilt | immediate-abort | none | z | no | **215,120 B** | 56 |
+
+A rebuild of the standard library (`core`, `alloc`, `std` and their dependencies, then our crate,
+with link-time optimisation over all of it) took 31 to 56 s on the development laptop.
+
+What each kept setting saves, and what it costs:
+
+| Step | Saves | What the small executable gives up |
+|---|---|---|
+| nightly instead of stable (stable to N0) | nothing: 688 B more | a nightly compiler with `rust-src` on the machine that builds it |
+| rebuilt standard library (N0 to N1) | 213,624 B | nothing a visitor or the operator sees. The rebuilt `std` leaves out its `backtrace` feature, so the backtrace symbolizer (gimli, addr2line, miniz_oxide, object; 171 KB in the stable file) is not compiled at all, and the rest of `std` is compiled with our profile. A backtrace already showed addresses only, because the stable file is stripped |
+| `panic = "abort"` (N1 to N2) | 44,176 B | the panic policy: a panic anywhere ends the process, with every connection in progress (below) |
+| `panic = "immediate-abort"` (N2 to N3) | 56,936 B | the panic message and its `file:line`: the process stops on a trap instruction and prints nothing. Running out of memory also ends it without the line `memory allocation of N bytes failed` |
+| `opt-level = "z"` (N3 to N7) | 84,792 B | speed, not measured (no benchmarks here). It is the setting the stable build rejects because it slows parsing and SHA-256; `"s"` saves 28,904 B less than `"z"` (N4 to N5 against N4 to N6, both with `optimize_for_size`) |
+| no unwind tables (N7 to N8) | 34,784 B | `.eh_frame` (53 KB in the stable file, 68 B left): a debugger or `perf --call-graph dwarf` can no longer walk the stack. Without an unwinder the executable no longer needs `libgcc_s.so.1` either |
+| total | **433,624 B**, the small file is 33% of the stable one | |
+
+Measured and rejected: the standard library feature `optimize_for_size` (smaller, slower
+algorithms in `core` and `alloc`) saves 2,512 B at `opt-level = 3` (N3 to N4) and 1,528 B at
+`"z"` (N7 to N6). Not tried: `-Z fmt-debug=none`, which would change what `{:?}` prints, and
+non-position-independent code, rejected for the stable build already (next section).
+
+### The panic policy changes
+
+The stable build unwinds, and `src/pool.rs` turns a panic into "one request dies" ("Panic
+strategy" above). The small build cannot unwind, so:
+
+| | stable (`.bin/server`) | small (`.bin/server-small`) |
+|---|---|---|
+| A panic with no lock held | the connection is dropped, the server carries on | the process ends with every connection in progress, without a message |
+| A panic while a lock is held | the fatal line, then `abort()`; restart and journal replay | the process ends without a message; restart and journal replay |
+| One input that panics, repeated | costs one connection each time | keeps the whole site down |
+
+What restarts it is the systemd unit, `deploy/guest/d2.service`: `Restart=on-failure` restarts it
+one second after it dies of a signal, and the journal brings back every acknowledged
+registration, exactly as after an `abort()` of the stable build. The unit's start limit
+(`StartLimitBurst=5` in `StartLimitIntervalSec=60`) means that an input that panics on every try
+leaves the service stopped after five restarts in a minute. On the laptop nothing restarts it.
+The unit tests of the panic policy (`pool::tests`, `store::tests`) test the stable build and do
+not apply to this one. The server has no route that can make it panic, so `test/e2e.py` cannot
+tell the two apart.
+
+### The same server (measured)
+
+`python3 test/e2e.py .bin/server-small`: all 265 checks passed (`ALL PASSED`), none skipped. No
+check of the end-to-end test depends on the panic strategy. `.bin/server-small --page` prints the
+same page as `.bin/server --page`, byte for byte.
+
+### Both reports side by side (measured)
+
+`python3 scripts/footprint.py report` on both executables of commit `feea10d`, one run each:
+
+| Key | stable | small |
+|---|---|---|
+| `exe.file` | 648,744 B | 215,120 B |
+| `exe.loaded` | 645,363 B | 211,969 B |
+| `exe.text` | 452,241 B | 120,500 B |
+| `exe.rodata` | 105,544 B | 81,046 B |
+| `exe.unwind` | 53,056 B | 68 B |
+| `exe.reloc` | 15,024 B | 4,152 B |
+| `exe.other` | 19,498 B | 6,203 B |
+| `proc.rss` at start | 3,336 kB | 2,820 kB |
+| `proc.rss_anon` | 592 kB | 560 kB |
+| `proc.pss` | 1,213 kB | 783 kB |
+| `map.exe` | 608 kB | 208 kB |
+| `map.other_files` (loader, `libgcc_s`) | 604 kB | 500 kB |
+| `warm.proc.rss` | 3,336 kB | 2,824 kB |
+
+The executable's resident pages fall by 400 kB and `libgcc_s` is no longer mapped; resident
+memory at start falls by 516 kB, the fair share (PSS) by 430 kB. Anonymous memory, the part that
+grows with load, is almost the same: the small build changes the code, not the data.
+
 ## What is not worth doing, with the numbers
 
 From the planning of this topic (#51). Numbers marked as estimates are not measured yet.
@@ -393,7 +519,6 @@ From the planning of this topic (#51). Numbers marked as estimates are not measu
 | Packing `Registration` | about 25 kB in total | One registration is 136 B inline plus 240 B of heap for its six strings, 376 B (computed from the struct and a sample of 90). Times 105 that is 38.6 kB. |
 | `opt-level = "s"` or `"z"` | 37,488 B or 45,784 B (measured, see "Compiler profile") | Slows the request path for 7 to 8% of the file. |
 | `panic = "abort"` | 22,536 B (measured, see "Compiler profile") | One panic would stop everything. |
-| Removing the backtrace symbolizer | 171 KB | Needs a nightly compiler and a rebuilt standard library; breaks "a plain Rust installation builds it". |
 | An executable packer | file only | It unpacks into anonymous memory, so resident memory that the kernel could drop becomes memory it cannot. |
 | Static glibc | nothing over musl | Its name resolution loads shared libraries at run time. |
 | ASCII-only lower-casing | 13 KB of Unicode tables | The name comparison must handle Č, Ć, Š, Ž and Đ. |
