@@ -197,11 +197,12 @@ value next to its limit.
 
 Ranges are from 12 more runs of the report on the same executable.
 
-GitHub Actions uses `scripts/footprint.ci.budget` (through `FOOTPRINT_BUDGET` in
-`.github/workflows/ci.yml`). The same rustc 1.100.1 builds a larger file on the ubuntu-24.04
-runner: 613,608 B, with 433,649 B of machine code against 399,489 B on the laptop (measured in
-CI). The laptop's limits fail there, so the runner has its own, set by the same rules from its
-own report. The anonymous memory (448 kB) and the threads (17) are the same on both.
+GitHub Actions checks the same file. On the same commit the ubuntu-24.04 runner builds an
+executable about 1 KB smaller than the laptop's (641,496 B against 642,560 B on 3bef46e), with the
+same anonymous memory and threads, so the laptop's limits hold there. An earlier version kept a
+second file for the runner because one comparison had set the runner's build of a newer commit
+against the laptop's build of an older one; two files for one number then drifted apart and CI
+failed for seven merges while every test passed.
 
 ### What is not budgeted, and why
 
