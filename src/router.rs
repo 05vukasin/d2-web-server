@@ -3,9 +3,10 @@
 //! The API speaks in codes (`"error":"full"`, `"status":"open"`); the front end turns
 //! them into Serbian text for the visitor.
 
-use crate::http::{Body, Reply, Request, Response};
+use crate::http::{Body, Reply, Response};
 use crate::model::{Race, Registration, Shirt};
 use crate::prepared::Set;
+use crate::request::{Method, Request};
 use crate::store::{json_escape, valid_email, App, NewRegistration, Rejection};
 use crate::{account_api, date, jmbg, qr, receipt};
 
@@ -13,12 +14,13 @@ use crate::{account_api, date, jmbg, qr, receipt};
 /// is answered with bytes built in advance: `pick` chooses the 304 or the full response.
 /// Everything else is built for this one request by `dynamic`.
 pub fn route<'a>(req: &Request, app: &App, set: &'a Set) -> Reply<'a> {
-    if req.method == "GET" {
-        if let Some(entry) = set.find(req.path.as_bytes()) {
+    if req.method == Method::Get {
+        // `find` tries the whole target, then the part before `?`.
+        if let Some(entry) = set.find(req.target) {
             return Reply::Prepared(entry.pick(
-                req.header("If-None-Match").map(str::as_bytes),
+                req.if_none_match,
                 // Read, but without effect until a compressed variant is published.
-                req.header("Accept-Encoding").map(str::as_bytes),
+                req.accept_encoding,
             ));
         }
     }
@@ -26,14 +28,14 @@ pub fn route<'a>(req: &Request, app: &App, set: &'a Set) -> Reply<'a> {
 }
 
 fn dynamic(req: &Request, app: &App) -> Response {
-    match (req.method.as_str(), req.path.as_str()) {
+    match (req.method, req.path) {
         // Everything about user accounts lives in its own module.
         (_, path) if path.starts_with("/api/account/") => account_api::route(req, app, path),
-        ("POST", "/api/register") => register(req, app),
-        ("POST", "/api/lookup") => lookup(req, app),
-        ("GET", "/api/mine") => mine(req, app),
-        ("POST", "/api/mine/cancel") => cancel(req, app),
-        ("GET", path) if path.starts_with("/api/mine/receipt/") => receipt_file(req, app, path),
+        (Method::Post, "/api/register") => register(req, app),
+        (Method::Post, "/api/lookup") => lookup(req, app),
+        (Method::Get, "/api/mine") => mine(req, app),
+        (Method::Post, "/api/mine/cancel") => cancel(req, app),
+        (Method::Get, path) if path.starts_with("/api/mine/receipt/") => receipt_file(req, app, path),
         // `/`, `/api/state` and `/s` stay in the list: a POST to them must still answer 405.
         (_, "/" | "/api/state" | "/s" | "/api/register" | "/api/lookup" | "/api/mine" | "/api/mine/cancel") => {
             Response::text(405, "method not allowed\n")
@@ -78,7 +80,7 @@ pub(crate) fn list_json(regs: &[Registration], own: bool) -> String {
 }
 
 /// Cancellation tokens from cookies named `p<start number>`, e.g. `p104=<token>`.
-fn tokens(req: &Request) -> Vec<(u16, &str)> {
+fn tokens<'a>(req: &Request<'a>) -> Vec<(u16, &'a str)> {
     req.cookies()
         .into_iter()
         .filter_map(|(k, v)| Some((k.strip_prefix('p')?.parse().ok()?, v)))
@@ -87,7 +89,7 @@ fn tokens(req: &Request) -> Vec<(u16, &str)> {
 
 /// The cookie is sent only to /api/mine, and JavaScript cannot read it.
 fn cookie(req: &Request, num: u16, token: &str, max_age: i64) -> String {
-    let secure = if req.header("X-Forwarded-Proto") == Some("https") { "; Secure" } else { "" };
+    let secure = if req.forwarded_https { "; Secure" } else { "" };
     format!("p{}={}; HttpOnly; SameSite=Strict; Path=/api/mine; Max-Age={}{}", num, token, max_age, secure)
 }
 

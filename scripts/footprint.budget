@@ -4,12 +4,12 @@
 # prints it to say how much a number grew. The rules are in docs/FOOTPRINT.md, section "Budget".
 # A pull request that makes a number smaller lowers its limit (and its measured value).
 # A pull request that has to raise a limit says why in its description.
-# Measured on the development laptop: rustc 1.100.1, glibc 2.44, Linux 6.18, commit c41ae5f (limits for the executable raised after #19).
+# Measured on the development laptop: rustc 1.100.1, glibc 2.44, Linux 6.18, commit c41ae5f (limits for the executable raised after #19); executable and proc.rss_anon measured again for #97.
 # Another machine (another C library) can name its own file in FOOTPRINT_BUDGET.
 #
 # key           limit     measured                 rule
-exe.file        647168  # measured 630720 B        x 1.02, rounded up to a multiple of 4096; accounts (#19), VIP and editing (#21), the account views in the embedded page (#20)
-exe.loaded      643072  # measured 627333 B        x 1.02, rounded up to a multiple of 4096; grew with #19, #21 and #20 like exe.file
-map.exe         656     # measured 516 to 628 kB   how much of the executable is resident; at most the whole file, so it follows the limit of exe.file (632 kB) + 24 kB
-proc.rss_anon   560     # measured 448 kB          x 1.25, rounded up to a multiple of 4 kB
+exe.file        643072  # measured 629920 B        x 1.02, rounded up to a multiple of 4096; lowered after #97 (the request parser replaced the line reader: 3952 B smaller)
+exe.loaded      643072  # measured 626537 B        x 1.02, rounded up to a multiple of 4096; measured after #97
+map.exe         652     # measured 516 to 628 kB   how much of the executable is resident; at most the whole file, so it follows the limit of exe.file (628 kB) + 24 kB
+proc.rss_anon   740     # measured 592 kB          x 1.25, rounded up to a multiple of 4 kB; raised by #97: 16 per-worker request buffers of 6 KB, zeroed at start
 proc.threads    17      # measured 17              exactly: the main thread and 16 workers

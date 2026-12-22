@@ -99,9 +99,10 @@ fn main() -> std::io::Result<()> {
     // Each worker takes one connection, answers one request and closes it.
     let pool = ThreadPool::new(WORKERS, app);
 
-    for stream in listener.incoming() {
-        match stream {
-            Ok(stream) => pool.execute(stream),
+    // `accept` also returns the client's address, at no extra cost; the worker receives it.
+    loop {
+        match listener.accept() {
+            Ok((stream, peer)) => pool.execute(stream, peer),
             Err(e) => {
                 // Usually EMFILE: every file descriptor is in use. The connection stays in the
                 // kernel's queue, so trying again at once fails again and only burns the CPU.
@@ -111,5 +112,4 @@ fn main() -> std::io::Result<()> {
             }
         }
     }
-    Ok(())
 }

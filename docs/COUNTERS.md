@@ -29,6 +29,8 @@ is what makes a per-thread count correct.
 
 - Frees.
 - The client thread of the test, `accept`, and starting the client thread.
+- The worker's request buffer (6,144 B) and output buffer: each worker makes them once, before its
+  first connection (`http::Worker::new`), and reuses them for every request.
 - Handing the connection to the thread pool. In the real server the pool's channel allocates a
   block roughly once per 31 messages; this cost is known and outside the window.
 - One-time costs: the first use of some standard-library facilities (and the page's ETag, computed
@@ -48,11 +50,11 @@ prints one line per request. The requests carry the `browser` header profile of 
 
 | Test | Request | Status | Allocations | Bytes |
 |---|---|---|---|---|
-| `alloc_state_304` | `GET /api/state` with the current ETag | 304 | 30 | 10057 |
-| `alloc_state_200` | `GET /api/state` | 200 | 28 | 10026 |
-| `alloc_page_200` | `GET /` | 200 | 29 | 10040 |
-| `alloc_page_304` | `GET /` with the current ETag | 304 | 31 | 10071 |
-| `alloc_register_rejected` | `POST /api/register` with a wrong JMBG control digit | 400 | 76 | 10666 |
+| `alloc_state_304` | `GET /api/state` with the current ETag | 304 | 0 | 0 |
+| `alloc_state_200` | `GET /api/state` | 200 | 0 | 0 |
+| `alloc_page_200` | `GET /` | 200 | 0 | 0 |
+| `alloc_page_304` | `GET /` with the current ETag | 304 | 0 | 0 |
+| `alloc_register_rejected` | `POST /api/register` with a wrong JMBG control digit | 400 | 42 | 244 |
 
 ### Budgets
 

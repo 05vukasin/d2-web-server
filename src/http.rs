@@ -1,58 +1,28 @@
-//! HTTP/1.1 on top of raw TCP: reading a request within fixed limits and writing a response.
-//! One connection carries exactly one request and one response.
+//! HTTP/1.1 on top of raw TCP: reading one request into the worker's fixed buffer and writing
+//! the response. One connection carries exactly one request and one response.
+//! The request path, the limits and the statuses: `docs/HTTP.md`.
 
-use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::io::{self, ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::prepared::{self, Wire};
+use crate::request::{self, Parsed};
 use crate::router;
 use crate::store::App;
 
-const MAX_LINE: u64 = 8 * 1024;
-const MAX_HEADERS: usize = 64;
-const MAX_BODY: usize = 64 * 1024;
-/// The longest we wait for a client to send its request, or to accept our response.
-const TIMEOUT: Duration = Duration::from_secs(3);
-
-#[derive(Debug)]
-pub struct Request {
-    pub method: String,
-    pub path: String,
-    pub headers: Vec<(String, String)>,
-    pub body: Vec<u8>,
-}
-
-impl Request {
-    /// Header names are case-insensitive.
-    pub fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_str())
-    }
-
-    /// All cookies as (name, value) pairs: `Cookie: a=1; b=2`.
-    pub fn cookies(&self) -> Vec<(&str, &str)> {
-        self.headers
-            .iter()
-            .filter(|(k, _)| k.eq_ignore_ascii_case("Cookie"))
-            .flat_map(|(_, v)| v.split(';'))
-            .filter_map(|c| c.trim().split_once('='))
-            .collect()
-    }
-
-    /// One field of a form body such as `name=Ana&race=21`, URL-decoded.
-    pub fn form_value(&self, name: &str) -> String {
-        String::from_utf8_lossy(&self.body)
-            .split('&')
-            .filter_map(|pair| pair.split_once('='))
-            .find(|(k, _)| url_decode(k) == name)
-            .map(|(_, v)| url_decode(v))
-            .unwrap_or_default()
-    }
-}
+/// The longest a client may take to send its whole request, counted from the moment a worker
+/// takes the connection. Every legitimate request fits in one TCP segment; three seconds cover
+/// one lost segment (retransmitted after at most a second) and a second loss on a fast path.
+pub const REQUEST_DEADLINE: Duration = Duration::from_secs(3);
+/// The longest one write may wait without the client accepting any of our response.
+pub const WRITE_STALL: Duration = Duration::from_secs(3);
+/// The output buffer keeps its memory between requests, up to this much. One larger answer
+/// (a long list) gives its memory back afterwards instead of pinning it for good.
+const OUT_KEEP: usize = 16 * 1024;
+/// What the output buffer starts with: every answer except the longest lists fits.
+const OUT_START: usize = 4 * 1024;
 
 /// The body of a response built for one request. The hot routes do not use it: their whole
 /// response is prepared in advance (`src/prepared.rs`).
@@ -101,36 +71,26 @@ pub enum Reply<'a> {
     Dynamic(Response),
 }
 
-enum ReqError {
-    /// The client went away or stayed silent: nobody to answer.
-    Closed,
-    /// The client sent something invalid: answer with this status code.
-    Bad(u16),
-    Io(io::Error),
-}
-
-impl From<io::Error> for ReqError {
-    fn from(e: io::Error) -> Self {
-        match e.kind() {
-            io::ErrorKind::InvalidData => ReqError::Bad(400),
-            // The client stayed silent longer than TIMEOUT: close quietly.
-            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => ReqError::Closed,
-            _ => ReqError::Io(e),
-        }
-    }
-}
-
-/// One per worker thread: the application, and the worker's own pointer to the current set of
-/// prepared responses.
+/// One per worker thread, made once when the worker starts: the application, the worker's own
+/// pointer to the current set of prepared responses, and its two buffers. The buffers are
+/// reused for every connection, so serving a request does not allocate them again.
 pub struct Worker {
     app: Arc<App>,
     reader: prepared::Reader,
+    /// The bytes of the request being read. It still holds the previous request's bytes (maybe a
+    /// JMBG) beyond `len` until they are overwritten; nothing ever reads past `len`.
+    buf: Box<[u8; request::REQUEST_BUFFER]>,
+    /// The response built for one request, sent with one `write_all`.
+    out: Vec<u8>,
 }
 
 impl Worker {
     pub fn new(app: Arc<App>) -> Worker {
         let reader = prepared::Reader::new(&app.published);
-        Worker { app, reader }
+        // Allocated zeroed and converted, so the 6 KB never pass through the stack. The vector
+        // has exactly REQUEST_BUFFER bytes, so the conversion to the array type cannot fail.
+        let buf = vec![0u8; request::REQUEST_BUFFER].into_boxed_slice().try_into().unwrap();
+        Worker { app, reader, buf, out: Vec::with_capacity(OUT_START) }
     }
 
     /// Serves one TCP connection: one request, one response, then close.
@@ -138,138 +98,81 @@ impl Worker {
     /// There is no keep-alive on purpose. The page loads once, and after that a client only
     /// asks "anything new?" every now and then. An open connection would keep a worker busy
     /// between two such questions, doing nothing but waiting.
-    pub fn serve(&mut self, stream: TcpStream) -> io::Result<()> {
-        stream.set_read_timeout(Some(TIMEOUT))?;
-        stream.set_write_timeout(Some(TIMEOUT))?;
-        let mut reader = BufReader::new(&stream);
+    ///
+    /// `req` borrows `self.buf`, `set` borrows `self.reader` and the answer is built in
+    /// `self.out`. That is why the fields are used one by one here and no `&mut self` method is
+    /// called while the request is alive.
+    pub fn serve(&mut self, mut stream: TcpStream, peer: SocketAddr) -> io::Result<()> {
+        // abuse-protection: refuse or count the peer here, before anything is read.
+        let _ = peer;
+        let started = Instant::now();
+        stream.set_write_timeout(Some(WRITE_STALL))?;
 
-        let req = match read_request(&mut reader) {
-            Ok(req) => req,
-            Err(ReqError::Closed) => return Ok(()),
-            Err(ReqError::Io(e)) => return Err(e),
-            Err(ReqError::Bad(code)) => return write_dynamic(&stream, &Response::text(code, "bad request\n")),
+        // Read until the parser has a final answer. Usually the whole request arrives in the
+        // first read, so this is one `set_read_timeout` and one `read`.
+        let mut len = 0;
+        let parsed = loop {
+            match request::parse(&self.buf[..len]) {
+                Parsed::Incomplete => {}
+                Parsed::Complete(req) => break Ok(req),
+                Parsed::Invalid(status) => break Err(status),
+            }
+            // Whatever is left of the three seconds is the longest this read may wait, so a
+            // client that sends one byte at a time cannot hold the worker longer than that.
+            let left = REQUEST_DEADLINE.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                return Ok(()); // out of time: nobody to answer, close quietly
+            }
+            stream.set_read_timeout(Some(left))?;
+            // `parse` answers `Incomplete` only while `len < REQUEST_BUFFER` (its contract in
+            // src/request.rs), so `self.buf[len..]` is never empty here and a read of 0 bytes
+            // always means the client closed.
+            match stream.read(&mut self.buf[len..]) {
+                Ok(0) => return Ok(()), // the client closed
+                Ok(n) => len += n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                // The client stayed silent until the deadline: close quietly.
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => return Ok(()),
+                Err(e) => return Err(e),
+            }
         };
-        // `set` borrows `self.reader`; `self.app` is a different field, so both can be used here.
-        let set = self.reader.current(&self.app.published);
-        match router::route(&req, &self.app, set) {
+
+        let reply = match parsed {
+            Ok(req) => {
+                // `set` borrows `self.reader`; `self.app` is a different field, so both can be used here.
+                let set = self.reader.current(&self.app.published);
+                router::route(&req, &self.app, set)
+            }
+            Err(status) => Reply::Dynamic(Response::text(status, "bad request\n")),
+        };
+        match reply {
             // A prepared response is already the finished bytes: one write, no copy, no allocation.
-            Reply::Prepared(wire) => (&stream).write_all(wire.bytes()),
-            Reply::Dynamic(resp) => write_dynamic(&stream, &resp),
+            Reply::Prepared(wire) => stream.write_all(wire.bytes()),
+            Reply::Dynamic(resp) => {
+                build(&mut self.out, &resp);
+                let written = stream.write_all(&self.out);
+                if self.out.capacity() > OUT_KEEP {
+                    self.out = Vec::new();
+                }
+                written
+            }
         }
         // `stream` goes out of scope here, which closes the connection.
     }
 }
 
-/// Reads one line, but never more than MAX_LINE bytes, however much the client sends.
-fn read_line_limited(reader: &mut BufReader<&TcpStream>, line: &mut String) -> Result<(), ReqError> {
-    line.clear();
-    let n = reader.by_ref().take(MAX_LINE).read_line(line)?;
-    if n == 0 {
-        return Err(ReqError::Closed);
-    }
-    if !line.ends_with('\n') {
-        return Err(ReqError::Bad(431));
-    }
-    Ok(())
-}
-
-fn read_request(reader: &mut BufReader<&TcpStream>) -> Result<Request, ReqError> {
-    let mut line = String::new();
-
-    // Request line: METHOD TARGET VERSION. We need the first two, without the `?query`.
-    read_line_limited(reader, &mut line)?;
-    let mut parts = line.split_whitespace();
-    let method = parts.next().ok_or(ReqError::Bad(400))?.to_string();
-    let target = parts.next().ok_or(ReqError::Bad(400))?;
-    let path = target.split('?').next().unwrap_or("/").to_string();
-
-    // Headers, up to the empty line.
-    let mut headers = Vec::new();
-    loop {
-        read_line_limited(reader, &mut line)?;
-        let l = line.trim_end();
-        if l.is_empty() {
-            break;
-        }
-        if headers.len() == MAX_HEADERS {
-            return Err(ReqError::Bad(431));
-        }
-        let (k, v) = l.split_once(':').ok_or(ReqError::Bad(400))?;
-        headers.push((k.trim().to_string(), v.trim().to_string()));
-    }
-
-    let mut req = Request { method, path, headers, body: Vec::new() };
-
-    // Body: exactly Content-Length bytes, but never more than MAX_BODY.
-    let len: usize = match req.header("Content-Length") {
-        Some(v) => v.parse().map_err(|_| ReqError::Bad(400))?,
-        None => 0,
-    };
-    if len > MAX_BODY {
-        return Err(ReqError::Bad(413));
-    }
-    req.body = vec![0; len];
-    reader.read_exact(&mut req.body)?;
-    Ok(req)
-}
-
-/// A response built for this request, assembled in one buffer by the same three functions that
-/// build the prepared ones, and sent with a single `write_all`.
-fn write_dynamic(mut stream: &TcpStream, resp: &Response) -> io::Result<()> {
+/// A response built for one request, assembled in `out` by the same three functions that build
+/// the prepared ones.
+fn build(out: &mut Vec<u8>, resp: &Response) {
     let body = resp.body.bytes();
-    let mut out = Vec::with_capacity(256 + body.len());
-    prepared::begin(&mut out, resp.status);
+    prepared::begin(out, resp.status); // clears `out` first
     // A 304 has no body, so it needs no type: the answer to "anything new?" should be as short
     // as possible. (`end` leaves out its length.)
     if resp.status != 304 {
-        prepared::header(&mut out, "Content-Type", resp.content_type);
+        prepared::header(out, "Content-Type", resp.content_type);
     }
     for (name, value) in &resp.headers {
-        prepared::header(&mut out, name, value);
+        prepared::header(out, name, value);
     }
-    prepared::end(&mut out, resp.status, body);
-    stream.write_all(&out)
-}
-
-/// `%C4%87` -> `ć`, `+` -> space.
-fn url_decode(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        match b[i] {
-            b'+' => out.push(b' '),
-            b'%' if i + 2 < b.len() => match (hex(b[i + 1]), hex(b[i + 2])) {
-                (Some(hi), Some(lo)) => {
-                    out.push(hi * 16 + lo);
-                    i += 2;
-                }
-                _ => out.push(b'%'),
-            },
-            c => out.push(c),
-        }
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex(c: u8) -> Option<u8> {
-    match c {
-        b'0'..=b'9' => Some(c - b'0'),
-        b'a'..=b'f' => Some(c - b'a' + 10),
-        b'A'..=b'F' => Some(c - b'A' + 10),
-        _ => None,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::url_decode;
-
-    #[test]
-    fn decodes_form_values() {
-        assert_eq!(url_decode("Ana+Petrovi%C4%87"), "Ana Petrović");
-        assert_eq!(url_decode("100%"), "100%");
-        assert_eq!(url_decode("%zz"), "%zz");
-    }
+    prepared::end(out, resp.status, body);
 }

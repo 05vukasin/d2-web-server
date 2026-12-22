@@ -9,9 +9,6 @@
 //! The caller appends whatever it receives to one buffer and calls `parse` on the whole buffer
 //! again. Rescanning from the start is cheap because the head is at most `MAX_HEAD` bytes.
 
-// Nothing calls this module until the worker is switched to it; that task removes this line.
-#![allow(dead_code)]
-
 /// The request line, the headers and the empty line that ends them, together.
 pub const MAX_HEAD: usize = 4096;
 /// The largest body we accept (a registration form is a few hundred bytes).
@@ -45,6 +42,62 @@ pub struct Request<'a> {
     pub body: &'a [u8],
     /// Head plus body: how much of the buffer this request used.
     pub consumed: usize,
+}
+
+impl<'a> Request<'a> {
+    /// All cookies as (name, value) pairs: `Cookie: a=1; b=2`. Empty if there is no `Cookie`
+    /// header or it is not UTF-8. Of several `Cookie` headers only the first counts (browsers
+    /// send one).
+    ///
+    /// Allocates the list; only the handlers built for one request call it, never the hot path.
+    pub fn cookies(&self) -> Vec<(&'a str, &'a str)> {
+        let Some(Ok(header)) = self.cookie.map(std::str::from_utf8) else {
+            return Vec::new();
+        };
+        header.split(';').filter_map(|c| c.trim().split_once('=')).collect()
+    }
+
+    /// One field of a form body such as `name=Ana&race=21`, URL-decoded. Empty if missing.
+    /// Allocates; only the handlers built for one request call it.
+    pub fn form_value(&self, name: &str) -> String {
+        String::from_utf8_lossy(self.body)
+            .split('&')
+            .filter_map(|pair| pair.split_once('='))
+            .find(|(k, _)| url_decode(k) == name)
+            .map(|(_, v)| url_decode(v))
+            .unwrap_or_default()
+    }
+}
+
+/// `%C4%87` -> `ć`, `+` -> space.
+fn url_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < b.len() => match (hex(b[i + 1]), hex(b[i + 2])) {
+                (Some(hi), Some(lo)) => {
+                    out.push(hi * 16 + lo);
+                    i += 2;
+                }
+                _ => out.push(b'%'),
+            },
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    }
 }
 
 #[derive(PartialEq, Eq, Debug)]
@@ -488,6 +541,13 @@ mod tests {
             longer.resize(bytes.len() + 5000, b'\n');
             assert_eq!(parse(&longer), Parsed::Invalid(status), "{name}, with more bytes");
         }
+    }
+
+    #[test]
+    fn decodes_form_values() {
+        assert_eq!(url_decode("Ana+Petrovi%C4%87"), "Ana Petrović");
+        assert_eq!(url_decode("100%"), "100%");
+        assert_eq!(url_decode("%zz"), "%zz");
     }
 
     const SEED: u64 = 0x9E37_79B9_7F4A_7C15;

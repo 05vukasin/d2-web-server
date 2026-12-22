@@ -90,7 +90,7 @@ python3 test/fill.py empty    # cancel what the script registered
 | `src/main.rs` | start-up: load data, listen, hand connections to the pool |
 | `src/pool.rs` | fixed thread pool |
 | `src/conns.rs` | connection table: slots with generations, deadline queue |
-| `src/http.rs` | HTTP/1.1 over TCP: request parsing with limits, responses |
+| `src/http.rs`, `src/request.rs`, [docs/HTTP.md](docs/HTTP.md) | HTTP/1.1 over TCP: each worker reads a request into its fixed buffer, parses it without copying within fixed limits, and writes the response |
 | `src/prepared.rs` | prepared responses: built once per state, published as one set, read by every worker without locking |
 | `src/wire.rs`, `docs/STATE-PROTOCOL.md`, `test/state_vectors.txt` | the state line format served at `GET /s`: encoder, its one description, shared test vectors |
 | `src/router.rs` | routes and the JSON API |
