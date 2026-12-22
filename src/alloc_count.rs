@@ -62,11 +62,11 @@ mod tests {
     /// The most allocations one request of each kind may make.
     /// Lower a budget in the pull request that removes allocations.
     /// Raising one needs a sentence in the pull request saying what was bought with it.
-    const BUDGET_STATE_304: u64 = 30;
-    const BUDGET_STATE_200: u64 = 28;
-    const BUDGET_PAGE_200: u64 = 29;
-    const BUDGET_PAGE_304: u64 = 31;
-    const BUDGET_REGISTER_REJECTED: u64 = 76;
+    const BUDGET_STATE_304: u64 = 0;
+    const BUDGET_STATE_200: u64 = 0;
+    const BUDGET_PAGE_200: u64 = 0;
+    const BUDGET_PAGE_304: u64 = 0;
+    const BUDGET_REGISTER_REJECTED: u64 = 42;
 
     /// The header lines a real browser sends (the `browser` profile of the load generator).
     const BROWSER_HEADERS: &str = include_str!("bin/loadgen/browser_headers.txt");
@@ -102,13 +102,13 @@ mod tests {
             stream.read_to_end(&mut response).unwrap();
             response
         });
-        let (stream, _) = listener.accept().unwrap();
+        let (stream, peer) = listener.accept().unwrap();
         // A worker thread makes its `Worker` once, before its first connection.
         let mut worker = http::Worker::new(Arc::clone(app));
 
         // Nothing between these two snapshots may allocate except the server itself.
         let before = snapshot();
-        let served = worker.serve(stream);
+        let served = worker.serve(stream, peer);
         let after = snapshot();
 
         served.unwrap();

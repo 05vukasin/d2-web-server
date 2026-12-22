@@ -28,8 +28,9 @@
 //! nor a password or a JMBG.
 
 use crate::accounts::Account;
-use crate::http::{Body, Request, Response};
+use crate::http::{Body, Response};
 use crate::model::{Race, Registration, Shirt};
+use crate::request::{Method, Request};
 use crate::router::{fail, list_json, registration_json};
 use crate::sessions::SESSION_SECONDS;
 use crate::store::{json_escape, App, Rejection};
@@ -37,15 +38,15 @@ use crate::{date, receipt};
 
 /// Answers one request whose path starts with `/api/account/`.
 pub fn route(req: &Request, app: &App, path: &str) -> Response {
-    let resp = match (req.method.as_str(), path) {
-        ("POST", "/api/account/register") => register(req, app),
-        ("POST", "/api/account/login") => login(req, app),
-        ("POST", "/api/account/logout") => logout(req, app),
-        ("GET", "/api/account/me") => me(req, app),
-        ("POST", "/api/account/reg") => reg(req, app),
-        ("POST", "/api/account/reg/edit") => edit(req, app),
-        ("POST", "/api/account/reg/cancel") => cancel(req, app),
-        ("GET", p) if p.starts_with("/api/account/receipt/") => receipt_file(req, app, p),
+    let resp = match (req.method, path) {
+        (Method::Post, "/api/account/register") => register(req, app),
+        (Method::Post, "/api/account/login") => login(req, app),
+        (Method::Post, "/api/account/logout") => logout(req, app),
+        (Method::Get, "/api/account/me") => me(req, app),
+        (Method::Post, "/api/account/reg") => reg(req, app),
+        (Method::Post, "/api/account/reg/edit") => edit(req, app),
+        (Method::Post, "/api/account/reg/cancel") => cancel(req, app),
+        (Method::Get, p) if p.starts_with("/api/account/receipt/") => receipt_file(req, app, p),
         (
             _,
             "/api/account/register"
@@ -63,7 +64,7 @@ pub fn route(req: &Request, app: &App, path: &str) -> Response {
 
 /// The value of the cookie named `s`, if the browser sent one. Other cookies (the `p<num>`
 /// cancellation cookies never come here, but a browser may hold others) are ignored.
-fn session_token(req: &Request) -> Option<&str> {
+fn session_token<'a>(req: &Request<'a>) -> Option<&'a str> {
     req.cookies().into_iter().find(|(name, _)| *name == "s").map(|(_, value)| value)
 }
 
@@ -77,7 +78,7 @@ fn logged_in(req: &Request, app: &App) -> Result<Account, Response> {
 /// same condition as for the `p<num>` cookies (`router::cookie`): when the proxy in front of us
 /// says the visitor came over HTTPS.
 fn session_cookie(req: &Request, token: &str, max_age: i64) -> String {
-    let secure = if req.header("X-Forwarded-Proto") == Some("https") { "; Secure" } else { "" };
+    let secure = if req.forwarded_https { "; Secure" } else { "" };
     format!("s={}; HttpOnly; SameSite=Strict; Path=/api/account; Max-Age={}{}", token, max_age, secure)
 }
 

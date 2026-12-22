@@ -468,6 +468,38 @@ def run(srv):
     check("oversized body answers 413", raw(srv.port, b"POST /api/register HTTP/1.1\r\nContent-Length: 999999\r\n\r\n").startswith(b"HTTP/1.1 413"))
     body = urllib.parse.urlencode({"jmbg": ANA["jmbg"], "email": ANA["email"]}).encode()
     check("header names are case-insensitive", raw(srv.port, b"POST /api/lookup HTTP/1.1\r\ncontent-length: %d\r\n\r\n%s" % (len(body), body)).startswith(b"HTTP/1.1 200"))
+    two_pieces = b"GET /api/state HTTP/1.1\r\nHost: x\r\n\r\n"
+    with socket.create_connection(("127.0.0.1", srv.port), timeout=5) as conn:
+        conn.sendall(two_pieces[:20])
+        time.sleep(0.05)
+        conn.sendall(two_pieces[20:])
+        first = conn.recv(4096).split(b"\r\n")[0]
+    check("a request sent in two pieces is answered", first.startswith(b"HTTP/1.1 200"), first)
+    check("bare LF line endings are accepted", raw(srv.port, b"GET /api/state HTTP/1.1\n\n").startswith(b"HTTP/1.1 200"))
+
+    def lookup_with_body(size):
+        """POST /api/lookup with Ana's JMBG and e-mail, padded with one more field to `size` bytes."""
+        body = urllib.parse.urlencode({"jmbg": ANA["jmbg"], "email": ANA["email"]}).encode() + b"&pad="
+        body += b"a" * (size - len(body))
+        return raw(srv.port, b"POST /api/lookup HTTP/1.1\r\nContent-Length: %d\r\n\r\n%s" % (len(body), body))
+    first, over = lookup_with_body(2048), lookup_with_body(2049)
+    check("a body of 2048 bytes is accepted and 2049 answers 413",
+          first.startswith(b"HTTP/1.1 200") and over.startswith(b"HTTP/1.1 413"), (first, over))
+    small_headers = b"".join(b"X-H%03d: %s\r\n" % (i, b"b" * 10) for i in range(250))  # 20 B each
+    check("a head of 5000 bytes made of small headers answers 431",
+          raw(srv.port, b"GET / HTTP/1.1\r\n" + small_headers + b"\r\n").startswith(b"HTTP/1.1 431"))
+    check("Transfer-Encoding answers 501", raw(srv.port, b"POST /api/register HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n").startswith(b"HTTP/1.1 501"))
+    check("HTTP/2.0 answers 505", raw(srv.port, b"GET / HTTP/2.0\r\n\r\n").startswith(b"HTTP/1.1 505"))
+    check("a lower-case method answers 400", raw(srv.port, b"get / HTTP/1.1\r\n\r\n").startswith(b"HTTP/1.1 400"))
+    with socket.create_connection(("127.0.0.1", srv.port), timeout=10) as conn:
+        conn.sendall(b"GET / HT")
+        t = time.time()
+        try:
+            answer = conn.recv(4096)
+        except OSError as e:  # a reset instead of a close would also show up here
+            answer = repr(e).encode()
+        waited = time.time() - t
+    check("a client that never finishes its request is dropped after 3 seconds", answer == b"" and 2.5 <= waited <= 4.5, (answer, waited))
     silent = [socket.create_connection(("127.0.0.1", srv.port)) for _ in range(4)]
     t = time.time()
     ok = srv.request("GET", "/api/state")[0] == 200

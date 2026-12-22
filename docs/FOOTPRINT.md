@@ -451,14 +451,15 @@ What the numbers say:
 
 | Piece | Bytes |
 |---|---|
-| `BufReader` buffer | 8,192 |
-| Request line, path, about 14 headers as owned strings | about 2,300 |
-| Response assembled in one `Vec`: a `304`, the state, the page | 256, about 2,900, about 35,400 |
-| Total | 10.8 KB to 45.9 KB |
+| Request buffer, one per worker, reused for every connection (#97) | 6,144 |
+| Request line and headers | 0: slices of the request buffer |
+| Output buffer, one per worker, reused; prepared answers (the `304`, the state, the page) do not use it | 4,096, kept up to 16,384 |
+| Total, per worker rather than per connection | 10.2 KB to 22.5 KB |
 
-This memory exists only while one of the 16 workers serves the connection; a connection waiting
-in the queue costs 23 B (measured above). It matches the report above: after serving pages, each
-worker's allocator arena stayed at 52 kB. For the scenarios U = 4,096 B is assumed, the
+This memory belongs to the 16 workers, not to the connections: it is made once per worker and
+reused, so serving more connections does not add to it. A connection waiting in the queue costs
+23 B (measured above, before #97 added its peer address to the queue entry). The report above,
+where each worker's allocator arena stayed at 52 kB after serving pages, was measured before #97. For the scenarios U = 4,096 B is assumed, the
 per-connection budget of `event-loop`.
 
 ### The formula
