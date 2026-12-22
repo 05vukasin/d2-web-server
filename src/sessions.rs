@@ -67,6 +67,11 @@ impl Sessions {
         }
     }
 
+    /// True when a thread panicked while holding the map's lock (see `App::poisoned`).
+    pub fn poisoned(&self) -> bool {
+        self.map.is_poisoned()
+    }
+
     /// Logging out: the token stops working at once, whatever the browser does with its cookie.
     pub fn end(&self, token: &str) {
         self.map.lock().unwrap().remove(&crypto::sha256_hex(token.as_bytes())); // never poisoned, see `create`
@@ -104,6 +109,19 @@ mod tests {
         assert_eq!(s.account(&a, NOW), None);
         assert_eq!(s.account(&b, NOW), Some(7), "the account's other session stays");
         s.end(&a); // ending twice is harmless
+    }
+
+    #[test]
+    fn a_panic_under_the_lock_is_detected() {
+        let s = sessions();
+        assert!(!s.poisoned());
+        std::thread::scope(|scope| {
+            let _ = scope.spawn(|| {
+                let _map = s.map.lock().unwrap();
+                panic!("a test panics while holding the sessions lock");
+            }).join();
+        });
+        assert!(s.poisoned());
     }
 
     #[test]

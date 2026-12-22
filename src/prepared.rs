@@ -337,6 +337,12 @@ impl Published {
         Published { generation: AtomicU64::new(0), current: Mutex::new(Arc::new(set)) }
     }
 
+    /// True when a thread panicked while holding the lock of the current set (see
+    /// `App::poisoned`).
+    pub fn poisoned(&self) -> bool {
+        self.current.is_poisoned()
+    }
+
     /// Replaces the whole set at once. Call it while holding the lock that serialises state
     /// changes, so that two changes can never publish in the wrong order.
     pub fn publish(&self, set: Set) {
@@ -608,6 +614,19 @@ Content-Type: text/plain\r\nCache-Control: no-cache\r\nContent-Length: 5\r\n\r\n
         assert_eq!(body_of(reader.current(&published).find(b"/")), Some(b"second".to_vec()));
         let d: *const Set = reader.current(&published);
         assert_eq!(c, d);
+    }
+
+    #[test]
+    fn a_panic_under_the_lock_is_detected() {
+        let published = Published::new(one("0"));
+        assert!(!published.poisoned());
+        std::thread::scope(|scope| {
+            let _ = scope.spawn(|| {
+                let _current = published.current.lock().unwrap();
+                panic!("a test panics while holding the lock of the current set");
+            }).join();
+        });
+        assert!(published.poisoned());
     }
 
     #[test]
