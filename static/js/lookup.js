@@ -21,11 +21,12 @@ my.addEventListener('submit',async e=>{
   const j=$('m-jmbg').value.trim(),mail=$('m-mail').value.trim();
   mark('l-mjmbg',!jmbg(j));mark('l-mmail',!MAIL.test(mail));
   found.innerHTML='';
-  if(my.querySelector('.bad')){mErr.textContent='Proveri obeležena polja.';frame();return}
+  const bad=my.querySelector('.bad input');
+  if(bad){fail(mErr,why(bad),bad);frame();return}
   let res,d;
   try{res=await post('/api/lookup',{jmbg:j,email:mail});d=await res.json()}
-  catch{mErr.textContent='Nema veze sa serverom.';frame();return}
-  mErr.textContent=res.ok?'':errText(d.error);
+  catch{fail(mErr,'Nema veze sa serverom.');frame();return}
+  say(mErr,res.ok?'':errText(d.error));
   if(res.ok)found.innerHTML=d.length?d.map(x=>ticketRow(x)).join(''):'<p class="none">Nema prijava za ove podatke.</p>';
   frame();
 });

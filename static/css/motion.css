@@ -10,5 +10,6 @@
 /* while the clock is stopped (clock.js) the first screen stands still; !important because a
    shorthand such as .tok:hover .ring{animation:...} would reset the play state */
 .paused .top *,.paused .top *::before,.paused .top *::after{animation-play-state:paused!important}
-@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+/* without the marching dashes a focused field needs another sign than colour: a solid line */
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}.field input:focus{background-image:linear-gradient(var(--pink),var(--pink))}}
 [hidden]{display:none!important}

@@ -78,15 +78,16 @@ auth.addEventListener('submit',async e=>{
   /* in log-in mode the hidden sign-up fields are never marked */
   mark('l-u',!/^[a-z0-9_]{3,20}$/.test(u));mark('l-p',pw.length<8);
   mark('l-an',mode&&name.split(/\s+/).length<2);mark('l-aj',mode&&!jmbg(j));mark('l-am',mode&&!MAIL.test(mail));
-  let res,d,msg=auth.querySelector('.bad')?'Proveri obeležena polja.':'';
+  const bad=auth.querySelector('.bad input');
+  let res,d,msg=bad&&why(bad);
   if(!msg){
     try{
       res=await post('/api/account/'+(mode?'register':'login'),mode?{username:u,password:pw,name,jmbg:j,email:mail}:{username:u,password:pw});
       d=await res.json();msg=res.ok?'':errText(d.error);
     }catch{msg='Nema veze sa serverom.'}
   }
-  aErr.textContent=msg;
-  if(msg){shake(aGo);frame();return}
+  if(msg){fail(aErr,msg,bad,aGo);frame();return}
+  aErr.textContent='';
   /* The answer holds the account's registrations, as GET /api/account/me would; a sign-up also
      the version it made (nothing public). */
   flag.set(d.account.username);acct=d.account;acctRegs=d.registrations;auth.reset();

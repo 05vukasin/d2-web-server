@@ -14,13 +14,13 @@ function show(){
   const t=norm(q.value.trim()),seen=new Set();let made=0,shown=0;
   for(const p of people){
     seen.add(p.num);
-    let li=rows.get(p.num);const key=p.n+'|'+p.r;
+    let li=rows.get(p.num);const key=p.n+'|'+p.r+(p.v?'|v':'');
     if(!li){li=document.createElement('li');rows.set(p.num,li);list.append(li);li.style.animationDelay=Math.min(made++,12)*18+'ms'}
     // Refill first, then decide about the cancel button: refilling removes the button.
-    if(li.dataset.k!==key){li.dataset.k=key;li.style.setProperty('--c',races[p.r].c);li.innerHTML=`<i></i><b>${p.num}</b><span>${esc(p.n)}</span>`}
+    if(li.dataset.k!==key){li.dataset.k=key;li.style.setProperty('--c',races[p.r].c);li.innerHTML=`<i role="img" aria-label="${races[p.r].km} km${p.v?' VIP':''}"></i><b>${p.num}</b><span>${esc(p.n)}</span>`}
     li.className=(p.num===fresh?'new ':'')+(p.mine?'mine':'')+(p.v?' v':'');
     const can=p.mine&&days(races[p.r].start)>0,btn=li.querySelector('.cx');
-    if(can&&!btn)li.insertAdjacentHTML('beforeend',`<button class="cx" type="button" data-num="${p.num}" aria-pressed="false" aria-label="Otkaži prijavu ${p.num}">${X}</button>`);
+    if(can&&!btn)li.insertAdjacentHTML('beforeend',`<button class="cx" type="button" data-num="${p.num}" aria-label="Otkaži prijavu ${p.num}">${X}</button>`);
     else if(!can&&btn)btn.remove();
     const on=(sel<0||p.r===sel)&&(!t||norm(p.n).includes(t)||String(p.num).startsWith(t));
     // Coming back from hidden: animate in turn with the other rows that come back.
@@ -31,21 +31,30 @@ function show(){
   for(const [num,li] of rows)if(!seen.has(num)){li.remove();rows.delete(num)}
   none.hidden=shown>0;
   none.textContent=people.length?'Nema nikog pod tim imenom.':'Još nema prijavljenih.';
+  return shown;
 }
-q.addEventListener('input',show);
+/* The number of rows a search leaves is read out half a second after the last keystroke, not
+   after each one. */
+let qt;
+q.addEventListener('input',()=>{const n=show();clearTimeout(qt);qt=setTimeout(()=>say($('count'),'Prikazano učesnika: '+n),500)});
 const X=$('close').innerHTML;
 /* Cancel p with two presses of b: the first arms it for 3 s, then it shows idle again. Used by
    the list's button and by OTKAŽI in "my registrations" (acct.js). A registration this device
-   holds by its cookie goes to /api/mine, one known only through the account to the account. */
+   holds by its cookie goes to /api/mine, one known only through the account to the account.
+   Armed, the button's name says what the second press does, and a status line says it once:
+   #say inside the popup, #count on the list (outside an open popup everything is inert). */
 async function drop(b,p,idle){
-  if(b.getAttribute('aria-pressed')!=='true'){
-    b.setAttribute('aria-pressed','true');b.innerHTML='OTKAŽI?';
-    setTimeout(()=>{if(b.isConnected){b.setAttribute('aria-pressed','false');b.innerHTML=idle}},3000);return;
+  const live=$(dlg.open?'say':'count');
+  if(!b.classList.contains('armed')){
+    const l=b.getAttribute('aria-label');
+    b.classList.add('armed');b.innerHTML='OTKAŽI?';b.setAttribute('aria-label','Potvrdi otkazivanje prijave '+p.num);
+    say(live,`Pritisni ponovo za otkazivanje prijave ${p.num}.`);
+    setTimeout(()=>{if(b.isConnected){b.classList.remove('armed');b.innerHTML=idle;b.setAttribute('aria-label',l)}},3000);return;
   }
   burst(b,races[p.r].c);
   const res=await post(p.acct?'/api/account/reg/cancel':'/api/mine/cancel',{num:p.num}).catch(()=>null);
   /* A refusal (cancelled elsewhere already, too late): the copy may be behind, ask. */
-  if(!res||!res.ok){info.textContent=res?errText((await res.json()).error).toUpperCase():'NEMA VEZE SA SERVEROM';return ask(1)}
+  if(!res||!res.ok){const m=res?errText((await res.json()).error):'Nema veze sa serverom';info.textContent=m.toUpperCase();say(live,m);return ask(1)}
   /* The answer says the version the cancellation made: the page takes the number out of its
      copy itself (own, state.js). */
   held.delete(p.num);acctRegs=acctRegs.filter(x=>x.num!==p.num);hasMine.set(held.size>0);

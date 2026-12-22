@@ -49,11 +49,11 @@ RUNS = 3  # loads per viewport; every key that does not end in _ms must repeat e
 # measured last (docs/CLIENT_COST.md, "Changes"). A change that improves a number
 # tightens its limit in the same pull request, so the improvement cannot be lost by accident.
 BUDGET = {
-    "page_bytes": 50114, "page_bytes_gz": 18829, "script_bytes": 34815, "script_bytes_gz": 14283,
-    "style_bytes": 10814, "style_bytes_gz": 3414,
-    "nodes": 358, "svg_nodes": 75, "anims": 14, "raf_s": 0, "timer_s": 8, "put_s": 8, "put_s_covered": 0,
-    "inner_load": 26846, "inner_click": 0, "inner_key": 0, "inner_dialog": 23739,
-    "nodes_dialog": 402, "anims_dialog": 26, "raf_s_dialog": 0, "timer_s_dialog": 8,
+    "page_bytes": 51828, "page_bytes_gz": 19513, "script_bytes": 36201, "script_bytes_gz": 14879,
+    "style_bytes": 11026, "style_bytes_gz": 3472,
+    "nodes": 362, "svg_nodes": 75, "anims": 14, "raf_s": 0, "timer_s": 8, "put_s": 8, "put_s_covered": 0,
+    "inner_load": 28226, "inner_click": 0, "inner_key": 0, "inner_dialog": 23739,
+    "nodes_dialog": 406, "anims_dialog": 26, "raf_s_dialog": 0, "timer_s_dialog": 8,
     "small_targets": 0, "unnamed": 0, "small_targets_own": 0, "unnamed_own": 0,
     "overflow_x": 0, "view_overflow_x": 0,
     "focus_after_coin": True, "focus_in_dialog": True, "focus_after_close": True, "row_kept": True,
@@ -68,6 +68,7 @@ KEYS = ["page_bytes", "page_bytes_gz", "script_bytes", "script_bytes_gz", "style
         "scene_ms", "inner_load", "inner_click", "inner_key", "row_kept", "inner_dialog", "focus_after_coin",
         "nodes_dialog", "anims_dialog", "raf_s_dialog", "timer_s_dialog", "focus_in_dialog", "focus_after_close", "overflow_x",
         "view_overflow_x", "small_targets", "unnamed", "small_targets_own", "unnamed_own",
+        "tab_order", "live", "search_say", "dialog_name", "tab_dialog", "err_walk", "tab_dialog_own", "arm",
         "asks_h_active", "asks_h_idle", "asks_h_hidden", "wakes_h_hidden", "ask_req_bytes", "ask_req_headers",
         "ask_resp_bytes"]
 
@@ -343,7 +344,7 @@ def cost(proxy, srv):
         if vp == "390x844":
             own = normal(chromium_cost(proxy, base + "?own=1", vp))
             for r in runs:
-                for k in ("small_targets_own", "unnamed_own", "raf_s_dialog", "timer_s_dialog"):
+                for k in ("small_targets_own", "unnamed_own", "raf_s_dialog", "timer_s_dialog", "tab_dialog_own", "arm"):
                     r[k] = own[k]
         row = dict(fixed)
         for k in runs[0]:

@@ -8,25 +8,35 @@ function jmbg(v){
   return b.getMonth()===mm-1&&b.getDate()===dd?b:null;
 }
 const age=(b,on)=>on.getFullYear()-b.getFullYear()-((on.getMonth()<b.getMonth()||(on.getMonth()===b.getMonth()&&on.getDate()<b.getDate()))?1:0);
-const mark=(id,bad)=>$(id).classList.toggle('bad',bad);
+/* A bad field: its label turns pink, and its input says so to a screen reader. */
+const mark=(id,bad)=>{const l=$(id);l.classList.toggle('bad',bad);l.lastChild.setAttribute('aria-invalid',bad)};
+/* What is wrong with a marked input, told by its kind: e-mail, digits (JMBG), password, user name, name. */
+const why=i=>i.type==='email'?ERR.bad_email:i.inputMode?ERR.bad_jmbg:i.type==='password'?ERR.bad_password:i.id==='a-u'?ERR.bad_username:'Unesi ime i prezime.';
+/* Every failure of a form: the message is read out even when it repeats (say), focus goes to
+   what must be fixed (f), and the button b shakes. */
+function fail(e,msg,f,b){say(e,msg);f?.focus();if(b)shake(b)}
+/* the field a rejection of the server is about */
+const FIELD={name_mismatch:'l-name',unknown_citizen:'l-jmbg',bad_jmbg:'l-jmbg',bad_email:'l-mail'};
 /* A pasted JMBG often brings a space or a quote. A length limit on the field would cut the last
    digit off instead, so the field has none: keep the digits, at most 13, as the visitor types. */
 for(const id of['f-jmbg','m-jmbg','a-j'])$(id).oninput=e=>{const t=e.target,v=t.value.replace(/\D/g,'').slice(0,13);if(v!==t.value)t.value=v};
-const shake=(b=submit)=>b.animate([{transform:'translateX(-6px)'},{transform:'translateX(6px)'},{transform:'none'}],{duration:240,easing:'steps(3)'});
+const shake=b=>still()||b.animate([{transform:'translateX(-6px)'},{transform:'translateX(6px)'},{transform:'none'}],{duration:240,easing:'steps(3)'});
 form.addEventListener('submit',async e=>{
   e.preventDefault();
   const name=$('f-name').value.trim(),j=$('f-jmbg').value.trim(),mail=$('f-mail').value.trim(),born=jmbg(j);
   mark('l-name',!acct&&name.split(/\s+/).length<2);mark('l-jmbg',!acct&&!born);mark('l-mail',!acct&&!MAIL.test(mail));
-  const msg=race<0?'Izaberi trku.':!size?'Izaberi majicu.':form.querySelector('.bad')?'Proveri obeležena polja.':'';
-  err.textContent=msg;if(msg){shake();return}
+  /* the first failing check, in the order of the form: race, shirt, then the fields */
+  const bad=form.querySelector('.bad input'),msg=race<0?ERR.bad_race:!size?'Izaberi majicu.':bad&&why(bad);
+  if(msg)return fail(err,msg,race<0?pick.querySelector(':enabled'):!size?sizes.firstChild:bad,submit);
+  err.textContent='';
   let res,d;
   /* three requests: change an account registration, a new one on the account, a guest's */
   const rs={race:races[race].km,shirt:size},v=editing?editing.vip:acct&&vip;
   try{res=await post(editing?'/api/account/reg/edit':acct?'/api/account/reg':'/api/register',
     editing?{num:editing.num,...rs}:acct?{...rs,package:vip?'vip':''}:{name,jmbg:j,email:mail,...rs});d=await res.json()}
-  catch{err.textContent='Nema veze sa serverom.';shake();return}
+  catch{return fail(err,'Nema veze sa serverom.',0,submit)}
   if(res.status===401){gone(ERR.no_session);return}
-  if(!res.ok){err.textContent=v&&d.error==='full'?'Nema više slobodnih VIP mesta.':errText(d.error);shake();return}
+  if(!res.ok){const f=FIELD[d.error];if(f)mark(f,true);return fail(err,v&&d.error==='full'?'Nema više slobodnih VIP mesta.':errText(d.error),f&&$(f).lastChild,submit)}
   /* The answer is everything the page needs: the registration with its QR matrix goes to the
      visitor's own ones, and into the copy of the state at version d.v (own, state.js). An edit
      to another race takes the old number out and puts the new one at the end, as the server's
@@ -37,14 +47,14 @@ form.addEventListener('submit',async e=>{
   else if(editing){held.delete(old);acctRegs=moved?[...acctRegs.filter(x=>x.num!==old),p]:acctRegs.map(x=>x.num===old?p:x)}
   else acctRegs.push(p);
   hasMine.set(held.size>0);
-  const digits=cellPath(textCells(String(p.num),0,0),String(p.num).length*6,8);
+  const st=editing?'IZMENJENO':p.fee?'STARTNINA SE PLAĆA':'BEZ STARTNINE',digits=cellPath(textCells(String(p.num),0,0),String(p.num).length*6,8);
   done.innerHTML=`<svg viewBox="0 0 ${String(p.num).length*6} 8" shape-rendering="crispEdges" role="img" aria-label="Startni broj ${p.num}">
     <path d="${digits}" fill="var(--shade)" transform="translate(1 1)"/><path d="${digits}" fill="${r.c}"/></svg>
     <p>${esc(p.name).toUpperCase()}</p><p>${r.km} KM · ${r.day} · MAJICA ${p.shirt}${p.vip?' · VIP':''}</p>
-    <p>${editing?'IZMENJENO':p.fee?'STARTNINA SE PLAĆA':'BEZ STARTNINE'}</p>
+    <p>${st}</p>
     <div class="center"><a class="chip px" id="txt" download="potvrda-${p.num}.txt" href="data:text/plain;charset=utf-8,${encodeURIComponent(d.receipt)}">POTVRDA .TXT</a></div>
     <p class="small">${acct?'Prijava je sačuvana na tvom nalogu. Pronađi je pod MOJE PRIJAVE.':'Ovaj uređaj pamti prijavu: možeš je otkazati iz liste do 48 h pre starta. Kod za otkazivanje sa drugog uređaja je u potvrdi. QR za kasu je na dugmetu MOJ QR.'}</p>`;
-  views('done');burst(dlg,r.c);
+  views('done',`Prijava je uspela. Startni broj ${p.num}. ${st}.`);burst(dlg,r.c);
   form.reset();setSize('');
   sel=race;q.value='';await own(d.v,moved&&(()=>{if(old)entries.delete(old);put(p)}));frame();
 });
