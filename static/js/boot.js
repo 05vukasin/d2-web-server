@@ -7,6 +7,7 @@ drawTop();show();ask();sync();
    list cover the whole canvas. */
 new IntersectionObserver(e=>{inView=e.at(-1).isIntersecting;sync()},{rootMargin:'64px 0px 0px'}).observe(document.querySelector('.top'));
 /* The questions plan themselves (plan, state.js). These events tell them the visitor is here. */
-for(const e of['pointerdown','keydown','online','pageshow'])addEventListener(e,wake);
+for(const e of['online','pageshow'])addEventListener(e,wake);
+for(const e of['pointerdown','keydown'])addEventListener(e,here);
 /* a link to /#moje opens "my registrations"; the fragment never holds personal data */
 if(location.hash==='#moje')openMy();

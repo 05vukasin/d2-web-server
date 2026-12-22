@@ -49,7 +49,7 @@ RUNS = 3  # loads per viewport; every key that does not end in _ms must repeat e
 # measured last (docs/CLIENT_COST.md, "Changes"). A change that improves a number
 # tightens its limit in the same pull request, so the improvement cannot be lost by accident.
 BUDGET = {
-    "page_bytes": 47516, "page_bytes_gz": 17689, "script_bytes": 32261, "script_bytes_gz": 13167,
+    "page_bytes": 47685, "page_bytes_gz": 17738, "script_bytes": 32430, "script_bytes_gz": 13217,
     "style_bytes": 10814, "style_bytes_gz": 3414,
     "nodes": 358, "svg_nodes": 75, "anims": 14, "raf_s": 0, "timer_s": 8, "put_s": 8, "put_s_covered": 0,
     "inner_load": 26846, "inner_click": 0, "inner_key": 0, "inner_dialog": 23739,
@@ -57,7 +57,7 @@ BUDGET = {
     "small_targets": 0, "unnamed": 0, "small_targets_own": 0, "unnamed_own": 0,
     "overflow_x": 0, "view_overflow_x": 0,
     "focus_after_coin": True, "focus_in_dialog": True, "focus_after_close": True, "row_kept": True,
-    "asks_h_active": 600, "asks_h_idle": 15, "asks_h_hidden": 0, "wakes_h_hidden": 0,
+    "asks_h_active": 226, "asks_h_idle": 15, "asks_h_hidden": 0, "wakes_h_hidden": 0,
     "ask_req_bytes": 457, "ask_req_headers": 12, "ask_resp_bytes": 60,
 }
 BUDGET_320 = {"overflow_x": 0, "view_overflow_x": 0}
@@ -558,10 +558,20 @@ def sync(proxy, srv):
     def woken(r):
         return now_ask(r) or pending(r, 2 * BASE)
 
-    def touch_fresh(r):
-        if r["asks"]:
-            return f'{len(r["asks"])} questions, expected none (the last answer is younger than FRESH)'
-        return pending(r, BASE)
+    last = [None]
+
+    def touched(r, earlier=False):
+        """A touch or a key never asks; it leaves the next question within 0.5 to 1.5 x BASE and,
+        with `earlier`, no later than it was before."""
+        mine = [a for a in r["asks"] if a["by"] is None]
+        if mine:
+            return f'{len(mine)} questions sent by touches or keys, expected none'
+        error = pending(r, BASE)
+        if not error and earlier and r["pend"][0] > last[0]:
+            error = f'a touch pushed the next question back from {last[0] / 1000:.1f} s to {r["pend"][0] / 1000:.1f} s'
+        if not error:
+            last[0] = r["pend"][0]
+        return error
 
     def popup(r):
         return now_ask(r) or pending(r, BASE)
@@ -593,25 +603,29 @@ def sync(proxy, srv):
 
     later = ["advance", FRESH + 1]
     steps_b = [
-        ("first load: GET /s without Referer, the first question 5 to 15 s later", None, [], first),
+        ("first load: GET /s without Referer, the first question 0.5 to 1.5 x BASE later", None, [], first),
         ("a page left alone: 8 questions, every wait twice the last, up to CAP", None, [["until", 8]], backoff),
         ("a change: the wait is BASE again", lambda: register(84, "10"), [["sleep", 5500], ["until", 1]], changed),
         ("a message with the header alone counts as nothing new", lambda: sign_up(85),
          [["sleep", 5500], ["until", 1]], header_only),
         ("a hidden tab: no question and no timer for an hour", None, [["hide"], ["advance", 3600000]], hidden),
         ("visible again: one question at once, then 2 x BASE", None, [["show"]], woken),
-        ("a touch right after a question: no question, the wait is BASE", None, [["touch"]], touch_fresh),
-        ("a touch after FRESH: one question at once", None, [later, ["touch"]], woken),
-        ("online: one question at once", None, [later, ["online"]], woken),
+        ("touches and keys (a name typed) after the wait grew: no question, the timer comes forward to BASE",
+         None, [["until", 3]] + [["touch"], ["key"]] * 10, touched),
+        ("more touches: no question, the timer never goes back", None, [["touch"]] * 10,
+         lambda r: touched(r, True)),
+        ("a touch after FRESH: still no question", None, [later, ["touch"]], lambda r: touched(r, True)),
+        # the timer the touches left (7.5 to 22.5 s) asks first, so that the next one is 15 s or more away
+        ("online: one question at once", None, [["until", 1], later, ["online"]], woken),
         ("pageshow (back-forward cache): one question at once", None, [later, ["pageshow"]], woken),
         ("opening the popup asks at once, closing it plans BASE", None, [later, ["go"], ["close"], ["sleep", 50]], popup),
         ("logging in (an own action) asks past the cache", None,
          [["until", 3], ["login", "sync_47", "password 47"]], own),
         ("logging out after the wait grew: past the cache, the wait is BASE", None, [["until", 3], ["logout"]], own),
         ("no open race with a free place: the wait is CAP at once", fake_closed,
-         [["sleep", 5500], later, ["touch"]], closed),
+         [["sleep", 5500], later, ["online"]], closed),
         ("FINAL: one answer, then never a question or a timer again", fake_final,
-         [["sleep", 5500], later, ["touch"], ["hide"], ["show"], ["touch"], ["online"], ["pageshow"],
+         [["sleep", 5500], later, ["online"], ["hide"], ["show"], ["touch"], ["online"], ["pageshow"],
           ["advance", 3600000]], final),
     ]
 

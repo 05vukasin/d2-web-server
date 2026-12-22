@@ -301,18 +301,18 @@ Almost every answer is "nothing new", so the cheapest question is the one not se
 visible tab asked every 15 s for as long as it was open: 240 questions an hour, whether anybody
 looked or not. Now the page asks often while something happens or somebody is there, less and
 less often while nothing happens, and never from a hidden tab. The code is the end of
-`static/js/state.js` (`later`, `plan`, `wake`), the end of `ask`, one line in `sync`
+`static/js/state.js` (`later`, `plan`, `wake`, `here`), the end of `ask`, one line in `sync`
 (`static/js/clock.js`) and one line in `static/js/boot.js`.
 
 ### Three constants and three variables
 
 | Name | Value | Meaning |
 |---|---|---|
-| `BASE` | 10 s | the wait after an answer that changed something |
+| `BASE` | 15 s | the wait after an answer that changed something: the 15 s the page always waited before, so a change is seen as quickly as before and a tab in use asks no more often than before |
 | `CAP` | 300 s | the longest wait |
 | `FRESH` | 5 s | a question younger than this is fresh enough: the visitor who comes back is not asked for a new one. 5 s is also how long any cache may keep an answer (`Cache-Control: max-age=5`), so asking more often could not see more. |
 | `wait` | `BASE` at first | the current wait, before the jitter |
-| `poll` | | the one pending timer (0: none) |
+| `poll`, `due` | | the one pending timer (0: none), and when it fires |
 | `asked` | | when the last question was sent |
 
 Every timer is planned as `wait * (0.5 + Math.random())`, 0.5 to 1.5 times the wait. Pages that
@@ -329,7 +329,7 @@ sets no timer when the tab is hidden or `fin` is set.
 
 | Event | What the page does |
 |---|---|
-| the page loads | asks `GET /s`; the answer plans the first question 5 to 15 s later |
+| the page loads | asks `GET /s`; the answer plans the first question 7.5 to 22.5 s later |
 | a question is sent (`ask`) | `asked = now`, and the next question is planned at once with `CAP` (`later(CAP)`); the answer replaces that plan. A request that never returns (a dead connection) therefore cannot stop the page: after at most `CAP` it asks again. |
 | an answer that touched a runner, or the reset of a full state | `wait = BASE`, plan |
 | "nothing new": a 204, or a message with the header alone (such as a new account) | `wait = min(2 * wait, CAP)`, plan |
@@ -337,20 +337,23 @@ sets no timer when the tab is hidden or `fin` is set.
 | after any answer, no open race has a free regular place | `wait = CAP`: a full or closed race changes only by a cancellation, rarely |
 | the visitor's own action (register, cancel, log in, log out): `ask(1)` | asks at once past the browser's cache (`cache: 'no-cache'`); its answer counts as a change: `wait = BASE` |
 | the tab becomes hidden | the timer is cleared; nothing is asked |
-| the visitor is here (`wake`): the tab becomes visible, the popup opens or closes, the first screen comes into view or leaves it (these three through `sync`, the same signal that starts and stops the 8 Hz clock), a touch or a key (`pointerdown`, `keydown`), `online`, `pageshow` (also back from the back-forward cache) | `wait = BASE`; if the last question is older than `FRESH`, ask now (and its answer plans), otherwise plan from `BASE` |
+| the visitor is back (`wake`): the tab becomes visible, the popup opens or closes, the first screen comes into view or leaves it (these three through `sync`, the same signal that starts and stops the 8 Hz clock), `online`, `pageshow` (also back from the back-forward cache) | `wait = BASE`; if the last question is older than `FRESH`, ask now (and its answer plans), otherwise plan from `BASE` |
+| somebody is here (`here`): a touch or a key (`pointerdown`, `keydown`) | never a question. `wait = BASE`, and if the pending timer fires later than a new jittered `BASE` (7.5 to 22.5 s), it is brought forward to that; otherwise it stays. Typing a name is ten keys and not one question. |
 | an unknown format or FINAL | `fin`: the timer is cleared, and `ask` returns at once from then on |
 
 Why the page cannot stop asking by mistake: while the tab is visible and `fin` is not set, every
 path ends in `later` with a delay, so exactly one timer is pending. `ask` plans `CAP` before it
 sends; every answer, change or not, error or not, calls `plan`; `wake` either asks or plans. The
 only paths that leave no timer are a hidden tab, which every return to the tab wakes, and `fin`,
-which is meant to be final. A stream of touches cannot postpone the timer for ever either: a
-touch replans from `BASE`, but a touch more than `FRESH` after the last question asks by itself.
+which is meant to be final. `here` cannot break this: it changes the timer only when one is
+pending, and then only through `later`. Nor can a stream of touches postpone the questions for
+ever: a touch only ever brings the timer forward, never pushes it back, so the pending question
+fires at the latest when it would have fired without the touches.
 
 ### The schedule, measured
 
-With no change, the waits are 10, 20, 40, 80, 160, 300, 300 ... s, each 0.5 to 1.5 times that.
-On average the questions come at 10, 30, 70, 150, 310, 610 ... s after loading: 15 in the first
+With no change, the waits are 15, 30, 60, 120, 240, 300, 300 ... s, each 0.5 to 1.5 times that.
+On average the questions come at 15, 45, 105, 225, 465, 765 ... s after loading: 15 in the first
 hour, then 12 an hour; a two-minute visit asks 3 times (8 before). `./scripts/dev.sh front cost`
 counts them in the page itself, on a simulated clock with the jitter fixed at 1.0
 (`test/front_sync.js`, docs/CLIENT_COST.md):
@@ -359,21 +362,22 @@ counts them in the page itself, on a simulated clock with the jitter fixed at 1.
 |---|---:|---:|
 | left alone, visible (from loading) | 240 | 15 |
 | hidden | 0 questions, 240 timer wake-ups | 0 questions, 0 wake-ups |
-| touched every 2 s (somebody using it all the time) | 240 | 600 |
+| touched every 2 s (somebody using it all the time) | 240 | 226 |
 
-The last row is the price of the freshness the owner chose: a page in use asks at most once per
-`FRESH`, so a change reaches somebody who uses the page within 5 s plus the 5 s a cache may add,
-instead of within 15 s plus 5 s. Somebody who touches the page every 10 s costs about one question per
-touch (computed, not measured: about 360 an hour). A tab that is forgotten but visible, which is most of the open tabs
-at any moment, asks 12 times an hour instead of 240; it may then be up to 300 s behind until it
-is touched.
+No kind of visitor costs more than before. A tab in use keeps its timer within one `BASE` (on
+average every 15 s and a little more, because after an answer with nothing new the wait is twice
+`BASE` until the next touch brings it forward), so a change reaches it as quickly as before. A tab
+that is forgotten but visible, which is most of the open tabs at any moment, asks 12 times an
+hour instead of 240; it may then be up to 300 s behind until it is touched, and coming back to it
+(the tab, the popup, the first screen) asks at once.
 
 `./scripts/dev.sh front sync` checks every row of the table above in a live page (part B of the
-run): the first question 5 to 15 s after loading without a Referer, eight waits in a row that
+run): the first question 7.5 to 22.5 s after loading without a Referer, eight waits in a row that
 double up to `CAP` with the jitter inside 0.5 to 1.5, `BASE` after a change, a doubled wait after a
-header alone, nothing for an hour while hidden, one question at once on becoming visible, on a
-touch, on `online` and on `pageshow`, no question but `BASE` for a touch right after a question,
-the popup, `no-cache` and `BASE` after logging in and logging out, `CAP` when no race is open, and
+header alone, nothing for an hour while hidden, one question at once on becoming visible, on
+`online` and on `pageshow`, no question from twenty touches and keys but the far timer brought
+forward to `BASE`, never pushed back by more touches, and still no question from a touch after
+`FRESH`, the popup, `no-cache` and `BASE` after logging in and logging out, `CAP` when no race is open, and
 after FINAL not one question or timer in an hour of touches, returns and events. Part A ends with
 a message in an unknown format: the page shows `OSVEŽI STRANICU` and asks nothing more.
 

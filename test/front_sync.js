@@ -111,6 +111,7 @@
     hide: () => { s.hidden = true; document.dispatchEvent(new Event('visibilitychange')); },
     show: () => { s.hidden = false; document.dispatchEvent(new Event('visibilitychange')); },
     touch,
+    key: () => document.body.dispatchEvent(new KeyboardEvent('keydown', {bubbles: true, key: 'a'})),
     // A visitor who touches the page every `every` ms for `total` ms of the simulated clock.
     touches: async (every, total) => {
       for (let t = 0; t < total; t += every) { touch(); if (s.busy) await quiet(); await advance(every); }

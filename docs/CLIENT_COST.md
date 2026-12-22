@@ -465,9 +465,10 @@ from the beginning on each tap and each refresh.
 
 ### #40: ask only when it is worth it
 
-The 15 s `setInterval` is replaced by a chain of timers: 10 s after a change, twice as long after
+The 15 s `setInterval` is replaced by a chain of timers: 15 s after a change, twice as long after
 every answer with nothing new, up to 300 s, each wait 0.5 to 1.5 times its value; none for a
-hidden tab; at once when the visitor comes back or touches the page; and the question sends no
+hidden tab; at once when the visitor comes back; brought forward to 15 s (never a question by
+itself) when the page is touched; and the question sends no
 Referer (docs/STATE-PROTOCOL.md, "When the page asks"). Measured with `./scripts/dev.sh front cost`
 on top of 1369967, before and after; the new keys were measured on the old page with the same
 harness:
@@ -477,16 +478,16 @@ harness:
 | `asks_h_idle` | 240 | 15 |
 | `asks_h_hidden` | 0 | 0 |
 | `wakes_h_hidden` | 240 | 0 |
-| `asks_h_active` | 240 | 600 |
+| `asks_h_active` | 240 | 226 |
 | `ask_req_bytes` | 491 | 457 |
 | `ask_req_headers` | 13 (with `Referer`) | 12 |
 | `ask_resp_bytes` | 60 | 60 |
-| `page_bytes` | 46995 | 47516 |
-| `page_bytes_gz` | 17447 | 17689 |
-| `script_bytes` | 31740 | 32261 |
-| `script_bytes_gz` | 12927 | 13167 |
+| `page_bytes` | 46995 | 47685 |
+| `page_bytes_gz` | 17447 | 17738 |
+| `script_bytes` | 31740 | 32430 |
+| `script_bytes_gz` | 12927 | 13217 |
 
-All other keys are unchanged. A tab in constant use asks more than before (once per 5 s, the
-freshness the owner chose for a page in use); every other tab asks far less. `./scripts/dev.sh
-size`: the gzip page 17360 to 17601 B (+241), the plain page 46995 to 47516 B (+521).
+All other keys are unchanged. No tab asks more than before: one in constant use a little less,
+every other far less. `./scripts/dev.sh size`: the gzip page 17360 to 17648 B (+288), the plain
+page 46995 to 47685 B (+690).
 `front sync` passes every step of both pages.
