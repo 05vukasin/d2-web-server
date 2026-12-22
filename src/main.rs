@@ -1,7 +1,7 @@
 //! Marathon 2027: the whole service in one program (HTTP server, API, front end and data).
 //!
 //! Suggested reading order: main.rs -> pool.rs -> http.rs -> router.rs -> assets.rs
-//! -> store.rs -> citizens.rs -> model.rs -> receipt.rs -> jmbg.rs -> date.rs -> crypto.rs
+//! -> store.rs -> citizens.rs -> model.rs -> receipt.rs -> qr.rs -> jmbg.rs -> date.rs -> crypto.rs
 
 mod accounts;
 mod assets;
@@ -16,6 +16,8 @@ mod jmbg;
 mod limit;
 mod model;
 mod pool;
+#[allow(dead_code)] // used by the API from the next change on
+mod qr;
 mod receipt;
 mod router;
 mod store;

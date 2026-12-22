@@ -58,6 +58,7 @@ python3 test/fill.py empty    # cancel what the script registered
 | `src/citizens.rs` | citizens database: small CSV plus a 5-bytes-per-person binary file |
 | `src/model.rs` | races, shirts, a registration |
 | `src/receipt.rs` | the text receipt (Serbian) |
+| `src/qr.rs` | the QR code for the cash desk: one fixed symbol, encoder and tests |
 | `src/jmbg.rs`, `src/date.rs`, `src/crypto.rs` | control digit, calendar and Belgrade time, SHA-256 and random tokens |
 | `static/` | the front end: a skeleton (`index.html`) plus modules in `css/` and `js/`, joined at build time by `build.rs` into one document, no framework, no web fonts (see `docs/FRONTEND.md`) |
 | `test/e2e.py` | end-to-end test of the API against the real binary |
