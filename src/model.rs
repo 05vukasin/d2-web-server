@@ -2,6 +2,11 @@
 
 use crate::{date, jmbg};
 
+/// Every race has this many VIP places on top of its regular ones (`Race::capacity`). Only a
+/// logged-in user can take one. The two kinds are counted separately: a full VIP pool does not
+/// touch the regular places, and a full race of regular places leaves the VIP ones free.
+pub const VIP_PLACES: usize = 5;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Race {
     Half,
@@ -33,12 +38,18 @@ impl Race {
         Race::ALL.into_iter().find(|r| r.km() == km)
     }
 
+    /// The regular places. The VIP places (`VIP_PLACES`) come on top of these.
     pub fn capacity(self) -> usize {
         match self {
             Race::Half => 30,
             Race::Ten => 40,
             Race::Full => 20,
         }
+    }
+
+    /// The size of one pool of the race: its VIP places when `vip`, its regular places otherwise.
+    pub fn places(self, vip: bool) -> usize {
+        if vip { VIP_PLACES } else { self.capacity() }
     }
 
     /// Start in Belgrade local time: (year, month, day, hour, minute).
@@ -123,6 +134,10 @@ pub struct Registration {
     pub token_hash: String,
     /// Payment reference for the cash desk (it goes into the QR code).
     pub pay_ref: String,
+    /// A VIP place (the VIP start package) instead of a regular one. Chosen when registering
+    /// and never changed afterwards, not even by an edit; a registration without an account is
+    /// always regular. It does not change the fee, which depends only on the age on race day.
+    pub vip: bool,
 }
 
 impl Registration {
@@ -149,10 +164,11 @@ impl Registration {
         }
     }
 
-    /// The ten fields of a registration joined by tabs, in the order `from_journal` reads them.
+    /// The eleven fields of a registration joined by tabs, in the order `from_journal` reads
+    /// them. The last one, `1` for VIP and `0` for regular, was added after the first ten.
     pub fn journal_fields(&self) -> String {
         format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             self.num,
             self.race.idx(),
             self.shirt.as_str(),
@@ -162,15 +178,23 @@ impl Registration {
             self.email,
             self.created,
             self.token_hash,
-            self.pay_ref
+            self.pay_ref,
+            if self.vip { "1" } else { "0" }
         )
     }
 
-    /// The reverse of `journal_fields`.
+    /// The reverse of `journal_fields`. A line with only the first ten fields was written before
+    /// VIP places existed; such a registration is regular, so journals of older servers still load.
     pub fn from_journal(f: &[&str]) -> Option<Registration> {
-        if f.len() != 10 {
-            return None;
-        }
+        let vip = match f.len() {
+            10 => false,
+            11 => match f[10] {
+                "0" => false,
+                "1" => true,
+                _ => return None,
+            },
+            _ => return None,
+        };
         Some(Registration {
             num: f[0].parse().ok()?,
             race: Race::from_idx(f[1].parse().ok()?)?,
@@ -182,6 +206,7 @@ impl Registration {
             created: f[7].parse().ok()?,
             token_hash: f[8].to_string(),
             pay_ref: f[9].to_string(),
+            vip,
         })
     }
 }
@@ -202,16 +227,39 @@ mod tests {
             created: 1_800_000_000,
             token_hash: "h".repeat(64),
             pay_ref: "ABCD1234".to_string(),
+            vip: false,
         }
     }
 
     #[test]
     fn journal_round_trip() {
-        let reg = sample("0101990715557", Race::Full);
-        let line = reg.journal_fields();
+        let regular = sample("0101990715557", Race::Full);
+        let vip = Registration { vip: true, ..sample("0101990715557", Race::Half) };
+        for reg in [regular, vip] {
+            let line = reg.journal_fields();
+            assert!(line.ends_with(if reg.vip { "\t1" } else { "\t0" }));
+            let fields: Vec<&str> = line.split('\t').collect();
+            let back = Registration::from_journal(&fields).unwrap();
+            assert_eq!(back.vip, reg.vip);
+            assert_eq!(back.journal_fields(), line);
+        }
+    }
+
+    /// A line written before VIP places existed has ten fields and reads as a regular place;
+    /// an eleventh field other than `0` or `1`, or a twelfth field, is refused.
+    #[test]
+    fn old_journal_line_reads_as_regular() {
+        let line = sample("0101990715557", Race::Full).journal_fields();
         let fields: Vec<&str> = line.split('\t').collect();
-        let back = Registration::from_journal(&fields).unwrap();
-        assert_eq!(back.journal_fields(), line);
+        let old = Registration::from_journal(&fields[..10]).unwrap();
+        assert!(!old.vip);
+        assert_eq!(old.journal_fields(), line, "written back with the new field, as regular");
+        let mut bad = fields.clone();
+        bad[10] = "2";
+        assert!(Registration::from_journal(&bad).is_none());
+        let mut long = fields.clone();
+        long.push("0");
+        assert!(Registration::from_journal(&long).is_none());
     }
 
     #[test]
@@ -257,10 +305,13 @@ mod tests {
 
     #[test]
     fn every_race_fits_its_number_range() {
-        // Each race has a block of 99 numbers; more places than that would need a number twice.
+        // Each race has a block of 99 numbers for its regular and its VIP places together; more
+        // places than that would need a number twice. `store::State::next_number` relies on
+        // fewer than 99, so that a free number always exists.
         for race in Race::ALL {
-            assert!(race.capacity() <= (race.last_number() - race.first_number() + 1) as usize);
-            assert!(race.capacity() <= 99);
+            let all = race.places(false) + race.places(true);
+            assert!(all <= (race.last_number() - race.first_number() + 1) as usize);
+            assert!(all < 99);
         }
     }
 }

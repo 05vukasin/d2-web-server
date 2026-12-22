@@ -27,6 +27,7 @@ pub fn text(reg: &Registration, token: Option<&str>) -> String {
          Trka:                {}\n\
          Start:               {}\n\
          Veličina majice:     {}\n\
+         Startni paket:       {}\n\
          Datum prijave:       {}\n\
          Startnina:           {}\n\
          Referenca za kasu:   {}\n",
@@ -38,6 +39,7 @@ pub fn text(reg: &Registration, token: Option<&str>) -> String {
         race_name(reg.race),
         date::format(reg.race.start()),
         reg.shirt.as_str(),
+        if reg.vip { "VIP" } else { "običan" },
         date::format(reg.created),
         if reg.pays_fee() { "plaća se (18-70 godina na dan trke)" } else { "ne plaća se" },
         reg.pay_ref,

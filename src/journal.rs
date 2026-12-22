@@ -8,11 +8,16 @@
 //!
 //! `<payload>` is the record's fields joined by TAB, `<crc>` is the CRC-32 of the payload bytes as
 //! exactly 8 lower-case hexadecimal digits. No field may hold a byte below 0x20 or 0x7F, so a TAB
-//! or an LF inside a line is always a separator. Four record types:
+//! or an LF inside a line is always a separator. Five record types:
 //!
 //! - `H`, version, journal id, base_seq, next start number of race 0, 1, 2: the first line, once.
-//! - `R`, seq, then the ten fields of `Registration::journal_fields`.
+//! - `R`, seq, then the eleven fields of `Registration::journal_fields`. The eleventh, `1` for a
+//!   VIP place and `0` for a regular one, came later: an `R` line with only ten fields was written
+//!   by an older server and is read as a regular place, so old journals keep loading.
 //! - `C`, seq, start number, time of the cancellation.
+//! - `E`, seq, old start number, new start number, race index, shirt: a logged-in user edited a
+//!   registration. "Registration <old> is now number <new> in race <race> with shirt <shirt>."
+//!   When only the shirt changed, the two numbers are the same.
 //! - `A`, seq, then the ten fields of `Account::journal_fields`: a new user account. It holds the
 //!   salt and the PBKDF2 hash of the password, never the password itself. It changes nothing in
 //!   the public state, but it is a change all the same and takes a sequence number like any other.
@@ -34,7 +39,7 @@ use std::path::{Path, PathBuf};
 use crate::accounts::Account;
 use crate::crc32::checksum;
 use crate::crypto;
-use crate::model::{Race, Registration};
+use crate::model::{Race, Registration, Shirt};
 
 pub const FORMAT_VERSION: u32 = 1;
 /// The longest line, LF included. The longest realistic record (a 254-byte e-mail address and
@@ -46,6 +51,10 @@ pub enum Event {
     Registered(Registration),
     Cancelled { num: u16, at: i64 },
     AccountCreated(Account),
+    /// An edit by the owner's account: the registration with start number `old` now has number
+    /// `new` (the same as `old` when the race did not change), race `race` and shirt `shirt`.
+    /// Everything else about it (name, package, payment reference, date) stays as it was.
+    Edited { old: u16, new: u16, race: Race, shirt: Shirt },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -132,6 +141,10 @@ pub fn encode_event(seq: u64, event: &Event) -> io::Result<Vec<u8>> {
                 return Err(invalid("negative time"));
             }
             format!("A\t{}\t{}", seq, acc.journal_fields())
+        }
+        // Only numbers and a shirt size from a fixed list: nothing that could hold a TAB.
+        Event::Edited { old, new, race, shirt } => {
+            format!("E\t{}\t{}\t{}\t{}\t{}", seq, old, new, race.idx(), shirt.as_str())
         }
     };
     // Payload, TAB, 8 digits, LF.
@@ -249,7 +262,9 @@ fn interpret(payload: &[u8], line_no: usize, out: &mut Scan, seqs: &mut SeqCheck
     match kind {
         "H" => Err("second header"),
         "R" => {
-            if f.len() != 12 {
+            // 12 fields: the letter, seq and the eleven of a registration. 11 fields: a line
+            // written before the VIP field existed (`Registration::from_journal` reads it as regular).
+            if f.len() != 12 && f.len() != 13 {
                 return Err("bad registration");
             }
             let seq = number(f[1]).ok_or("bad registration")?;
@@ -292,6 +307,25 @@ fn interpret(payload: &[u8], line_no: usize, out: &mut Scan, seqs: &mut SeqCheck
             // Snapshot records after the header are registrations only, so `false` here.
             seqs.accept(seq, false)?;
             out.records.push(Record { seq, event: Event::AccountCreated(account) });
+            Ok(())
+        }
+        "E" => {
+            if f.len() != 6 {
+                return Err("bad edit");
+            }
+            let seq = number(f[1]).ok_or("bad edit")?;
+            let old = number(f[2]).and_then(|n| u16::try_from(n).ok()).ok_or("bad edit")?;
+            let new = number(f[3]).and_then(|n| u16::try_from(n).ok()).ok_or("bad edit")?;
+            let race = number(f[4]).and_then(|n| usize::try_from(n).ok()).and_then(Race::from_idx).ok_or("bad edit")?;
+            let shirt = Shirt::parse(f[5]).ok_or("bad edit")?;
+            // The old number may be in any race's block, the new one must be in its race's block.
+            if !Race::ALL.iter().any(|r| (r.first_number()..=r.last_number()).contains(&old))
+                || !(race.first_number()..=race.last_number()).contains(&new)
+            {
+                return Err("start number out of range");
+            }
+            seqs.accept(seq, false)?;
+            out.records.push(Record { seq, event: Event::Edited { old, new, race, shirt } });
             Ok(())
         }
         _ => Err("unknown record type"),
@@ -532,7 +566,6 @@ impl Journal {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Shirt;
 
     const VECTOR_HEADER: &[u8] = b"H\t1\t5f3a9c0e11d2b7a4\t0\t101\t201\t301\tc5851f39\n";
     const VECTOR_CANCEL: &[u8] = b"C\t2\t101\t1800000600\t2072386a\n";
@@ -541,7 +574,7 @@ mod tests {
     fn vector_registered() -> Vec<u8> {
         format!(
             "R\t1\t101\t0\tM\t0101990715557\tAna\tPetrović\tana{}example.rs\t1800000000\t\
-             5947d7c33d783f94b3b4c1a96ebc8991ed28f1b069b71e03376cba8caa98a720\tABCD1234\te818bb4b\n",
+             5947d7c33d783f94b3b4c1a96ebc8991ed28f1b069b71e03376cba8caa98a720\tABCD1234\t0\tf9fc8dc8\n",
             '@'
         )
         .into_bytes()
@@ -559,6 +592,7 @@ mod tests {
             created: 1_800_000_000 + num as i64,
             token_hash: "5947d7c33d783f94b3b4c1a96ebc8991ed28f1b069b71e03376cba8caa98a720".to_string(),
             pay_ref: "ABCD1234".to_string(),
+            vip: false,
         }
     }
 
@@ -618,10 +652,68 @@ mod tests {
         let r = Registration { created: 1_800_000_000, ..r };
         let got = encode_event(1, &Event::Registered(r)).unwrap();
         assert_eq!(got, vector_registered());
-        assert_eq!(got.len(), 149);
+        assert_eq!(got.len(), 151);
         let got = encode_event(2, &Event::Cancelled { num: 101, at: 1_800_000_600 }).unwrap();
         assert_eq!(got, VECTOR_CANCEL);
         assert_eq!(got.len(), 28);
+        let got = encode_event(3, &Event::Edited { old: 101, new: 201, race: Race::Ten, shirt: Shirt::XL }).unwrap();
+        assert_eq!(got, b"E\t3\t101\t201\t1\tXL\tf54b4bfc\n");
+    }
+
+    /// The registration line as the server wrote it before the VIP field existed: ten fields,
+    /// checksum e818bb4b. It must still load, as a regular place, and with the next record's
+    /// sequence number following on as usual.
+    #[test]
+    fn registration_without_the_vip_field_still_loads() {
+        let old = format!(
+            "R\t1\t101\t0\tM\t0101990715557\tAna\tPetrović\tana{}example.rs\t1800000000\t\
+             5947d7c33d783f94b3b4c1a96ebc8991ed28f1b069b71e03376cba8caa98a720\tABCD1234\te818bb4b\n",
+            '@'
+        );
+        let mut bytes = VECTOR_HEADER.to_vec();
+        bytes.extend(old.as_bytes());
+        bytes.extend(line(2, Event::Registered(Registration { vip: true, ..reg(201, Race::Ten, "Ana", "Petrović", "a@example.rs") })));
+        let s = scan(&bytes);
+        assert_eq!(s.verdict, Verdict::Clean);
+        let vips: Vec<bool> = s
+            .records
+            .iter()
+            .map(|r| match &r.event {
+                Event::Registered(reg) => reg.vip,
+                other => panic!("expected a registration, got {:?}", other),
+            })
+            .collect();
+        assert_eq!(vips, [false, true]);
+    }
+
+    /// An edit record is read back field by field; numbers outside their blocks, an unknown
+    /// shirt and a wrong field count are refused.
+    #[test]
+    fn edit_record_round_trip() {
+        let mut bytes = encode_header(&header(0));
+        bytes.extend(line(1, Event::Registered(reg(101, Race::Half, "Ana", "Petrović", "a@example.rs"))));
+        bytes.extend(line(2, Event::Edited { old: 101, new: 101, race: Race::Half, shirt: Shirt::L }));
+        bytes.extend(line(3, Event::Edited { old: 101, new: 201, race: Race::Ten, shirt: Shirt::L }));
+        let s = scan(&bytes);
+        assert_eq!(s.verdict, Verdict::Clean);
+        let mut again = encode_header(&header(0));
+        for r in &s.records {
+            again.extend(encode_record(r));
+        }
+        assert_eq!(again, bytes);
+
+        for (payload, reason) in [
+            ("E\t2\t101\t150\t1\tL", "start number out of range"), // 150 is not in the 10 km block
+            ("E\t2\t50\t201\t1\tL", "start number out of range"),
+            ("E\t2\t101\t201\t1\tXXL", "bad edit"),
+            ("E\t2\t101\t201\t3\tL", "bad edit"),
+            ("E\t2\t101\t201\t1", "bad edit"),
+        ] {
+            let mut bad = encode_header(&header(0));
+            bad.extend(line(1, Event::Registered(reg(101, Race::Half, "Ana", "Petrović", "a@example.rs"))));
+            bad.extend(checked(payload));
+            assert_eq!(scan(&bad).verdict, Verdict::Foreign { line: 3, reason }, "{}", payload);
+        }
     }
 
     #[test]

@@ -64,6 +64,13 @@ python3 test/fill.py empty    # cancel what the script registered
   Passwords are stored only as a salted PBKDF2-HMAC-SHA256 hash (600,000 rounds), accounts are
   in the journal and survive a restart, sessions live in memory and do not. The session cookie
   `s` is `HttpOnly; SameSite=Strict; Path=/api/account`, and the server keeps only its SHA-256.
+- VIP places, editing and cancelling for logged-in users (server side; the page comes later):
+  every race has 5 VIP places on top of its regular ones, and only a logged-in user can take one
+  (`package=vip`); the two pools are counted separately. A logged-in user can change the race and
+  the shirt of an own registration under the same rules as a new registration (open race, free
+  place in its own pool, one race per day), or cancel it, both until 48 hours before the start.
+  A refused edit keeps the old place; a changed race gives a new start number from that race's
+  block and frees the old place at once. Package, payment reference and date never change.
 - Everything survives a restart: each change is appended to a checksummed journal in one write
   and fdatasynced before the state in memory changes and the client gets its answer.
 - One server per data folder: at start the server takes an exclusive lock (`flock`) on the data
@@ -113,10 +120,10 @@ python3 test/fill.py empty    # cancel what the script registered
 | Request | Answer |
 |---|---|
 | `GET /` | the page; gzip-compressed (compressed once at build time) when `Accept-Encoding` lists `gzip`, plain otherwise; `Vary: Accept-Encoding`, a weak `ETag` shared by both and `304` |
-| `GET /api/state` | races and the public start list; `ETag` and `304` when nothing changed; with `FAKE_NOW` it ends with `"skew":<seconds>` |
+| `GET /api/state` | races and the public start list; `ETag` and `304` when nothing changed; with `FAKE_NOW` it ends with `"skew":<seconds>`. `taken` counts regular places; `"vip":5` is the number of VIP places per race, and a VIP entry of the list has a fourth element `1` (`[104,"Ana Petrović",0,1]`) |
 | `POST /api/register` (`name, jmbg, email, race, shirt`) | `201` with the registration with its QR matrix (`qr`: 21 rows as 6 hex digits each), the cancellation code and the receipt; sets the cookie |
 | `GET /api/mine` | registrations this device holds a cookie for, each with its QR matrix (`qr`: 21 rows as 6 hex digits each) |
-| `POST /api/mine/cancel` (`num`, optional `code`) | cancels a registration |
+| `POST /api/mine/cancel` (`num`, optional `code`) | cancels a registration; after an edit by an account the code on the receipt works with the new number |
 | `GET /api/mine/receipt/<num>` | the receipt as a text file |
 | `POST /api/lookup` (`jmbg, email`) | all registrations of one person, with status (`open`, `locked`, `finished`); `400 bad_jmbg` / `bad_email` for a malformed field |
 | `POST /api/lookup` (`jmbg, email`) | all registrations of one person, with status (without `qr`) |
@@ -124,7 +131,10 @@ python3 test/fill.py empty    # cancel what the script registered
 | `POST /api/account/login` (`username, password`) | `200`, the same body and the session cookie; `403 bad_login` for an unknown user and a wrong password alike |
 | `POST /api/account/logout` | always `200 {"ok":true}`; ends the session and deletes the cookie |
 | `GET /api/account/me` | `{"account":{...},"registrations":[...]}`: every registration with the account's JMBG and e-mail, with `qr`; `401 no_session` without a valid session |
-| `POST /api/account/reg` (`race, shirt`) | `201 {"registration":{...},"receipt":"..."}` with JMBG, name and e-mail from the account and no cancellation code; `401 no_session`, `400 bad_race` / `bad_shirt`, `409 closed` / `full` / `day_taken` |
+| `POST /api/account/reg` (`race, shirt`, optional `package`: `regular` or `vip`) | `201 {"registration":{...},"receipt":"..."}` with JMBG, name and e-mail from the account and no cancellation code; `401 no_session`, `400 bad_race` / `bad_shirt` / `bad_package`, `409 closed` / `full` (no place in the chosen pool) / `day_taken` |
+| `POST /api/account/reg/edit` (`num, race, shirt`) | `200 {"registration":{...},"receipt":"..."}`; `401 no_session`, `400 missing_num` / `bad_race` / `bad_shirt`, `404 no_registration` (no such number, or not this account's), `409 edit_closed` (its race is in the last 48 hours), and when the race changes `409 closed` / `full` / `day_taken`. Nothing to change answers `200` and writes nothing |
+| `POST /api/account/reg/cancel` (`num`) | `200 {"ok":true}`; `401 no_session`, `400 missing_num`, `404 no_registration`, `409 cancel_closed` |
+| `GET /api/account/receipt/<num>` | the receipt as the file `potvrda-<num>.txt`, without a cancellation code; `401 no_session`, `404 no_registration` |
 
 Every answer under `/api/account/` carries `Cache-Control: no-store`.
 
