@@ -21,7 +21,9 @@ qrv.addEventListener('click',e=>{
 go.addEventListener('click',()=>{
   const m=mineList();burst(go,m.length?'#ffd400':'#ff2e88');
   if(m.length)showQR(m.at(-1));else openForm();
-  if(!dlg.open)dlg.showModal();frame();
+  if(!dlg.open)dlg.showModal();frame();sync();
 });
 $('close').addEventListener('click',()=>dlg.close());
+/* the popup can be opened from the keyboard while the first screen is scrolled away (clock.js) */
+dlg.addEventListener('close',sync);
 

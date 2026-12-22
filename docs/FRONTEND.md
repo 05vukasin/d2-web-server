@@ -59,15 +59,16 @@ starts or ends with white space.
 | `top.css` | the banner comment "first screen" | `.top`, `#logo`, coins (`.tok`), `#info`, `.pbtn` |
 | `dialog.css` | the banner comment "popup" | `dialog`, `.shape`, `.view`, `.x`, `.pick`, `.sizes`, `.px`, `.chip`, `.field`, `.err`, `#done`, `#qrv`, `.qr`, `#me`, `.ttl`, `#found`, `.tk`, `.st`, `.who`, `.dash` |
 | `list.css` | the banner comment "list panel" | `.panel` to `.note`, `.spark` |
-| `motion.css` | the line that defines the keyframes named `bob` | all keyframes, the reduced-motion rule, `[hidden]` |
+| `motion.css` | the line that defines the keyframes named `bob` | all keyframes, the rule that pauses `.top` while the clock is stopped, the reduced-motion rule, `[hidden]` |
 
 ## Scripts (`static/js/`), in order
 
 | File | First line | Top-level names it holds |
 |---|---|---|
-| `core.js` | `const $=id=>...` | `$`, `lcg`, `root`, `mq`, `isNight`, `still` |
+| `core.js` | `const $=id=>...` | `$`, `lcg`, `root`, `mq`, `isNight` |
 | `pixel.js` | banner "5x7 pixel font" | `G`, `cells`, `rect`, `textCells`, `runs`, `shape`, `svgShape`, `pixelButton` |
-| `logo.js` | banner "logo" | `word`, `logo`, `lit`, the sparkle timer |
+| `clock.js` | banner "one clock" | `BEAT`, `beats`, `t`, `timer`, `inView`, `calm`, `still`, `beat`, `sync` and its listeners |
+| `logo.js` | banner "logo" | `word`, `logo`, `lit`, `spark` and its beat function |
 | `races.js` | banner "races as coins" | `races`, `coin`, `free`, `closed`, `coins`, `tokens`, `info`, `sel`, `days`, `drawTop`, `burst`, the click handler on the coins |
 | `state.js` | banner "participants" | `people`, `lastState`, `skew`, `hasMine`, `load`, `post` |
 | `text.js` | the comment that starts `/* "2027-04-17T09:00" ->` | `DAYS`, `when`, `ERR`, `errText`, `norm`, `esc` |
@@ -77,9 +78,9 @@ starts or ends with white space.
 | `register.js` | the comment that starts `/* JMBG: DDMMGGGRRBBBK` | `jmbg`, `age`, `mark`, `shake`, the submit handler |
 | `lookup.js` | banner "my registrations" | `MAIL`, `my`, `found`, `mErr`, `me`, `ST`, `openMy`, `ticketRow`, click handler of `#me`, submit handler of `#my` |
 | `acct.js` | banner "account" | `flag`, `acct`, `acctRegs`, `mode`, `relog`, `auth`, `aErr`, `sw`, `aGo`, `fetchAcct`, `gone`, `drawMy`, `openAcct`, `logout`, click handler of the `data-a` chips, submit handler of `#acct` |
-| `scene.js` | banner "background scene" | `P`, `KEYS`, `toU32`, `pal`, `PAL`, `I`, `bg`, `bx`, `S`, `t`, `build`, `SPR`, `render`, `tick`, `sync` and its listeners |
+| `scene.js` | banner "background scene" | `P`, `KEYS`, `toU32`, `pal`, `PAL`, `I`, `bg`, `bx`, `S`, `build`, `SPR`, `render` (a beat function), its theme listeners |
 | `edge.js` | banner "crumbling diagonal edge" | `edge` |
-| `boot.js` | `let lastW=0;` | `lastW`, the ResizeObserver on body, the four start-up calls, the 15 second timer, opening `#moje` |
+| `boot.js` | `let lastW=0;` | `lastW`, the ResizeObserver on body, the four start-up calls, the IntersectionObserver on `.top` that starts and stops the clock, the 15 second timer, opening `#moje` |
 
 `ticket.js` is named so on purpose: `static/qr.js` was the third-party QR library, served on its own
 until #78 deleted it.

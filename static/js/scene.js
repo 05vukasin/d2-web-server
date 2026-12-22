@@ -11,9 +11,11 @@ const pal=p=>[...p.sky,p.sun,p.far,p.city,p.fort,p.tree,p.bridge,...p.river,p.hi
 const PAL={day:pal(P.day),night:pal(P.night)};
 const I=Object.fromEntries(KEYS.map((k,i)=>[k,i]));
 const bg=$('bg'),bx=bg.getContext('2d');
-let S=null,t=0;
+let S=null;
 function build(){
-  const cell=innerWidth<700?7:8,W=Math.ceil(innerWidth/cell),H=Math.ceil(innerHeight/cell),HOR=Math.round(H*.6);
+  /* H from the canvas, not innerHeight: the canvas is 100lvh high, which on a phone is taller than
+     innerHeight while the address bar shows, and object-fit:cover would stretch the cells. */
+  const cell=innerWidth<700?7:8,W=Math.ceil(innerWidth/cell),H=Math.ceil(bg.clientHeight/cell),HOR=Math.round(H*.6);
   const r=lcg(7),base=new Uint8Array(W*H),win=new Uint8Array(W*H),stars=[];
   const set=(x,y,v)=>{if(x>=0&&x<W&&y>=0&&y<H)base[y*W+x]=v};
   const bh=HOR/4;
@@ -78,10 +80,8 @@ function render(){
   });
   bx.putImageData(S.img,0,0);
 }
-let last=0,raf=0;
-function tick(now){if(now-last>=125){last=now;t++;render()}raf=requestAnimationFrame(tick)}
-function sync(){cancelAnimationFrame(raf);if(!still&&!document.hidden)raf=requestAnimationFrame(tick)}
-document.addEventListener('visibilitychange',sync);
+/* one frame per beat of the clock (clock.js), t is its counter */
+beats.push(render);
 mq.addEventListener('change',render);
 /* test seam: test/front_probe.js sets data-theme to force a theme and a redraw */
 const mo=new MutationObserver(render);mo.observe(root,{attributes:true,attributeFilter:['data-theme']});
