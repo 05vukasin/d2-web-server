@@ -6,6 +6,9 @@
 mod accounts;
 mod assets;
 mod citizens;
+// Used by the readiness loop (#28); until then only its unit tests use it.
+#[allow(dead_code)]
+mod conns;
 mod crypto;
 mod date;
 mod http;
