@@ -159,6 +159,7 @@ mod tests {
             created: 1_800_000_000,
             token_hash: "h".repeat(64),
             pay_ref: "ABCD1234".to_string(),
+            vip: false,
         }
     }
 

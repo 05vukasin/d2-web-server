@@ -53,11 +53,12 @@ pub(crate) fn fail(rejection: Rejection) -> Response {
 /// so `POST /api/lookup`, which needs only a JMBG and an e-mail, never gets it.
 pub(crate) fn registration_json(r: &Registration, now: i64, own: bool) -> String {
     let mut json = format!(
-        r#"{{"num":{},"name":"{}","race":"{}","shirt":"{}","fee":{},"ref":"{}","status":"{}""#,
+        r#"{{"num":{},"name":"{}","race":"{}","shirt":"{}","vip":{},"fee":{},"ref":"{}","status":"{}""#,
         r.num,
         json_escape(&r.full_name()),
         r.race.km(),
         r.shirt.as_str(),
+        r.vip,
         r.pays_fee(),
         r.pay_ref,
         r.status(now)

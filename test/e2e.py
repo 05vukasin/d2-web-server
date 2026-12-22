@@ -366,6 +366,8 @@ def run(srv):
 
     section_accounts(srv, people)
 
+    section_vip_edit_cancel(srv, people)
+
     section_out_of_fds(srv.binary)
 
     loadgen_checks(srv, Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / ".bin" / "server").resolve().parent / "loadgen")
@@ -699,6 +701,243 @@ def section_accounts(srv, people):
     check("account: no password, username or JMBG reaches the server's output",
           b"accounts" in output and not any(x.encode() in output for x in secrets),
           [x for x in secrets if x.encode() in output])
+    srv.start()
+
+
+def section_vip_edit_cancel(srv, people):
+    """VIP places, editing and cancelling by a logged-in user (issue #21). Uses people[80] to
+    people[91]. At the start the marathon's 20 regular places are all taken (by the race for the
+    last places) and no VIP place is. Every sign-up and log-in costs one password hash, so each
+    account is made once and its session reused."""
+    print("vip places")
+
+    def call(method, path, form=None, session=None, cookie=None):
+        headers = {"Cookie": cookie} if cookie else ({"Cookie": "s=" + session} if session else {})
+        status, h, body = srv.request(method, path, form, headers)
+        is_json = h.get("content-type", "").startswith("application/json")
+        return status, h, (json.loads(body) if is_json else body)
+
+    def sign_up(i):
+        p = people[i]
+        _, h, _ = call("POST", "/api/account/register", {"username": f"vip_{i}", "password": f"password {i}",
+                                                         "name": p["name"], "jmbg": p["jmbg"],
+                                                         "email": f"runner{i}@example.rs"})
+        return h.get("set-cookie", "").split(";")[0].removeprefix("s=")
+
+    def log_in(i):
+        _, h, _ = call("POST", "/api/account/login", {"username": f"vip_{i}", "password": f"password {i}"})
+        return h.get("set-cookie", "").split(";")[0].removeprefix("s=")
+
+    def reg(session, race, package=None, shirt="M"):
+        form = {"race": race, "shirt": shirt, **({"package": package} if package is not None else {})}
+        status, _, d = call("POST", "/api/account/reg", form, session=session)
+        return status, (d or {}).get("registration", {}), d
+
+    def edit(session, num, race, shirt="M"):
+        status, _, d = call("POST", "/api/account/reg/edit", {"num": num, "race": race, "shirt": shirt}, session=session)
+        return status, d
+
+    def state():
+        return srv.json("GET", "/api/state")[2]
+
+    def vip_in(s, race):
+        """The numbers of the race's VIP entries in the public list."""
+        return [e[0] for e in s["list"] if e[2] == race and len(e) == 4 and e[3] == 1]
+
+    def mine_of(session):
+        return {r["num"]: r for r in call("GET", "/api/account/me", session=session)[2].get("registrations", [])}
+
+    s = state()
+    check("vip: state lists 5 VIP places per race", s.get("vip") == 5 and vip_in(s, 0) == vip_in(s, 1) == vip_in(s, 2) == [],
+          {k: v for k, v in s.items() if k != "list"})
+
+    guest = {**people[91], "email": "runner91@example.rs"}
+    status, _, d = srv.json("POST", "/api/register", {**guest, "race": "21", "shirt": "M", "package": "vip"})
+    num_guest = (d or {}).get("registration", {}).get("num")
+    entry = next((e for e in state()["list"] if e[0] == num_guest), None)
+    check("vip: a registration without an account is regular",
+          status == 201 and d["registration"].get("vip") is False and entry is not None and len(entry) == 3, (status, d, entry))
+
+    v = [sign_up(i) for i in range(80, 85)]  # five accounts for the five VIP places of the marathon
+    x, y, z, e1, e2 = (sign_up(i) for i in (85, 86, 87, 88, 89))
+    check("vip: every account of this section signs up", all(len(t) == 32 for t in v + [x, y, z, e1, e2]))
+
+    status, _, d = reg(x, "42", "gold")
+    check("vip: an unknown package is rejected", (status, d) == (400, {"error": "bad_package"}), (status, d))
+
+    taken_before = state()["races"][2]["taken"]
+    five = [reg(t, "42", "vip") for t in v]
+    sixth = reg(x, "42", "vip")
+    check("vip: five VIP registrations succeed, the sixth is told full",
+          [r[0] for r in five] == [201] * 5 and all(r[1].get("vip") is True for r in five)
+          and (sixth[0], sixth[2]) == (409, {"error": "full"}), ([r[::2] for r in five], sixth[::2]))
+    s = state()
+    vip_42 = [r[1].get("num") for r in five]
+    check("vip: VIP places do not use regular places",
+          taken_before == s["races"][2]["taken"] == s["races"][2]["capacity"] == 20 and sorted(vip_in(s, 2)) == sorted(vip_42),
+          (taken_before, s["races"][2], vip_in(s, 2)))
+    check("vip: the public list marks VIP entries",
+          all(len(e) == 4 and e[3] == 1 for e in s["list"] if e[0] in vip_42)
+          and all(len(e) == 3 for e in s["list"] if e[0] not in vip_42),
+          [e for e in s["list"] if e[2] == 2][-6:])
+    check("vip: the receipt names the package",
+          "Startni paket:       VIP\n" in five[0][2].get("receipt", ""), five[0][2].get("receipt"))
+
+    # Four of the five VIP places of the 10 km race, then three accounts at once for the last one.
+    vip_10 = [reg(t, "10", "vip") for t in v[:4]]
+    results = {}
+
+    def go(name, session):
+        results[name] = reg(session, "10", "vip")
+
+    threads = [threading.Thread(target=go, args=(n, t)) for n, t in (("x", x), ("y", y), ("z", z))]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    codes = sorted(r[0] for r in results.values())
+    s = state()
+    check("vip: three accounts race for the last VIP place, exactly one wins",
+          [r[0] for r in vip_10] == [201] * 4 and codes == [201, 409, 409] and len(vip_in(s, 1)) == 5
+          and all(r[2] == {"error": "full"} for r in results.values() if r[0] == 409),
+          (codes, vip_in(s, 1)))
+    winner = next((n for n, r in results.items() if r[0] == 201), "x")
+    loser = next((n for n, r in results.items() if r[0] == 409), "y")
+    sessions = {"x": x, "y": y, "z": z}
+
+    print("editing")
+    status, r1, d = reg(e1, "21")
+    n1, receipt_1 = r1.get("num"), d.get("receipt", "")
+    check("edit: a regular registration's receipt names the package",
+          status == 201 and r1.get("vip") is False and "Startni paket:       običan\n" in d.get("receipt", ""), (status, d))
+    status, d = edit(None, n1, "21", "XL")
+    check("edit: needs a session", (status, d) == (401, {"error": "no_session"}), (status, d))
+    other, missing = edit(e2, n1, "21", "XL"), edit(e1, 999, "21", "XL")
+    check("edit: somebody else's registration answers 404",
+          other == missing == (404, {"error": "no_registration"}) and mine_of(e1).get(n1, {}).get("shirt") == "M",
+          (other, missing))
+    answers = [call("POST", "/api/account/reg/edit", {"race": "21", "shirt": "M"}, session=e1)[::2],
+               edit(e1, n1, "5"), edit(e1, n1, "21", "XXL")]
+    check("edit: a missing number, an unknown race and an unknown shirt are named",
+          answers == [(400, {"error": "missing_num"}), (400, {"error": "bad_race"}), (400, {"error": "bad_shirt"})], answers)
+
+    _, h_before, body_before = srv.request("GET", "/api/state")
+    status, d = edit(e1, n1, "21", "XL")
+    _, h_after, body_after = srv.request("GET", "/api/state")
+    check("edit: shirt only keeps the start number and the public state",
+          status == 200 and d["registration"]["num"] == n1 and d["registration"]["shirt"] == "XL"
+          and body_after == body_before and h_after.get("etag") == h_before.get("etag"), (status, d))
+
+    journal = srv.data / "registrations.log"
+    size = journal.stat().st_size
+    status, d = edit(e1, n1, "21", "XL")
+    check("edit: nothing to change writes nothing",
+          status == 200 and d["registration"]["num"] == n1 and journal.stat().st_size == size, (status, d))
+
+    def receipt_line(receipt, label):
+        return next((line for line in receipt.splitlines() if line.startswith(label)), None)
+
+    before = state()["races"]
+    status, d = edit(e1, n1, "10", "XL")
+    r2 = (d or {}).get("registration", {})
+    n2 = r2.get("num")
+    s = state()
+    nums = [e[0] for e in s["list"]]
+    check("edit: between the two Saturday races is allowed", status == 200, (status, d))
+    check("edit: a new race gives a number from that race's block and frees the old place",
+          status == 200 and r2.get("race") == "10" and 201 <= n2 <= 299 and n1 not in nums and n2 in nums
+          and s["races"][0]["taken"] == before[0]["taken"] - 1 and s["races"][1]["taken"] == before[1]["taken"] + 1,
+          (status, d, before, s["races"]))
+    date_line = receipt_line(receipt_1, "Datum prijave")
+    check("edit: registration date, payment reference and package do not change",
+          status == 200 and r2.get("ref") == r1.get("ref") and r2.get("vip") is False and date_line is not None
+          and receipt_line(d["receipt"], "Datum prijave") == date_line, (r1, r2))
+
+    # V0 holds a VIP place in the marathon (Sunday) and one in the 10 km race (Saturday). Moving
+    # the marathon one to the half marathon finds a free VIP place there, but Saturday is taken.
+    status, d = edit(v[0], vip_42[0], "21")
+    check("edit: onto a day that already has a registration is refused",
+          (status, d) == (409, {"error": "day_taken"}) and mine_of(v[0]).get(vip_42[0], {}).get("race") == "42",
+          (status, d))
+    status, d = edit(e1, n2, "42", "XL")
+    check("edit: into a race with no free place is refused, and the old place is kept",
+          (status, d) == (409, {"error": "full"}) and mine_of(e1).get(n2, {}).get("race") == "10" and n2 in
+          [e[0] for e in state()["list"]], (status, d))
+    status, r3, _ = reg(e2, "21", "vip")
+    n3 = r3.get("num")
+    status, d = edit(e2, n3, "10")
+    check("edit: a VIP registration needs a VIP place in the new race",
+          r3.get("vip") is True and (status, d) == (409, {"error": "full"}) and state()["races"][1]["taken"] < 40
+          and mine_of(e2).get(n3, {}).get("race") == "21", (r3, status, d))
+
+    print("cancelling by session")
+    win_num = results[winner][1].get("num")
+    status, _, d = call("POST", "/api/account/reg/cancel", {"num": win_num})
+    check("cancel: needs a session", (status, d) == (401, {"error": "no_session"}), (status, d))
+    status, _, d = call("POST", "/api/account/reg/cancel", {}, session=e1)
+    check("cancel: a missing number is named", (status, d) == (400, {"error": "missing_num"}), (status, d))
+    status, _, d = call("POST", "/api/account/reg/cancel", {"num": win_num}, session=e1)
+    check("cancel: somebody else's registration answers 404",
+          (status, d) == (404, {"error": "no_registration"}) and win_num in vip_in(state(), 1), (status, d))
+    status, _, d = call("POST", "/api/account/reg/cancel", {"num": win_num}, session=sessions[winner])
+    freed = vip_in(state(), 1)
+    moved = edit(e2, n3, "10")
+    check("cancel: by session frees the place",
+          (status, d) == (200, {"ok": True}) and win_num not in freed and len(freed) == 4
+          and moved[0] == 200 and moved[1]["registration"]["vip"] is True and 201 <= moved[1]["registration"]["num"] <= 299,
+          (status, d, freed, moved))
+    status, _, d = call("POST", "/api/account/reg/cancel", {"num": win_num}, session=sessions[winner])
+    check("cancel: a cancelled number answers 404", (status, d) == (404, {"error": "no_registration"}), (status, d))
+
+    status, h, body = call("GET", f"/api/account/receipt/{n2}", session=e1)
+    others = [call("GET", f"/api/account/receipt/{n2}", session=e2)[0], call("GET", "/api/account/receipt/999", session=e1)[0]]
+    nobody = call("GET", f"/api/account/receipt/{n2}")[0]
+    check("receipt: downloads for the owner, 404 for others, 401 without a session",
+          status == 200 and f'filename="potvrda-{n2}.txt"' in h.get("content-disposition", "")
+          and f"Startni broj:        {n2}\n".encode() in body and b"Kod za otkazivanje" not in body
+          and h.get("cache-control") == "no-store" and others == [404, 404] and nobody == 401,
+          (status, h, others, nobody))
+
+    # A registration made without an account keeps its code and cookie working as before; once
+    # the same person signs up, the account may move it, and the code follows it to the new number.
+    print("guests next to accounts")
+    g = {**people[90], "email": "runner90@example.rs"}
+    status, h, d = srv.json("POST", "/api/register", {**g, "race": "21", "shirt": "S"})
+    g1, g_code, g_cookie = (d or {}).get("registration", {}).get("num"), (d or {}).get("code", ""), cookie_of(h)
+    mine = srv.json("GET", "/api/mine", headers={"Cookie": g_cookie})[2]
+    check("guest: the cookie on /api/mine still shows the registration, as regular",
+          status == 201 and [(m["num"], m["vip"]) for m in mine] == [(g1, False)], (status, mine))
+    g_session = sign_up(90)
+    status, d = edit(g_session, g1, "10", "S")
+    g2 = (d or {}).get("registration", {}).get("num")
+    stale = srv.json("GET", "/api/mine", headers={"Cookie": g_cookie})[2]
+    status_c, _, d_c = srv.json("POST", "/api/mine/cancel", {"num": g2, "code": g_code})
+    check("guest: after an edit the old cookie is stale and the code cancels the new number",
+          status == 200 and g2 != g1 and stale == [] and (status_c, d_c) == (200, {"ok": True})
+          and g2 not in [e[0] for e in state()["list"]], (status, d, stale, status_c, d_c))
+
+    # The loser of the race takes a half-marathon place, for the 48-hour checks below.
+    status, r4, _ = reg(sessions[loser], "21")
+    n4 = r4.get("num")
+
+    print("vip and edits after a restart")
+    body_before = srv.request("GET", "/api/state")[2]
+    srv.stop()
+    srv.start()
+    body_after = srv.request("GET", "/api/state")[2]
+    check("vip and edits survive a restart",
+          status == 201 and body_after == body_before and b",1]" in body_after and f"[{n2},".encode() in body_after,
+          (status, body_before[-200:], body_after[-200:]))
+
+    srv.stop()
+    srv.start({"FAKE_NOW": "2027-04-15T09:00"})  # the half marathon has closed, the 10 km race has not
+    s_loser, s_e1 = log_in({"x": 85, "y": 86, "z": 87}[loser]), log_in(88)
+    status, d = edit(s_loser, n4, "21", "XL")
+    check("edit is refused in the last 48 hours", (status, d) == (409, {"error": "edit_closed"}), (status, d))
+    status, d = edit(s_e1, n2, "21", "XL")
+    check("edit into a closed race is refused", (status, d) == (409, {"error": "closed"}), (status, d))
+    status, _, d = call("POST", "/api/account/reg/cancel", {"num": n4}, session=s_loser)
+    check("cancel by session is refused in the last 48 hours",
+          (status, d) == (409, {"error": "cancel_closed"}) and n4 in [e[0] for e in state()["list"]], (status, d))
+    srv.stop()
     srv.start()
 
 

@@ -6,7 +6,15 @@
 //! | `POST /api/account/login` (username, password)              | `200 {"account":{...}}` and the session cookie |
 //! | `POST /api/account/logout`                                  | `200 {"ok":true}`, the cookie removed          |
 //! | `GET /api/account/me`                                       | `200 {"account":{...},"registrations":[...]}`  |
-//! | `POST /api/account/reg` (race, shirt)                       | `201 {"registration":{...},"receipt":"..."}`   |
+//! | `POST /api/account/reg` (race, shirt, package)              | `201 {"registration":{...},"receipt":"..."}`   |
+//! | `POST /api/account/reg/edit` (num, race, shirt)             | `200 {"registration":{...},"receipt":"..."}`   |
+//! | `POST /api/account/reg/cancel` (num)                        | `200 {"ok":true}`                              |
+//! | `GET /api/account/receipt/<num>`                            | the receipt as the file `potvrda-<num>.txt`    |
+//!
+//! Editing, cancelling and the receipt work only on the account's own registrations
+//! (`Account::owns`). A start number that belongs to somebody else answers `404 no_registration`,
+//! exactly like one that does not exist, so a logged-in user cannot find out which numbers are
+//! taken by whom.
 //!
 //! These answers are different for every person, so they are built for each request and never
 //! come from the prepared set. All of them carry `Cache-Control: no-store`: no browser cache and
@@ -20,8 +28,8 @@
 //! nor a password or a JMBG.
 
 use crate::accounts::Account;
-use crate::http::{Request, Response};
-use crate::model::{Race, Shirt};
+use crate::http::{Body, Request, Response};
+use crate::model::{Race, Registration, Shirt};
 use crate::router::{fail, list_json, registration_json};
 use crate::sessions::SESSION_SECONDS;
 use crate::store::{json_escape, App, Rejection};
@@ -35,9 +43,19 @@ pub fn route(req: &Request, app: &App, path: &str) -> Response {
         ("POST", "/api/account/logout") => logout(req, app),
         ("GET", "/api/account/me") => me(req, app),
         ("POST", "/api/account/reg") => reg(req, app),
-        (_, "/api/account/register" | "/api/account/login" | "/api/account/logout" | "/api/account/me" | "/api/account/reg") => {
-            Response::text(405, "method not allowed\n")
-        }
+        ("POST", "/api/account/reg/edit") => edit(req, app),
+        ("POST", "/api/account/reg/cancel") => cancel(req, app),
+        ("GET", p) if p.starts_with("/api/account/receipt/") => receipt_file(req, app, p),
+        (
+            _,
+            "/api/account/register"
+            | "/api/account/login"
+            | "/api/account/logout"
+            | "/api/account/me"
+            | "/api/account/reg"
+            | "/api/account/reg/edit"
+            | "/api/account/reg/cancel",
+        ) => Response::text(405, "method not allowed\n"),
         _ => Response::text(404, "not found\n"),
     };
     resp.with_header("Cache-Control", "no-store".to_string())
@@ -121,7 +139,33 @@ fn me(req: &Request, app: &App) -> Response {
     )
 }
 
-/// `POST /api/account/reg` with race and shirt: everything else comes from the account.
+/// The start package: `regular` (also when the field is missing) or `vip`. `None` for anything
+/// else, which the caller answers with `400 bad_package`.
+fn package(req: &Request) -> Option<bool> {
+    match req.form_value("package").as_str() {
+        "" | "regular" => Some(false),
+        "vip" => Some(true),
+        _ => None,
+    }
+}
+
+/// The form field `num`, the start number of one of the account's registrations.
+fn start_number(req: &Request) -> Result<u16, Response> {
+    req.form_value("num").parse().map_err(|_| fail(Rejection(400, "missing_num")))
+}
+
+/// The answer to registering and to editing: the registration with its QR matrix, and the
+/// receipt. `None`: an account registration has no cancellation code, so the receipt prints none.
+fn registration_answer(status: u16, reg: &Registration) -> Response {
+    let json = format!(
+        r#"{{"registration":{},"receipt":"{}"}}"#,
+        registration_json(reg, date::now(), true),
+        json_escape(&receipt::text(reg, None))
+    );
+    Response::json(status, json)
+}
+
+/// `POST /api/account/reg` with race, shirt and package: everything else comes from the account.
 fn reg(req: &Request, app: &App) -> Response {
     // The session first: without it the other fields do not matter.
     let account = match logged_in(req, app) {
@@ -134,16 +178,68 @@ fn reg(req: &Request, app: &App) -> Response {
     let Some(shirt) = Shirt::parse(&req.form_value("shirt")) else {
         return fail(Rejection(400, "bad_shirt"));
     };
-    match app.register_for_account(&account, race, shirt) {
+    let Some(vip) = package(req) else {
+        return fail(Rejection(400, "bad_package"));
+    };
+    match app.register_for_account(&account, race, shirt, vip) {
         Err(rejection) => fail(rejection),
-        Ok(reg) => {
-            // `None`: there is no cancellation code, so the receipt prints none.
-            let json = format!(
-                r#"{{"registration":{},"receipt":"{}"}}"#,
-                registration_json(&reg, date::now(), true),
-                json_escape(&receipt::text(&reg, None))
-            );
-            Response::json(201, json)
-        }
+        Ok(reg) => registration_answer(201, &reg),
+    }
+}
+
+/// `POST /api/account/reg/edit` with num, race and shirt: the registration `num` moves to that
+/// race and gets that shirt. The rules are in `App::edit`. Both race and shirt are always sent,
+/// also when only one of them changes, so the request says the whole wanted result.
+fn edit(req: &Request, app: &App) -> Response {
+    let account = match logged_in(req, app) {
+        Ok(account) => account,
+        Err(answer) => return answer,
+    };
+    let num = match start_number(req) {
+        Ok(num) => num,
+        Err(answer) => return answer,
+    };
+    let Some(race) = Race::from_km(&req.form_value("race")) else {
+        return fail(Rejection(400, "bad_race"));
+    };
+    let Some(shirt) = Shirt::parse(&req.form_value("shirt")) else {
+        return fail(Rejection(400, "bad_shirt"));
+    };
+    match app.edit(&account, num, race, shirt) {
+        Err(rejection) => fail(rejection),
+        Ok(reg) => registration_answer(200, &reg),
+    }
+}
+
+/// `POST /api/account/reg/cancel` with num. No code is needed: the session proves who is asking,
+/// and `App::cancel_for_account` checks that the registration is theirs.
+fn cancel(req: &Request, app: &App) -> Response {
+    let account = match logged_in(req, app) {
+        Ok(account) => account,
+        Err(answer) => return answer,
+    };
+    let num = match start_number(req) {
+        Ok(num) => num,
+        Err(answer) => return answer,
+    };
+    match app.cancel_for_account(&account, num) {
+        Err(rejection) => fail(rejection),
+        Ok(()) => Response::json(200, r#"{"ok":true}"#.to_string()),
+    }
+}
+
+/// `GET /api/account/receipt/<num>`: the receipt of one of the account's registrations as a file
+/// download. It never holds a cancellation code: the account's registrations have none, and one
+/// made earlier without an account must not show its code to whoever logs in later.
+fn receipt_file(req: &Request, app: &App, path: &str) -> Response {
+    let account = match logged_in(req, app) {
+        Ok(account) => account,
+        Err(answer) => return answer,
+    };
+    let num = path.rsplit('/').next().and_then(|n| n.parse::<u16>().ok());
+    match num.and_then(|num| app.owned_one(&account, num)) {
+        None => fail(Rejection(404, "no_registration")),
+        Some(reg) => Response::new(200, "text/plain; charset=utf-8", Body::Owned(receipt::text(&reg, None).into_bytes()))
+            .with_header("Content-Disposition", format!("attachment; filename=\"potvrda-{}.txt\"", reg.num)),
     }
 }

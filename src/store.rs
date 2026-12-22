@@ -9,7 +9,7 @@ use std::sync::{Mutex, RwLock};
 use crate::accounts::{self, Account};
 use crate::citizens::Citizens;
 use crate::journal::{Event, Journal, Opened};
-use crate::model::{Race, Registration, Shirt};
+use crate::model::{Race, Registration, Shirt, VIP_PLACES};
 use crate::prepared::{Entry, Published, Set, Wire};
 use crate::sessions::Sessions;
 use crate::{assets, crypto, date, jmbg};
@@ -143,6 +143,8 @@ impl App {
             created: now,
             token_hash: crypto::sha256_hex(token.as_bytes()),
             pay_ref: pay_ref.to_uppercase(),
+            // Without an account a registration always takes a regular place.
+            vip: false,
         };
         Ok((self.add(reg)?, token))
     }
@@ -163,9 +165,12 @@ impl App {
     /// The part of registering that needs the state: a free place, the one-race-per-day rule and
     /// a start number. One write lock covers both the checks and the write, so two clients can
     /// never take the same last place. `reg` is complete except for its number.
+    ///
+    /// The free place is looked for in the registration's own pool: a VIP registration needs one
+    /// of the race's `VIP_PLACES`, a regular one one of its `capacity()` regular places.
     fn add(&self, mut reg: Registration) -> Result<Registration, Rejection> {
         let mut state = self.state.write().unwrap();
-        if state.taken(reg.race) >= reg.race.capacity() {
+        if state.taken(reg.race, reg.vip) >= reg.race.places(reg.vip) {
             return Err(Rejection(409, "full"));
         }
         if state.regs.iter().any(|r| r.jmbg == reg.jmbg && r.race.day() == reg.race.day()) {
@@ -344,10 +349,17 @@ impl App {
         self.sessions.end(token);
     }
 
-    /// Registration for a logged-in user: only race and shirt are chosen; the JMBG, the name and
-    /// the e-mail come from the account. There is no cancellation token (`token_hash` is `-`,
-    /// which no token hashes to): the account itself is the proof of ownership.
-    pub fn register_for_account(&self, account: &Account, race: Race, shirt: Shirt) -> Result<Registration, Rejection> {
+    /// Registration for a logged-in user: only race, shirt and package (`vip`) are chosen; the
+    /// JMBG, the name and the e-mail come from the account. There is no cancellation token
+    /// (`token_hash` is `-`, which no token hashes to): the account itself is the proof of
+    /// ownership.
+    pub fn register_for_account(
+        &self,
+        account: &Account,
+        race: Race,
+        shirt: Shirt,
+        vip: bool,
+    ) -> Result<Registration, Rejection> {
         let now = date::now();
         if !race.is_open(now) {
             return Err(Rejection(409, "closed"));
@@ -366,6 +378,7 @@ impl App {
             created: now,
             token_hash: "-".to_string(),
             pay_ref: pay_ref.to_uppercase(),
+            vip,
         })
     }
 
@@ -374,6 +387,87 @@ impl App {
     pub fn owned_by(&self, account: &Account) -> Vec<Registration> {
         let state = self.state.read().unwrap();
         state.regs.iter().filter(|r| account.owns(r)).cloned().collect()
+    }
+
+    /// One registration of the account, by start number. `None` both when the number does not
+    /// exist and when somebody else owns it: the caller answers `404` in both cases, so nobody
+    /// can find out which numbers belong to other people.
+    pub fn owned_one(&self, account: &Account, num: u16) -> Option<Registration> {
+        let state = self.state.read().unwrap();
+        state.owned(account, num).cloned()
+    }
+
+    /// A logged-in user changes the race and the shirt of one of their registrations.
+    ///
+    /// A change of race obeys every rule a new registration obeys: the target race must still be
+    /// open, have a free place in the registration's own pool (a VIP registration needs a VIP
+    /// place) and lie on a day on which this person has no other registration. The registration
+    /// being edited does not block itself, so moving between the two Saturday races is allowed.
+    ///
+    /// The checks and the write happen under one write lock, exactly as in `add`. If any check
+    /// fails, nothing is written and the registration keeps its old place: the old place is only
+    /// given up by the same journal record that takes the new one.
+    ///
+    /// The start number changes only with the race (the new one comes from the target race's
+    /// block). The package, the payment reference and the registration date never change.
+    pub fn edit(&self, account: &Account, num: u16, race: Race, shirt: Shirt) -> Result<Registration, Rejection> {
+        let now = date::now();
+        let mut state = self.state.write().unwrap();
+        let Some(reg) = state.owned(account, num) else {
+            return Err(Rejection(404, "no_registration"));
+        };
+        // The registration as it is now; `reg` borrows the state, which `commit` needs below.
+        let (old_race, old_shirt, vip, jmbg) = (reg.race, reg.shirt, reg.vip, reg.jmbg.clone());
+        if !old_race.is_open(now) {
+            return Err(Rejection(409, "edit_closed"));
+        }
+        if race == old_race && shirt == old_shirt {
+            // Nothing to change: nothing is written, and the public state stays as it is.
+            return Ok(reg.clone());
+        }
+        let new_num = if race == old_race {
+            num // only the shirt changes: same place, same number
+        } else {
+            if !race.is_open(now) {
+                return Err(Rejection(409, "closed"));
+            }
+            if state.taken(race, vip) >= race.places(vip) {
+                return Err(Rejection(409, "full"));
+            }
+            // The same rule as in `add`, except that the edited registration itself does not
+            // count: it leaves its old race in the same step.
+            if state.regs.iter().any(|r| r.num != num && r.jmbg == jmbg && r.race.day() == race.day()) {
+                return Err(Rejection(409, "day_taken"));
+            }
+            state.next_number(race)
+        };
+        let event = Event::Edited { old: num, new: new_num, race, shirt };
+        if self.commit(&mut state, &event).is_err() {
+            return Err(Rejection(500, "storage"));
+        }
+        // `apply` has just put it there under the new number.
+        match state.regs.iter().find(|r| r.num == new_num) {
+            Some(edited) => Ok(edited.clone()),
+            None => Err(Rejection(500, "storage")), // cannot happen, see `State::apply`
+        }
+    }
+
+    /// A logged-in user cancels one of their registrations, until 48 hours before the start.
+    /// The place is free for the next registration as soon as this returns. Another account's
+    /// registration answers exactly like a number that does not exist.
+    pub fn cancel_for_account(&self, account: &Account, num: u16) -> Result<(), Rejection> {
+        let now = date::now();
+        let mut state = self.state.write().unwrap();
+        let Some(reg) = state.owned(account, num) else {
+            return Err(Rejection(404, "no_registration"));
+        };
+        if !reg.race.is_open(now) {
+            return Err(Rejection(409, "cancel_closed"));
+        }
+        if self.commit(&mut state, &Event::Cancelled { num, at: now }).is_err() {
+            return Err(Rejection(500, "storage"));
+        }
+        Ok(())
     }
 }
 
@@ -393,13 +487,20 @@ impl State {
         Ok(())
     }
 
-    fn taken(&self, race: Race) -> usize {
-        self.regs.iter().filter(|r| r.race == race).count()
+    /// The places of one pool of a race that are taken: the VIP ones when `vip`, the regular
+    /// ones otherwise. The two pools never borrow from each other.
+    fn taken(&self, race: Race, vip: bool) -> usize {
+        self.regs.iter().filter(|r| r.race == race && r.vip == vip).count()
+    }
+
+    /// The registration with this start number, if the account owns it (`Account::owns`).
+    fn owned(&self, account: &Account, num: u16) -> Option<&Registration> {
+        self.regs.iter().find(|r| r.num == num && account.owns(r))
     }
 
     /// The first number from the counter on, inside the race's block, that no live
-    /// registration holds. It always ends: a race has fewer than 99 places, so at most
-    /// 98 numbers of the block can be in use.
+    /// registration holds. It always ends: a race has fewer than 99 places, regular and VIP
+    /// together, so at most 98 numbers of the block can be in use.
     fn next_number(&self, race: Race) -> u16 {
         let mut num = self.next[race.idx()];
         while self.regs.iter().any(|r| r.num == num) {
@@ -416,6 +517,23 @@ impl State {
             Event::Cancelled { num, .. } => self.regs.retain(|r| r.num != *num),
             // Nothing public changes; the account only becomes known to `login`.
             Event::AccountCreated(account) => self.accounts.push(account.clone()),
+            Event::Edited { old, new, race, shirt } => self.apply_edit(*old, *new, *race, *shirt),
+        }
+    }
+
+    /// The registration that had number `old` now has number `new`, race `race` and shirt
+    /// `shirt`; the place in its old race is free from this moment. When the number changed, the
+    /// new race's counter moves on as in `apply_add`, so a replay leaves it where it was. A record
+    /// whose registration does not exist changes nothing (`edit` never writes one).
+    fn apply_edit(&mut self, old: u16, new: u16, race: Race, shirt: Shirt) {
+        let Some(reg) = self.regs.iter_mut().find(|r| r.num == old) else {
+            return;
+        };
+        reg.num = new;
+        reg.race = race;
+        reg.shirt = shirt;
+        if new != old {
+            self.next[race.idx()] = after(race, new);
         }
     }
 
@@ -428,6 +546,12 @@ impl State {
 
     /// The public view: races and the start list (number, name, race). No JMBG, no e-mail.
     /// Returns the JSON and its ETag (quotes included).
+    ///
+    /// VIP places cost as few bytes as possible, because every visitor downloads this: one
+    /// `"vip":5` for all races (the number of VIP places per race), and a fourth element `1` only
+    /// in the list entries of VIP registrations (`[104,"Ana Petrović",0,1]`). A regular entry is
+    /// unchanged. `taken` counts regular places only, so it still compares with `capacity`; the
+    /// page counts a race's taken VIP places in the list.
     fn public_json(&self) -> (String, String) {
         let races: Vec<String> = Race::ALL
             .iter()
@@ -443,16 +567,20 @@ impl State {
                     h,
                     min,
                     r.capacity(),
-                    self.taken(*r)
+                    self.taken(*r, false)
                 )
             })
             .collect();
         let list: Vec<String> = self
             .regs
             .iter()
-            .map(|r| format!(r#"[{},"{}",{}]"#, r.num, json_escape(&r.full_name()), r.race.idx()))
+            .map(|r| {
+                let vip = if r.vip { ",1" } else { "" };
+                format!(r#"[{},"{}",{}{}]"#, r.num, json_escape(&r.full_name()), r.race.idx(), vip)
+            })
             .collect();
-        let mut json = format!(r#"{{"races":[{}],"list":[{}]"#, races.join(","), list.join(","));
+        let mut json =
+            format!(r#"{{"races":[{}],"vip":{},"list":[{}]"#, races.join(","), VIP_PLACES, list.join(","));
         // Only when the clock is shifted for testing (FAKE_NOW): the page adds it to its own clock.
         if date::shift() != 0 {
             json.push_str(&format!(r#","skew":{}"#, date::shift()));
@@ -542,12 +670,54 @@ mod tests {
             created: 0,
             token_hash: String::new(),
             pay_ref: String::new(),
+            vip: false,
         }
+    }
+
+    fn empty_state() -> State {
+        State { regs: Vec::new(), next: Race::ALL.map(Race::first_number), accounts: Vec::new() }
+    }
+
+    /// Regular and VIP places of a race are two counters that never mix, and the public state
+    /// marks only VIP entries, with a fourth element.
+    #[test]
+    fn pools_are_counted_separately() {
+        let mut state = empty_state();
+        for num in 101..=130 {
+            state.apply_add(reg(num, Race::Half)); // all 30 regular places of the half marathon
+        }
+        state.apply_add(Registration { vip: true, ..reg(131, Race::Half) });
+        state.apply_add(Registration { vip: true, ..reg(201, Race::Ten) });
+        assert_eq!(state.taken(Race::Half, false), Race::Half.capacity());
+        assert_eq!(state.taken(Race::Half, true), 1, "the full regular pool leaves the VIP pool alone");
+        assert_eq!((state.taken(Race::Ten, false), state.taken(Race::Ten, true)), (0, 1));
+        let json = state.public_json().0;
+        assert!(json.contains(r#""capacity":30,"taken":30}"#), "taken counts regular places only");
+        assert!(json.contains(r#"],"vip":5,"list":["#));
+        assert!(json.contains(r#"[130," ",0],[131," ",0,1],[201," ",1,1]"#), "{}", json);
+    }
+
+    /// An edit moves the registration and frees its old place; a shirt-only edit keeps the number
+    /// and leaves the counter alone; an edit of a number that does not exist changes nothing.
+    #[test]
+    fn edit_moves_the_registration() {
+        let mut state = empty_state();
+        state.apply_add(reg(101, Race::Half));
+        state.apply(&Event::Edited { old: 101, new: 101, race: Race::Half, shirt: Shirt::XL });
+        assert_eq!((state.regs[0].num, state.regs[0].shirt), (101, Shirt::XL));
+        assert_eq!(state.next, [102, 201, 301]);
+        state.apply(&Event::Edited { old: 101, new: 201, race: Race::Ten, shirt: Shirt::XL });
+        assert_eq!((state.regs[0].num, state.regs[0].race), (201, Race::Ten));
+        assert_eq!((state.taken(Race::Half, false), state.taken(Race::Ten, false)), (0, 1));
+        assert_eq!(state.next, [102, 202, 301], "the target race's counter moved on");
+        state.apply(&Event::Edited { old: 150, new: 301, race: Race::Full, shirt: Shirt::S });
+        assert_eq!(state.regs.len(), 1);
+        assert_eq!(state.regs[0].num, 201);
     }
 
     #[test]
     fn start_numbers_wrap_and_skip_live_ones() {
-        let mut state = State { regs: Vec::new(), next: Race::ALL.map(Race::first_number), accounts: Vec::new() };
+        let mut state = empty_state();
         state.next[Race::Half.idx()] = 199;
         assert_eq!(state.next_number(Race::Half), 199);
         state.apply_add(reg(199, Race::Half));
@@ -586,11 +756,13 @@ mod tests {
                 Event::Registered(named(102, Race::Half, "Bojan")),
                 Event::Registered(named(201, Race::Ten, "Vesna")),
                 Event::Cancelled { num: 102, at: 1_800_000_000 },
+                Event::Registered(Registration { vip: true, ..named(103, Race::Half, "Goran") }),
+                Event::Edited { old: 103, new: 202, race: Race::Ten, shirt: Shirt::XL },
             ] {
                 app.commit(&mut state, &event).unwrap();
             }
             let version = app.journal.lock().unwrap().seq();
-            assert_eq!(version, 4, "one version per accepted change");
+            assert_eq!(version, 6, "one version per accepted change");
             let snapshot = (version, state.public_json().0, state.next);
             drop(state);
             assert_eq!(published_version(&app), version, "the published set carries the new version");
@@ -604,6 +776,7 @@ mod tests {
         let state = app.state.read().unwrap();
         assert_eq!(state.public_json().0, json, "same list after the restart");
         assert!(json.contains("Ana") && json.contains("Vesna") && !json.contains("Bojan"));
+        assert!(json.contains(r#"[202,"Goran ",1,1]"#), "the VIP edit is replayed: {}", json);
         assert_eq!(state.next, next, "start numbers continue where they stopped");
         drop(state);
         let _ = fs::remove_dir_all(dir);
