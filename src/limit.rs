@@ -24,7 +24,11 @@
 //! Time is a parameter of every method of `Table`, `Bucket` and `Limits` (`now_ms`, milliseconds),
 //! so the unit tests run any number of seconds in an instant. Only `now_ms()` below reads the
 //! clock (`Instant`, which Linux answers in user space through the vDSO: no system call). Nothing
-//! here allocates, except the one table each loop makes at start-up (`reads_table`).
+//! here allocates, except the tables each loop makes at start-up (`reads_table`, `gate`).
+//!
+//! The same file holds the cap on open connections per client (`Gate`, docs/HTTP.md "Open
+//! connections per client"): not a bucket but a count, one up when a loop accepts a connection
+//! and one down when it closes it.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
@@ -309,6 +313,82 @@ impl Limits {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Open connections per client
+// ---------------------------------------------------------------------------------------------
+
+/// The most connections one client may hold open at once in one event loop. A browser opens at
+/// most 6 to one host, and this server answers one request per connection and closes, so a
+/// browser's connections live for milliseconds; 64 leaves room for ten browsers behind one address
+/// opening the page in the same instant, and many more behind a NAT whose requests come one after
+/// another. A client that only holds silent connections gets 64 of the 16,384 places.
+pub const PER_CLIENT: u32 = 64;
+/// Rows of the gate: 256 rows of 4 seats, 16 B a seat, 16 KB.
+pub const GATE_ROWS: usize = 256;
+
+/// One client that holds connections open: 8 + 4 bytes, padded to 16. A seat with `open == 0` is
+/// free, whatever its key still says.
+#[derive(Clone, Copy)]
+struct Seat {
+    key: u64,
+    open: u32,
+}
+
+/// The open connections of the clients of one event loop. Built like `Table` (rows of 4, a salted
+/// row function), but nothing needs forgetting: a seat is free again the moment its client's last
+/// connection closes. A client whose row is full of other clients that hold connections is
+/// admitted without being counted, so the gate fails open, like the buckets.
+pub struct Gate {
+    salt: u64,
+    seats: [Seat; GATE_ROWS * WAYS],
+}
+
+impl Gate {
+    pub const fn new() -> Gate {
+        Gate { salt: 0, seats: [Seat { key: 0, open: 0 }; GATE_ROWS * WAYS] }
+    }
+
+    pub fn set_salt(&mut self, salt: u64) {
+        self.salt = salt;
+    }
+
+    /// Index of the first seat of the key's row: the top 8 bits of the mixed key (2^8 = GATE_ROWS).
+    fn row(&self, key: u64) -> usize {
+        ((((key ^ self.salt).wrapping_mul(MIX)) >> 56) as usize) * WAYS
+    }
+
+    /// One more connection of `key`. None: refused, the client already holds PER_CLIENT. Else
+    /// the number to give back to `leave` when the connection closes: the seat's index plus one,
+    /// or 0 when the connection is not counted (its row is full).
+    pub fn enter(&mut self, key: u64) -> Option<u32> {
+        let first = self.row(key);
+        let mut free = None;
+        for i in first..first + WAYS {
+            let seat = &mut self.seats[i];
+            if seat.open > 0 && seat.key == key {
+                if seat.open >= PER_CLIENT {
+                    return None;
+                }
+                seat.open += 1;
+                return Some(i as u32 + 1);
+            }
+            if seat.open == 0 && free.is_none() {
+                free = Some(i);
+            }
+        }
+        let Some(i) = free else { return Some(0) };
+        self.seats[i] = Seat { key, open: 1 };
+        Some(i as u32 + 1)
+    }
+
+    /// A connection that `enter` admitted is closed. Never below zero.
+    pub fn leave(&mut self, seat: u32) {
+        if let Some(seat) = (seat as usize).checked_sub(1).and_then(|i| self.seats.get_mut(i)) {
+            seat.open = seat.open.saturating_sub(1);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // The process-wide limits
 // ---------------------------------------------------------------------------------------------
 
@@ -356,6 +436,17 @@ pub fn reads_table() -> Option<Box<Table>> {
     let mut table = Box::new(Table::new());
     table.set_salt(SALT.load(Ordering::Relaxed));
     Some(table)
+}
+
+/// The connection gate of one event loop, or None when the limits are off. Made once, when the
+/// loop starts, like `reads_table`: 16 KB of zeros on the heap.
+pub fn gate() -> Option<Box<Gate>> {
+    if !on() {
+        return None;
+    }
+    let mut gate = Box::new(Gate::new());
+    gate.set_salt(SALT.load(Ordering::Relaxed));
+    Some(gate)
 }
 
 /// A Write or a Login of `key`: one lock of `LIMITS`. A Read is always allowed here; the loop
@@ -680,6 +771,106 @@ mod tests {
         }
         let after = crate::alloc_count::snapshot();
         std::hint::black_box(passed);
+        assert_eq!(after.0 - before.0, 0);
+    }
+
+    // ---- Open connections per client --------------------------------------------------------
+
+    /// `n` distinct keys in the same row of the gate as `first`.
+    fn same_gate_row(g: &Gate, first: u64, n: usize) -> Vec<u64> {
+        let row = g.row(first);
+        let mut keys = vec![first];
+        let mut k = first;
+        while keys.len() < n {
+            k += 1;
+            if g.row(k) == row {
+                keys.push(k);
+            }
+        }
+        keys
+    }
+
+    #[test]
+    fn per_client_cap() {
+        let mut g = Box::new(Gate::new());
+        g.set_salt(7);
+        let seats: Vec<u32> = (0..PER_CLIENT).map(|_| g.enter(5).unwrap()).collect();
+        assert!(seats.iter().all(|&s| s != 0 && s == seats[0]), "{seats:?}");
+        assert_eq!(g.enter(5), None, "one connection over the cap was admitted");
+        // Another client is not affected.
+        assert!(g.enter(6).is_some());
+        // One closes, one more is admitted, and the cap holds again.
+        g.leave(seats[0]);
+        assert_eq!(g.enter(5), Some(seats[0]));
+        assert_eq!(g.enter(5), None);
+    }
+
+    #[test]
+    fn leave_frees_the_seat() {
+        let mut g = Box::new(Gate::new());
+        let k = same_gate_row(&g, 1, 5);
+        let seats: Vec<u32> = k[..4].iter().map(|&key| g.enter(key).unwrap()).collect();
+        // A fifth client in the full row is admitted, not counted.
+        assert_eq!(g.enter(k[4]), Some(0));
+        // When the first one's only connection closes, its seat goes to the next newcomer.
+        g.leave(seats[0]);
+        assert_eq!(g.enter(k[4]), Some(seats[0]));
+    }
+
+    #[test]
+    fn full_row_admits_uncounted() {
+        let mut g = Box::new(Gate::new());
+        let k = same_gate_row(&g, 1, 5);
+        for &key in &k[..4] {
+            assert!(g.enter(key).unwrap() != 0);
+        }
+        for _ in 0..PER_CLIENT * 2 {
+            assert_eq!(g.enter(k[4]), Some(0), "an uncounted client was refused");
+        }
+        // Leaving with 0 (not counted) changes nothing.
+        g.leave(0);
+        assert_eq!(g.enter(k[4]), Some(0));
+    }
+
+    #[test]
+    fn leave_never_underflows() {
+        let mut g = Box::new(Gate::new());
+        let seat = g.enter(9).unwrap();
+        g.leave(seat);
+        g.leave(seat);
+        g.leave(u32::MAX); // out of range: ignored
+        for _ in 0..PER_CLIENT {
+            assert_eq!(g.enter(9), Some(seat));
+        }
+        assert_eq!(g.enter(9), None);
+    }
+
+    /// A flood of distinct addresses that all hold a connection and never close it: every one is
+    /// admitted, the gate never grows, and at most its 1,024 seats are counted; the rest pass
+    /// uncounted. Memory is the 16 KB of the seats, by count, not by timing.
+    #[test]
+    fn a_flood_of_addresses_never_grows_the_gate() {
+        let mut g = Box::new(Gate::new());
+        g.set_salt(99);
+        let mut counted = 0;
+        for key in 1..=100_000u64 {
+            let seat = g.enter(key).expect("a new client was refused");
+            counted += (seat != 0) as u32;
+        }
+        assert_eq!(counted, (GATE_ROWS * WAYS) as u32);
+        assert_eq!(std::mem::size_of::<Seat>(), 16);
+        assert_eq!(std::mem::size_of::<Gate>(), 16_384 + 8);
+    }
+
+    #[test]
+    fn entering_and_leaving_allocates_nothing() {
+        let mut g = Box::new(Gate::new());
+        let before = crate::alloc_count::snapshot();
+        for i in 0..1_000u64 {
+            let seat = g.enter(i % 7 + 1).unwrap_or(0);
+            g.leave(seat);
+        }
+        let after = crate::alloc_count::snapshot();
         assert_eq!(after.0 - before.0, 0);
     }
 }
