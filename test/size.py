@@ -33,7 +33,7 @@ BROWSER = "gzip, deflate, br, zstd"
 # Rules: the measured value rounded up to the next multiple of 100. A pull request that lowers the
 # page lowers this number too; one that raises it says in its description how many bytes it added
 # and why.
-PLAIN_BUDGET = 46100
+PLAIN_BUDGET = 46800
 
 
 def fetch(port, path, accept=None):
@@ -82,7 +82,7 @@ def measure(binary, full):
     try:
         gz = fetch(srv.port, "/", BROWSER)
         plain = fetch(srv.port, "/")
-        state = fetch(srv.port, "/api/state", BROWSER)
+        state = fetch(srv.port, "/s", BROWSER)
     finally:
         srv.stop()
         shutil.rmtree(data, ignore_errors=True)
@@ -120,7 +120,7 @@ def main():
         gz, plain, state = measure(binary, full)
         worst = max(worst, row("GET /", "gzip", state_name, gz, gz_budget))
         row("GET /", "plain", state_name, plain, PLAIN_BUDGET)
-    state_total = row("GET /api/state", "", "full", state)
+    state_total = row("GET /s", "", "full", state)
     page = gzip.decompress(gz[1])
     # The page needs the state as a second request unless it carries the state inside (#71).
     requests = 1 if b'id="s0"' in page and b'id="s0"></' not in page else 2

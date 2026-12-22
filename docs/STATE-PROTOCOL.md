@@ -6,7 +6,7 @@ both are checked against the same test vectors, `test/state_vectors.txt`.
 
 `GET /s` answers the whole state in this format, and `GET /s/<N>` what changed since version N
 (below). `GET /api/state` (JSON) stays as it is, as the readable view and as the oracle the
-end-to-end test compares `/s` with; the page moves to `/s` in a later task (#39).
+end-to-end test compares `/s` with; the page no longer asks it (#39, "The page's decoder" below).
 
 ## In one sentence
 
@@ -263,4 +263,34 @@ changes that are not shorter than the full state (the answer is the full state).
 - "the Python decoder passes the shared vectors" in `test/e2e.py` decodes each message and
   compares the list, the races, the version and the skew; a `since` message is applied to the
   list as it was at version N.
-- The page's decoder (#39) will read the same file.
+- "the page's decoder passes the shared vectors (node)" in `test/e2e.py` runs `test/page_decoder.js`,
+  which evaluates `static/js/state.js` itself (not a copy) and applies every message with its
+  `apply`. Without `node` on the PATH it prints a skip line.
+
+## The page's decoder
+
+`static/js/state.js` keeps the copy: `ver` (the version, -1 before the first answer), `cfg` (one
+`[capacity, start, offset, vip]` per race), `skew`, `fin`, and `entries`, a `Map` from start number
+to `{num, r, v, n}`. A `Map` keeps the order in which keys were first set, and `set` on a key it
+holds keeps its place, so a `put` replaces in place or appends, a `remove` is `delete`, and the
+order is the server's list without any sorting. A full state is the same thing with RESET: clear,
+read the config line, put every runner.
+
+`apply(text)` returns `true` when the message reset the copy or touched a runner, `false` for
+"nothing new" (the empty body of a 204, or a header alone, such as the change of a new account), and
+`null` when the first character is not `1`. `ask()` runs at start (the element `s0` if it exists
+and has text, #71, otherwise `GET /s`) and every 15 s (`GET /s/<ver>`), and redraws only after
+`true`: the coins (`cap`, `vcap` from the config line, `taken` and `vtaken` counted from the codes),
+the list (rows kept in place, #106), the button and "my registrations". `null` writes `OSVEŽI
+STRANICU` in the info line and stops asking; a failed request (no connection, or a status that is
+not 2xx) writes `NEMA VEZE SA SERVEROM`. FINAL also stops the questions.
+
+Two details keep the copy right. An answer of changes fits only the version it was asked from:
+when two questions are under way (the timer and the visitor's own registration) and the other one
+has moved the copy meanwhile, the late answer is dropped instead of being applied twice over a
+newer list. And after the visitor's own action (register, cancel, log in or out) `ask(1)` asks with
+`cache: 'no-cache'`, because the browser may keep a 5 s old "nothing new" for the same URL
+(`Cache-Control: max-age=5`), and it redraws even when nothing public changed, to refetch the
+visitor's own registrations.
+
+`./scripts/dev.sh front sync` checks the page against a live server (docs/CLIENT_COST.md).

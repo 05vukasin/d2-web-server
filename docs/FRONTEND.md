@@ -70,7 +70,7 @@ starts or ends with white space.
 | `clock.js` | banner "one clock" | `BEAT`, `beats`, `t`, `timer`, `inView`, `calm`, `still`, `beat`, `sync` and its listeners |
 | `logo.js` | banner "logo" | `word`, `logo`, `lit`, `spark` and its beat function |
 | `races.js` | banner "races as coins" | `races`, `coin`, `free`, `closed`, `coins`, `tokens`, `info`, `sel`, `days`, `drawTop`, `burst`, the click handler on the coins |
-| `state.js` | banner "participants" | `people`, `lastState`, `skew`, `hasMine`, `load`, `post` |
+| `state.js` | banner "participants" | `people`, `ver`, `cfg`, `fin`, `entries`, `skew`, `hasMine`, `apply`, `ask`, `post` |
 | `text.js` | the comment that starts `/* "2027-04-17T09:00" ->` | `DAYS`, `when`, `ERR`, `errText`, `norm`, `esc` |
 | `list.js` | `const list=$('people'),q=$('q');` | `list`, `q`, `fresh`, `rows`, `none`, `show`, `X`, the cancel click handler |
 | `form.js` | banner "popup form" | `dlg`, `form`, `done`, `qrv`, `pick`, `sizes`, `err`, `race`, `size`, `go`, `submit`, `mineList`, `setGo`, `drawPick`, `frame`, `views`, `openForm` |
@@ -91,7 +91,7 @@ until #78 deleted it.
   therefore form ONE block with ONE lexical scope; nothing leaks to `window`.
 - Top-level statements run in include order. Function declarations are hoisted, so a function may
   be called from an earlier file. A top-level `const` or `let` from a later file may be used only
-  inside functions that run later (for example `load` in `state.js` uses `dlg` from `form.js`, and
+  inside functions that run later (for example `ask` in `state.js` uses `dlg` from `form.js`, and
   `show` uses `X`; both first run from `boot.js`).
 - `boot.js` is last and is the only place that starts things.
 
@@ -117,7 +117,7 @@ GET /           gzip   empty  headers  206  body  13486  total  13692   budget  
 GET /           plain  empty  headers  182  body  35456  total  35638   budget  35700  ok
 GET /           gzip   full   headers  206  body  13486  total  13692   budget  13706  ok
 GET /           plain  full   headers  182  body  35456  total  35638   budget  35700  ok
-GET /api/state         full   headers  158  body   2623  total   2781
+GET /s                 full   headers   81  body   1879  total   1960
 first visit, full state: 2 requests, 16473 bytes
 first flight (10 x 1448 = 14480): page fits with 788 to spare
 ```

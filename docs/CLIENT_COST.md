@@ -27,7 +27,20 @@ harness never runs two browsers at once and never runs next to a build. It is no
 ./scripts/dev.sh front cost [--check] [--json FILE]   one line per key and viewport (about 2 minutes)
 ./scripts/dev.sh front shots DIR                      65 deterministic screenshots
 ./scripts/dev.sh front diff DIR_A DIR_B [--max N]     differing pixels per file; status 1 above N (default 0)
+./scripts/dev.sh front sync                           the page's copy of the state against the server (about 1 minute)
 ```
+
+`sync` opens one page (390x844, owning registration 46 through its cookie) with `test/front_sync.js`
+injected instead of the probe, and changes the server while the page stays open: a guest
+registration, a new account (a change with nothing public), a VIP registration, an edit to another
+race, the page's own cancel (two presses on its list button), 35 registrations while the page does
+not ask (more than the 32 changes `/s/<N>` can answer as a list, so the page gets the full state), a
+restart of the server, and a registration after it. After each step the page asks (its own 15 s
+function, called at once) and reports its rows (number, name, VIP mark), the info line and the
+coins' labels; the proxy compares them with `GET /api/state` and prints one line per step with the
+`/s` answers the page received. The steps wait 5.5 s, longer than the 5 s a browser may keep an
+answer (`Cache-Control: max-age=5`), except the page's own cancel, which must get past the cache by
+itself. The run also fails if the page asked `/api/state` at all.
 
 `cost` loads the page at 320x568, 390x844 and 1280x800, three times each, plus once at 390x844
 with `?own=1`. Every key that does not end in `_ms` must be identical in the three loads, or the
@@ -349,3 +362,21 @@ Two rhythms change, both because a 125 ms beat cannot hit the old values:
 `front shots` before and after, `front diff`: 0 differing pixels in 55 of 65 files; the other ten
 are the files named in the section on #103 that differ between two runs of the same code (the 8
 `qr` scenes, `1280x800-dialog-light`, `844x390-error-light`, all inside the popup).
+
+### #39: the page reads the line format
+
+`static/js/state.js` keeps a copy of the state (`ver`, `cfg`, `entries`) and asks `GET /s` once and
+then `GET /s/<ver>` instead of `GET /api/state` (docs/STATE-PROTOCOL.md, "The page's decoder").
+Measured with `./scripts/dev.sh front cost` on top of feea10d, before and after, the same at all
+three sizes; every other key that does not end in `_ms` is unchanged, `inner_load` included, so the
+page draws exactly the same DOM:
+
+| Key | before | after |
+|---|---:|---:|
+| `page_bytes` | 45829 | 46564 |
+| `page_bytes_gz` | 16923 | 17283 |
+| `script_bytes` | 30525 | 31260 |
+| `script_bytes_gz` | 12390 | 12752 |
+
+`front sync` passes every step (a guest, an account, a VIP place, an edit to another race, the
+page's own cancel, 35 changes while the page did not ask, a restart, a registration after it).

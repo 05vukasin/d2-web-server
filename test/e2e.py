@@ -341,6 +341,8 @@ def run(srv):
           not any(line.startswith((b"/*", b"//", b"<!--")) for line in page_lines),
           [line for line in page_lines if line.startswith((b"/*", b"//", b"<!--"))][:3])
     check("the page has no empty line", b"" not in page_lines)
+    # The page reads the public state in the line format (#39): GET /s, then GET /s/<version>.
+    check("the page does not request /api/state", b"/api/state" not in body and b"'/s/'" in body)
     check("the page has an ETag", "etag" in h, h)
     status, _, _ = srv.request("GET", "/", headers={"If-None-Match": h.get("etag", "")})
     check("GET / with its ETag answers 304", status == 304, status)
@@ -459,6 +461,12 @@ def run(srv):
           raw_answer(srv.port, "/s/4294967296") == raw_answer(srv.port, "/s"), raw_answer(srv.port, "/s/4294967296"))
     ok, detail = vectors_pass()
     check("the Python decoder passes the shared vectors", ok, detail)
+    # The page's own decoder (static/js/state.js, the module file itself) over the same vectors.
+    if shutil.which("node"):
+        r = subprocess.run(["node", str(ROOT / "test" / "page_decoder.js")], capture_output=True, text=True)
+        check("the page's decoder passes the shared vectors (node)", r.returncode == 0, r.stdout + r.stderr)
+    else:
+        print("  skip the page's decoder passes the shared vectors (node is not installed)")
 
     print("registration rules")
     status, _, d = srv.json("POST", "/api/register", {**ANA, "race": "21", "shirt": "M", "jmbg": "0101990715558"})

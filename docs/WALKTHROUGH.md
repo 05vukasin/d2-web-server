@@ -97,7 +97,8 @@ the server sends the first `FIN`. One request, one connection.
 
 **Back in the page.** The handler shows the start number, whether the fee is paid, and the link
 POTVRDA .TXT, a `data:` URL holding the receipt text, so saving it needs no second request. Then
-`load` asks `GET /api/state`, which now has a new `ETag`, and redraws the coins and the list.
+`ask` asks `GET /s/<version>`, which now answers with the one new line, applies it and redraws the
+coins and the list.
 
 ## 3. Why one request per connection
 
@@ -216,8 +217,8 @@ the citizens database, the fee and the status always come from the server, and e
 code that `static/js/text.js` (`ERR`) turns into Serbian text. Its own checks (JMBG digit, e-mail
 shape, a race with no free place drawn as unusable) only save a round trip. It cannot read the
 session cookie; it keeps only the username in `localStorage` as a hint to ask `GET /api/account/me`.
-`load` asks for `/api/state` every 15 s; thanks to the `ETag`, an unchanged state is a `304` with
-no body.
+`ask` asks `GET /s/<version>` every 15 s; an unchanged state is a `204` with no body
+(docs/STATE-PROTOCOL.md).
 
 ## 12. The console client
 

@@ -37,6 +37,6 @@ form.addEventListener('submit',async e=>{
     <p class="small">${acct?'Prijava je sačuvana na tvom nalogu. Pronađi je pod MOJE PRIJAVE.':'Ovaj uređaj pamti prijavu: možeš je otkazati iz liste do 48 h pre starta. Kod za otkazivanje sa drugog uređaja je u potvrdi. QR za kasu je na dugmetu MOJ QR.'}</p>`;
   views('done');burst(dlg,r.c);
   form.reset();setSize('');
-  sel=race;q.value='';await load();frame();
+  sel=race;q.value='';await ask(1);frame();
 });
 
