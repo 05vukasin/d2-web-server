@@ -17,6 +17,8 @@ function sync(){
   if(run&&!timer)timer=setInterval(beat,BEAT);
   if(!run&&timer){clearInterval(timer);timer=0}
   root.classList.toggle('paused',!run);
+  /* The same moments decide when the page asks for the state (state.js): one visibility signal. */
+  wake();
 }
 document.addEventListener('visibilitychange',sync);
 calm.addEventListener('change',sync);

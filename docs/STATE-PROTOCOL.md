@@ -279,7 +279,7 @@ read the config line, put every runner.
 `apply(text)` returns `true` when the message reset the copy or touched a runner, `false` for
 "nothing new" (the empty body of a 204, or a header alone, such as the change of a new account), and
 `null` when the first character is not `1`. `ask()` runs at start (the element `s0` if it exists
-and has text, #71, otherwise `GET /s`) and every 15 s (`GET /s/<ver>`), and redraws only after
+and has text, #71, otherwise `GET /s`) and then when the schedule below says so (`GET /s/<ver>`), and redraws only after
 `true`: the coins (`cap`, `vcap` from the config line, `taken` and `vtaken` counted from the codes),
 the list (rows kept in place, #106), the button and "my registrations". `null` writes `OSVEŽI
 STRANICU` in the info line and stops asking; a failed request (no connection, or a status that is
@@ -294,3 +294,124 @@ newer list. And after the visitor's own action (register, cancel, log in or out)
 visitor's own registrations.
 
 `./scripts/dev.sh front sync` checks the page against a live server (docs/CLIENT_COST.md).
+
+## When the page asks
+
+Almost every answer is "nothing new", so the cheapest question is the one not sent. Until #40 a
+visible tab asked every 15 s for as long as it was open: 240 questions an hour, whether anybody
+looked or not. Now the page asks often while something happens or somebody is there, less and
+less often while nothing happens, and never from a hidden tab. The code is the end of
+`static/js/state.js` (`later`, `plan`, `wake`, `here`), the end of `ask`, one line in `sync`
+(`static/js/clock.js`) and one line in `static/js/boot.js`.
+
+### Three constants and three variables
+
+| Name | Value | Meaning |
+|---|---|---|
+| `BASE` | 15 s | the wait after an answer that changed something: the 15 s the page always waited before, so a change is seen as quickly as before and a tab in use asks no more often than before |
+| `CAP` | 300 s | the longest wait |
+| `FRESH` | 5 s | a question younger than this is fresh enough: the visitor who comes back is not asked for a new one. 5 s is also how long any cache may keep an answer (`Cache-Control: max-age=5`), so asking more often could not see more. |
+| `wait` | `BASE` at first | the current wait, before the jitter |
+| `poll`, `due` | | the one pending timer (0: none), and when it fires |
+| `asked` | | when the last question was sent |
+
+Every timer is planned as `wait * (0.5 + Math.random())`, 0.5 to 1.5 times the wait. Pages that
+were loaded in the same second (after a link was shared, or after the server restarted) therefore
+drift apart instead of asking together for ever. `fin` (FINAL, or a format the page does not know)
+ends everything.
+
+### The state machine
+
+The page is always in one of three states: **waiting** (visible, a timer is pending), **hidden**
+(no timer) or **finished** (`fin`: no timer, no question, ever). There is one function that sets
+the timer, `later(ms)`: it clears the old timer first, so there is never more than one, and it
+sets no timer when the tab is hidden or `fin` is set.
+
+| Event | What the page does |
+|---|---|
+| the page loads | asks `GET /s`; the answer plans the first question 7.5 to 22.5 s later |
+| a question is sent (`ask`) | `asked = now`, and the next question is planned at once with `CAP` (`later(CAP)`); the answer replaces that plan. A request that never returns (a dead connection) therefore cannot stop the page: after at most `CAP` it asks again. |
+| an answer that touched a runner, or the reset of a full state | `wait = BASE`, plan |
+| "nothing new": a 204, or a message with the header alone (such as a new account) | `wait = min(2 * wait, CAP)`, plan |
+| an error (no connection, a status that is not 2xx) | the same as "nothing new": the wait doubles, so a server in trouble is asked less, not more |
+| after any answer, no open race has a free regular place | `wait = CAP`: a full or closed race changes only by a cancellation, rarely |
+| the visitor's own action (register, cancel, log in, log out): `ask(1)` | asks at once past the browser's cache (`cache: 'no-cache'`); its answer counts as a change: `wait = BASE` |
+| the tab becomes hidden | the timer is cleared; nothing is asked |
+| the visitor is back (`wake`): the tab becomes visible, the popup opens or closes, the first screen comes into view or leaves it (these three through `sync`, the same signal that starts and stops the 8 Hz clock), `online`, `pageshow` (also back from the back-forward cache) | `wait = BASE`; if the last question is older than `FRESH`, ask now (and its answer plans), otherwise plan from `BASE` |
+| somebody is here (`here`): a touch or a key (`pointerdown`, `keydown`) | never a question. `wait = BASE`, and if the pending timer fires later than a new jittered `BASE` (7.5 to 22.5 s), it is brought forward to that; otherwise it stays. Typing a name is ten keys and not one question. |
+| an unknown format or FINAL | `fin`: the timer is cleared, and `ask` returns at once from then on |
+
+Why the page cannot stop asking by mistake: while the tab is visible and `fin` is not set, every
+path ends in `later` with a delay, so exactly one timer is pending. `ask` plans `CAP` before it
+sends; every answer, change or not, error or not, calls `plan`; `wake` either asks or plans. The
+only paths that leave no timer are a hidden tab, which every return to the tab wakes, and `fin`,
+which is meant to be final. `here` cannot break this: it changes the timer only when one is
+pending, and then only through `later`. Nor can a stream of touches postpone the questions for
+ever: a touch only ever brings the timer forward, never pushes it back, so the pending question
+fires at the latest when it would have fired without the touches.
+
+### The schedule, measured
+
+With no change, the waits are 15, 30, 60, 120, 240, 300, 300 ... s, each 0.5 to 1.5 times that.
+On average the questions come at 15, 45, 105, 225, 465, 765 ... s after loading: 15 in the first
+hour, then 12 an hour; a two-minute visit asks 3 times (8 before). `./scripts/dev.sh front cost`
+counts them in the page itself, on a simulated clock with the jitter fixed at 1.0
+(`test/front_sync.js`, docs/CLIENT_COST.md):
+
+| A tab, for one hour | before (every 15 s) | after |
+|---|---:|---:|
+| left alone, visible (from loading) | 240 | 15 |
+| hidden | 0 questions, 240 timer wake-ups | 0 questions, 0 wake-ups |
+| touched every 2 s (somebody using it all the time) | 240 | 226 |
+
+No kind of visitor costs more than before. A tab in use keeps its timer within one `BASE` (on
+average every 15 s and a little more, because after an answer with nothing new the wait is twice
+`BASE` until the next touch brings it forward), so a change reaches it as quickly as before. A tab
+that is forgotten but visible, which is most of the open tabs at any moment, asks 12 times an
+hour instead of 240; it may then be up to 300 s behind until it is touched, and coming back to it
+(the tab, the popup, the first screen) asks at once.
+
+`./scripts/dev.sh front sync` checks every row of the table above in a live page (part B of the
+run): the first question 7.5 to 22.5 s after loading without a Referer, eight waits in a row that
+double up to `CAP` with the jitter inside 0.5 to 1.5, `BASE` after a change, a doubled wait after a
+header alone, nothing for an hour while hidden, one question at once on becoming visible, on
+`online` and on `pageshow`, no question from twenty touches and keys but the far timer brought
+forward to `BASE`, never pushed back by more touches, and still no question from a touch after
+`FRESH`, the popup, `no-cache` and `BASE` after logging in and logging out, `CAP` when no race is open, and
+after FINAL not one question or timer in an hour of touches, returns and events. Part A ends with
+a message in an unknown format: the page shows `OSVEŽI STRANICU` and asks nothing more.
+
+### One question on the wire
+
+The question is `fetch('/s/<ver>', {referrer: ''})`: no custom header, the default cache mode, and
+not `credentials: 'omit'`. Browsers keep requests without credentials in a separate pool of
+connections, so behind a CDN that would cost a second TLS connection; and nothing would be saved,
+because the cookies have `Path=/api/mine` and `Path=/api/account` and are never sent with `/s`.
+
+Measured by `./scripts/dev.sh front cost`: the request as headless Chromium sent it to the
+harness's proxy (HTTP/1.1, `Host: 127.0.0.1` with a five-digit port, 15 characters), sent again to
+the server over a raw socket to weigh the answer:
+
+| | before | after |
+|---|---:|---:|
+| request (request line and 13, then 12, headers) | 491 B | 457 B |
+| answer, nothing new (`204`) | 60 B | 60 B |
+| one question in all | 551 B | 517 B |
+| a tab left alone, first hour | 240 x 551 = 132,240 B | 15 x 517 = 7,755 B |
+
+What the page can and cannot remove from the request:
+
+| Header | Sent | Why |
+|---|---|---|
+| `Referer` | no longer (-34 B here) | the one header a page can drop: `referrer: ''`. The server never reads it. |
+| `Cookie` | no | the session cookies have `Path=/api/mine` and `Path=/api/account` |
+| `If-None-Match` | no | `/s` answers carry no `ETag`; the version in the URL is the validator |
+| `Origin` | no | a same-origin `GET` does not send it |
+| `Host`, `Connection` | yes | HTTP/1.1 requires `Host`; both are set by the browser, not the page |
+| `User-Agent`, `Accept-Encoding` | yes | forbidden to scripts: the browser always sends them |
+| `sec-ch-ua`, `sec-ch-ua-mobile`, `sec-ch-ua-platform`, `Sec-Fetch-Site`, `Sec-Fetch-Mode`, `Sec-Fetch-Dest` | yes | every `Sec-` header is the browser's own; sent to secure origins (HTTPS, or localhost as here) |
+| `Accept`, `Accept-Language` | yes | a script may replace them but not remove them, and a replacement is a custom header that saves 3 bytes at most |
+
+The path is already as short as it can be (`/s/` and the version). Over HTTP/2 or HTTP/3 behind a
+CDN the headers are compressed against the previous request of the connection, so a repeated
+question costs far less than these 457 B; the table is the honest upper bound of HTTP/1.1.

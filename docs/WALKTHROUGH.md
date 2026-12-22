@@ -103,7 +103,7 @@ coins and the list.
 ## 3. Why one request per connection
 
 The comment on `Worker::serve` gives the reason: the page loads once and afterwards asks "anything
-new?" every 15 s. A kept-alive connection would hold a worker doing nothing between two questions;
+new?" every 15 s to 5 minutes. A kept-alive connection would hold a worker doing nothing between two questions;
 with 16 workers, 16 idle visitors would block everyone else. Closing after each answer keeps every
 worker free for the next client. The price is a TCP handshake and close per request (about ten
 packets around a 60-byte "nothing new" answer, 74 bytes when [CAPTURE.md](CAPTURE.md) was recorded). The server says so in
@@ -217,8 +217,8 @@ the citizens database, the fee and the status always come from the server, and e
 code that `static/js/text.js` (`ERR`) turns into Serbian text. Its own checks (JMBG digit, e-mail
 shape, a race with no free place drawn as unusable) only save a round trip. It cannot read the
 session cookie; it keeps only the username in `localStorage` as a hint to ask `GET /api/account/me`.
-`ask` asks `GET /s/<version>` every 15 s; an unchanged state is a `204` with no body
-(docs/STATE-PROTOCOL.md).
+`ask` asks `GET /s/<version>`, less often the longer nothing changes, never from a hidden tab
+(`plan` and `wake`); an unchanged state is a `204` with no body (docs/STATE-PROTOCOL.md).
 
 ## 12. The console client
 

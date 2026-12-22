@@ -335,7 +335,7 @@ deploy/vm.sh ssh systemctl show d2 -p NRestarts -p ExecMainStatus   # restarts, 
   requests in progress, exit), even the "no answer" case disappears; `TimeoutStopSec=10` already
   leaves room for it.
 - Requests that arrive during the restart are refused by the kernel (connection refused) for the
-  measured gap. Polling visitors simply ask again 15 seconds later.
+  measured gap. Polling visitors simply ask again later (an error doubles the wait, like an answer with nothing new).
 - **Two servers must never run on the same data folder**: each would keep its own copy of the state
   in memory and both would hand out the same last place. That is why the update is "stop, then
   start" and not "start the new one next to the old one", and why zero-downtime tricks are rejected
