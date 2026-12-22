@@ -4,7 +4,10 @@
 //! removes"): comment lines are dropped, every remaining line is trimmed, empty lines are dropped.
 //! The rule never looks inside a line, so it cannot change what a string, a regular expression,
 //! a template literal or a CSS value means; it only decides which whole lines are sent.
-use std::{env, fs, path::Path};
+//!
+//! Then it compresses the page once with the system `gzip` tool (`page.html.gz`), so the server
+//! can send the smaller variant to every browser that accepts it without spending CPU per request.
+use std::{env, fs, path::Path, process::Command};
 
 /// Which comment syntax a file uses.
 #[derive(Clone, Copy, PartialEq)]
@@ -17,6 +20,7 @@ enum Kind {
 fn main() {
     println!("cargo:rerun-if-changed=static");
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=PAGE_GZIP");
     let skeleton = fs::read_to_string("static/index.html").expect("static/index.html");
     let mut page = String::new();
     // The skeleton is walked line by line, because include lines must be recognised before the
@@ -47,7 +51,35 @@ fn main() {
         panic!("static/index.html: a comment is opened and never closed");
     }
     let out = env::var("OUT_DIR").expect("cargo sets OUT_DIR");
-    fs::write(Path::new(&out).join("page.html"), page).expect("write page.html");
+    let page_path = Path::new(&out).join("page.html");
+    fs::write(&page_path, page).expect("write page.html");
+
+    // An empty page.html.gz means "no compressed variant": the server then serves only the plain
+    // page. That way the build never fails just because gzip is missing.
+    let gz = compress(&page_path).unwrap_or_else(|| {
+        println!("cargo:warning=gzip not found: the page will be served uncompressed");
+        Vec::new()
+    });
+    fs::write(Path::new(&out).join("page.html.gz"), gz).expect("write page.html.gz");
+}
+
+/// `gzip -9 -n -c <file>`, or `None` when it is switched off (`PAGE_GZIP=off`), missing or failed.
+///
+/// The file is passed as an argument rather than piped to standard input, so nothing can block on
+/// a full pipe. `-n` leaves the file name and time stamp out of the header, which keeps the build
+/// reproducible. The output is accepted only if it starts with the gzip magic bytes `1f 8b`, the
+/// method byte `08` (deflate) and a zero flags byte (no name, comment or extra field).
+fn compress(file: &Path) -> Option<Vec<u8>> {
+    if env::var("PAGE_GZIP").as_deref() == Ok("off") {
+        return None;
+    }
+    let output = Command::new("gzip").args(["-9", "-n", "-c"]).arg(file).output().ok()?;
+    let bytes = output.stdout;
+    if output.status.success() && bytes.len() > 18 && bytes[..4] == [0x1f, 0x8b, 0x08, 0x00] {
+        Some(bytes)
+    } else {
+        None
+    }
 }
 
 /// `<!--include css/base.css-->` -> `css/base.css`

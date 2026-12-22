@@ -167,14 +167,13 @@ impl Entry {
         self
     }
 
-    // No compressed variant is published yet (page-delivery adds them); until then only the
-    // tests call these two.
-    #[allow(dead_code)]
     pub fn with_gzip(mut self, wire: Wire) -> Entry {
         self.gzip = Some(wire);
         self
     }
 
+    // No brotli variant is published (browsers offer it only over HTTPS, #69); only the tests
+    // call this.
     #[allow(dead_code)]
     pub fn with_brotli(mut self, wire: Wire) -> Entry {
         self.brotli = Some(wire);

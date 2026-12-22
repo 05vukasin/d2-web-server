@@ -9,6 +9,7 @@ Every check prints one line. The exit code is 0 only if all of them pass.
 It needs nothing but the Python standard library (zbarimg, if installed, adds one more check).
 """
 import calendar
+import gzip
 import http.client
 import json
 import resource
@@ -175,6 +176,31 @@ def run(srv):
     check("the page has an ETag", "etag" in h, h)
     status, _, _ = srv.request("GET", "/", headers={"If-None-Match": h.get("etag", "")})
     check("GET / with its ETag answers 304", status == 304, status)
+    # http.client sends `Accept-Encoding: identity`, so everything above got the plain page.
+    plain, plain_headers = body, h
+    check("plain request gets no Content-Encoding", "content-encoding" not in plain_headers, plain_headers)
+    status, gz_headers, gz_body = srv.request("GET", "/", headers={"Accept-Encoding": "gzip, deflate, br, zstd"})
+    check("gzip page: Content-Encoding is gzip", status == 200 and gz_headers.get("content-encoding") == "gzip",
+          (status, gz_headers))
+    try:
+        decoded = gzip.decompress(gz_body)  # also checks the CRC-32 and the length
+    except (OSError, EOFError) as e:
+        decoded = e
+    check("gzip page decodes to the plain page", decoded == plain, len(gz_body))
+    check("both variants carry Vary and the same ETag",
+          plain_headers.get("vary") == gz_headers.get("vary") == "Accept-Encoding"
+          and plain_headers.get("etag") == gz_headers.get("etag")
+          and plain_headers.get("etag", "").startswith('W/"'),
+          (plain_headers, gz_headers))
+    status, h304, body304 = srv.request("GET", "/", headers={"If-None-Match": plain_headers.get("etag", ""),
+                                                            "Accept-Encoding": "gzip"})
+    check("304 carries Vary, ETag and Cache-Control",
+          status == 304 and body304 == b"" and h304.get("vary") == "Accept-Encoding"
+          and h304.get("etag") == plain_headers.get("etag")
+          and h304.get("cache-control") == "max-age=0, s-maxage=1",
+          (status, h304))
+    status, _, _ = srv.request("GET", "/", headers={"If-None-Match": plain_headers.get("etag", "").removeprefix("W/")})
+    check("If-None-Match without W/ still answers 304", status == 304, status)
     check("the page draws the QR code itself and loads no second script",
           b"qr.js" not in body and b"createElement('script')" not in body)
     status, h, body = srv.request("GET", "/qr.js")
