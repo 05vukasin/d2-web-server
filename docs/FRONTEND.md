@@ -117,10 +117,10 @@ bytes count exactly as a client receives them. It also checks that the gzip body
 plain body. Output today:
 
 ```
-binary                                                       708568
-GET /           gzip   empty  headers  197  body  17808  total  18005   budget  19897  ok
+binary                                                       712016
+GET /           gzip   empty  headers  197  body  17776  total  17973   budget  18997  ok
 GET /           plain  empty  headers  174  body  47849  total  48023   budget  49900  ok
-GET /           gzip   full   headers  197  body  19623  total  19820   budget  19897  ok
+GET /           gzip   full   headers  197  body  18705  total  18902   budget  18997  ok
 GET /           plain  full   headers  174  body  49664  total  49838   budget  49900  ok
 GET /s                 full   headers   81  body   1879  total   1960
 first visit, full state: 1 requests, 19820 bytes

@@ -138,7 +138,7 @@ python3 test/fill.py empty    # cancel what the script registered
 | `src/errors.rs` | the fixed error answers (400, 403, 404, 405 with `Allow`, 413, 431, 500, 501, 505): no body, built once, only copied |
 | `src/wire.rs`, `docs/STATE-PROTOCOL.md`, `test/state_vectors.txt` | the state line format served at `GET /s`: encoder, its one description, shared test vectors |
 | `src/router.rs` | routes and the JSON API |
-| `src/assets.rs`, `src/assets/gzip.rs`, [docs/PAGE.md](docs/PAGE.md) | the front end, compiled into the binary; the page with the current state inside it, its gzip variant assembled per change from a stored block and the tail compressed at build time |
+| `src/assets.rs`, `src/assets/gzip.rs`, `src/assets/deflate.rs`, [docs/PAGE.md](docs/PAGE.md) | the front end, compiled into the binary; the page with the current state inside it, its gzip variant assembled per change from a stored block and the tail compressed at build time |
 | `src/store.rs` | in-memory state, journal, the rules that need a lock |
 | `src/accounts.rs`, `src/sessions.rs`, `src/account_api.rs` | user accounts and password hashing, log-in sessions in memory, the `/api/account/` endpoints |
 | `src/citizens.rs` | citizens database: small CSV plus a 3-bytes-per-person binary file |

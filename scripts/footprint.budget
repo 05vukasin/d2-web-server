@@ -8,8 +8,8 @@
 # Another machine (another C library) can name its own file in FOOTPRINT_BUDGET.
 #
 # key           limit     measured                 rule
-exe.file        720896  # measured 706336 B        x 1.02, rounded up to a multiple of 4096; grew with the event loop of #28, the helper threads of #29 and the loops of #31, shrank by 33960 B with the thread pool removed in #32
-exe.loaded      720896  # measured 702962 B        x 1.02, rounded up to a multiple of 4096; follows exe.file
-map.exe         728     # measured 612 kB          how much of the executable is resident; at most the whole file, so it follows the limit of exe.file (704 kB) + 24 kB
+exe.file        729088  # measured 712016 B        x 1.02, rounded up to a multiple of 4096; the event loops with their helpers, shutdown and the page splice, after the thread pool was removed (#32, -33960 B) and the state encoder added (#72, +5664 B)
+exe.loaded      724992  # measured 708630 B        x 1.02, rounded up to a multiple of 4096; follows exe.file
+map.exe         736     # measured 600 to 700 kB   how much of the executable is resident; at most the whole file, so it follows the limit of exe.file (712 kB) + 24 kB
 proc.rss_anon   452     # measured 360 kB          x 1.25, rounded up to a multiple of 4 kB; one loop thread and two helpers; raised by #71: every published set of prepared responses now holds its own page with the state inside
 proc.threads    3       # measured 3               exactly, with LOOPS=1: the event loop and its two helpers of #29; LOOPS + 2 in general

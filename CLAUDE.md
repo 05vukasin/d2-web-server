@@ -36,7 +36,7 @@ and bandwidth as possible, and to prove every claim with a measurement.
   networking should be able to follow a file from top to bottom.
 - Prefer a few plain lines to an abstraction. No macros, no generics beyond what `std` forces.
 - `unwrap()` only where failure is impossible, with a comment saying why. A bad client must never
-  take a worker or the server down.
+  take a loop or the server down.
 - Every user-visible behaviour is covered by a check in `test/e2e.py`; pure logic has unit tests
   next to the code.
 - Keep the front end one HTML document with no framework and no web fonts. Its source lives in
