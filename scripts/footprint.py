@@ -174,7 +174,11 @@ def process_numbers(pid, bucket):
     anon = rollup["Anonymous"]
     total = sum(maps.values())
     if total != rss:
-        sys.exit(f"the resident map.* lines add up to {total} kB, but Rss is {rss} kB")
+        # smaps and smaps_rollup are two reads a moment apart, and a running server touches
+        # pages in between. Report the per-mapping walk, which is what the lines below show.
+        print(f"note: smaps_rollup said {rss} kB, the per-mapping walk {total} kB; using the walk",
+              file=sys.stderr)
+        rss = total
     return {
         "proc.threads": (status["Threads"], ""),
         "proc.vm_size": (status["VmSize"], "kB"),
