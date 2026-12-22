@@ -108,5 +108,5 @@ case "${1:-}" in
       *) echo "usage: ./scripts/dev.sh footprint [report|symbols|matrix]"; exit 1 ;;
     esac
     ;;
-  *) sed -n '2,22p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 1 ;;
+  *) sed -n '2,23p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac
