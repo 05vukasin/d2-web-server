@@ -121,7 +121,7 @@ Every header the server sends, and why:
 | `Content-Encoding` | required on the gzip page | RFC 9110 section 8.4. |
 | `Set-Cookie`, `Content-Disposition` | required for the feature | Registration and session cookies; the receipt download. |
 | `Allow` | required on 405 | RFC 9110 section 15.5.6: `GET, HEAD` for `/`, `/api/state`, `/s`, `/api/mine`, `/api/account/me`; `POST` for the forms. |
-| `Date` | not sent | Decided separately in #100. |
+| `Date` | not sent | The owner's decision (#100): it would add 37 B to every response, and nothing here needs it: the page takes the time from the state's own fields and caches use `max-age`. RFC 9110 says an origin server with a clock should send it, so this is a known deviation. |
 | `Server` | not sent | Says nothing a client needs. |
 
 ### Sizes (measured with the server of #99)
