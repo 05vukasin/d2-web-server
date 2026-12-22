@@ -231,13 +231,19 @@ impl App {
 
     /// The person behind a JMBG, if the typed name is theirs: (first name, last name) as the
     /// citizens database spells them. Case and extra spaces in the typed name do not matter.
+    ///
+    /// Both ways to fail, a JMBG nobody in the database has and a name that is not the JMBG's,
+    /// give the same `403 not_verified`. Two codes would tell anyone who tries a JMBG with any
+    /// name whether that JMBG belongs to a real person; one code says only "these three do not
+    /// go together", which is all an honest visitor needs to fix a typing mistake.
     fn check_citizen(&self, jmbg: &str, typed: &str) -> Result<(String, String), Rejection> {
+        const NOT_VERIFIED: Rejection = Rejection(403, "not_verified");
         let Some((first, last)) = self.citizens.lookup(jmbg) else {
-            return Err(Rejection(403, "unknown_citizen"));
+            return Err(NOT_VERIFIED);
         };
         let typed = typed.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
         if typed != format!("{} {}", first, last).to_lowercase() {
-            return Err(Rejection(403, "name_mismatch"));
+            return Err(NOT_VERIFIED);
         }
         Ok((first, last))
     }

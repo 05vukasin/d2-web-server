@@ -15,6 +15,9 @@ use crate::{account_api, date, errors, jmbg, limit, qr, receipt};
 /// `http::answer_prepared`, and any other well-formed `/s/<N>` by `state_since`; a HEAD arrives
 /// here as a GET (`http::answer_dynamic`).
 pub fn route(req: &Request, app: &App) -> Reply {
+    if cross_site(req) {
+        return Reply::Fixed(errors::cross_site());
+    }
     match (req.method, req.path) {
         // Everything about user accounts lives in its own module.
         (_, path) if path.starts_with("/api/account/") => account_api::route(req, app, path),
@@ -29,6 +32,27 @@ pub fn route(req: &Request, app: &App) -> Reply {
         (_, "/api/register" | "/api/lookup" | "/api/mine/cancel") => Reply::Fixed(errors::post_only()),
         _ => Reply::Fixed(errors::not_found()),
     }
+}
+
+/// Whether a POST comes from another site, by the browser's own word: its `Sec-Fetch-Site` is
+/// present and is not `same-origin`. A page elsewhere can make a visitor's browser send a form to
+/// `/api/register` or `/api/lookup` without asking first (a form body needs no preflight); it
+/// cannot read the answer, but the request leaves from the visitor's address, so a busy foreign
+/// page could spread guesses over thousands of addresses and the limits per address would not
+/// see them. The browser writes this header itself and no script can set or change it.
+///
+/// What is refused: every POST marked `cross-site` or `same-site` (another host under the same
+/// registrable domain is still somebody else), and `none` (a request the visitor started
+/// outside any page, which for a POST never happens in normal use). What passes: `same-origin`,
+/// which our own page sends, and a request without the header at all: `curl`, scripts and
+/// browsers older than Chrome 76 (2019), Firefox 90 (2021) and Safari 16.4 (2023) never send it. Refusing
+/// those would lock out honest clients, and letting them through costs nothing: the header only
+/// guards against a browser used from another site, and a browser that knows it sends it. A
+/// GET is never refused: nothing a GET does changes anything, and the cookies of `/api/mine`
+/// are `SameSite=Strict` already. The refusal is a 403, so `helpers::failed_guess` charges it
+/// like any wrong answer.
+fn cross_site(req: &Request) -> bool {
+    req.method == Method::Post && req.fetch_site.is_some_and(|site| !site.eq_ignore_ascii_case(b"same-origin"))
 }
 
 /// Whether the event loop must hand this request to a helper thread (src/helpers.rs). The loop
@@ -99,21 +123,24 @@ pub(crate) fn fail(rejection: Rejection) -> Response {
 
 /// One registration as JSON. `own` is true only when the answer goes to the device that holds
 /// the registration's cookie (the 201 answer to registering and `GET /api/mine`), or to the
-/// logged-in account that owns it (`/api/account/...`): only then does
-/// it end with `"qr"`, the QR matrix from `qr::code`. The matrix encodes the payment reference,
-/// so `POST /api/lookup`, which needs only a JMBG and an e-mail, never gets it.
+/// logged-in account that owns it (`/api/account/...`): only then does it carry `"ref"`, the
+/// payment reference the cash desk accepts, and end with `"qr"`, the QR matrix from `qr::code`
+/// that encodes it. `POST /api/lookup`, which needs only a JMBG and an e-mail, gets neither: its
+/// view shows the number, race, shirt and status (static/js/lookup.js, `ticketRow`).
 pub(crate) fn registration_json(r: &Registration, now: i64, own: bool) -> String {
     let mut json = format!(
-        r#"{{"num":{},"name":"{}","race":"{}","shirt":"{}","vip":{},"fee":{},"ref":"{}","status":"{}""#,
+        r#"{{"num":{},"name":"{}","race":"{}","shirt":"{}","vip":{},"fee":{},"#,
         r.num,
         json_escape(&r.full_name()),
         r.race.km(),
         r.shirt.as_str(),
         r.vip,
         r.pays_fee(),
-        r.pay_ref,
-        r.status(now)
     );
+    if own {
+        json.push_str(&format!(r#""ref":"{}","#, r.pay_ref));
+    }
+    json.push_str(&format!(r#""status":"{}""#, r.status(now)));
     if own {
         // Computed on every call and stored nowhere: a pure function of two stored fields.
         json.push_str(&format!(r#","qr":"{}""#, qr::code(r.num, &r.pay_ref)));
@@ -167,7 +194,10 @@ fn register(req: &Request, app: &App) -> Response {
             );
             // The cookie lives until the day after the race.
             let max_age = (reg.race.start() + 86400 - now).max(0);
-            Response::json(201, json).with_header("Set-Cookie", cookie(req, reg.num, &token, max_age))
+            // `no-store`: the answer carries the cancellation code, which no cache may keep.
+            Response::json(201, json)
+                .with_header("Set-Cookie", cookie(req, reg.num, &token, max_age))
+                .with_header("Cache-Control", "no-store".to_string())
         }
     }
 }
@@ -190,7 +220,7 @@ fn lookup(req: &Request, app: &App) -> Response {
         return fail(Rejection(400, "bad_email"));
     }
     let regs = app.by_person(jmbg, email);
-    // `false`: a lookup answer never carries the QR matrix, which encodes the payment reference.
+    // `false`: a lookup answer never carries the payment reference, nor the QR matrix that encodes it.
     Response::json(200, list_json(&regs, false)).with_header("Cache-Control", "no-store".to_string())
 }
 
@@ -294,6 +324,30 @@ mod tests {
                 panic!("{} {} does not parse", method, target);
             };
             assert_eq!(needs_helper(&req), helper, "{} {}", method, target);
+        }
+    }
+
+    /// Which requests `cross_site` refuses: a POST marked by the browser as not coming from our
+    /// own page. Without the header (curl, an old browser) and for a GET nothing is refused.
+    #[test]
+    fn only_a_post_marked_by_another_site_is_refused() {
+        let cases = [
+            ("POST", Some("cross-site"), true),
+            ("POST", Some("same-site"), true),
+            ("POST", Some("none"), true),
+            ("POST", Some("same-origin"), false),
+            ("POST", Some("Same-Origin"), false),
+            ("POST", None, false),
+            ("GET", Some("cross-site"), false),
+            ("HEAD", Some("cross-site"), false),
+        ];
+        for (method, site, refused) in cases {
+            let header = site.map_or(String::new(), |v| format!("Sec-Fetch-Site: {}\r\n", v));
+            let raw = format!("{} /api/register HTTP/1.1\r\nHost: x\r\n{}\r\n", method, header);
+            let Parsed::Complete(req) = request::parse(raw.as_bytes()) else {
+                panic!("{} {:?} does not parse", method, site);
+            };
+            assert_eq!(cross_site(&req), refused, "{} {:?}", method, site);
         }
     }
 }

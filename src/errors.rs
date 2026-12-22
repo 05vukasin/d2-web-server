@@ -11,7 +11,9 @@
 //!
 //! The one exception to "no body" is the 429 of the rate limits (`rate_limited`): the page shows
 //! a visitor its code `rate_limited`, so it carries `{"error":"rate_limited"}` like the other API
-//! refusals, but it is just as fixed as the rest: built once, never formatted per request.
+//! refusals, but it is just as fixed as the rest: built once, never formatted per request. So is
+//! the 403 of a cross-site POST (`cross_site`, `router::route`), for the same reason: the page
+//! may get it and reads its code.
 
 use std::sync::LazyLock;
 
@@ -34,6 +36,8 @@ struct All {
     limited_read: Vec<u8>,
     limited_write: Vec<u8>,
     limited_login: Vec<u8>,
+    /// 403 `{"error":"cross_site"}`: a POST the browser marks as sent by another site.
+    cross_site: Vec<u8>,
 }
 
 static ALL: LazyLock<All> = LazyLock::new(|| All {
@@ -51,6 +55,7 @@ static ALL: LazyLock<All> = LazyLock::new(|| All {
     limited_read: limited(limit::READ),
     limited_write: limited(limit::WRITE),
     limited_login: limited(limit::LOGIN),
+    cross_site: cross_site_answer(),
 });
 
 /// One answer with an empty body. `end` writes `Content-Length: 0` for it: without a length the
@@ -78,6 +83,21 @@ fn limited(rate: Rate) -> Vec<u8> {
     prepared::header(&mut out, "Cache-Control", "no-store");
     prepared::end(&mut out, 429, br#"{"error":"rate_limited"}"#);
     out
+}
+
+/// The refusal of a cross-site POST: the code as JSON like every API refusal, and nothing else.
+/// No `Cache-Control`: a 403 to a POST is not stored by any cache (RFC 9111 section 3).
+fn cross_site_answer() -> Vec<u8> {
+    let mut out = Vec::new();
+    prepared::begin(&mut out, 403);
+    prepared::header(&mut out, "Content-Type", "application/json");
+    prepared::end(&mut out, 403, br#"{"error":"cross_site"}"#);
+    out
+}
+
+/// 403 `cross_site`: a POST whose `Sec-Fetch-Site` is not `same-origin` (`router::route`).
+pub fn cross_site() -> &'static [u8] {
+    &ALL.cross_site
 }
 
 /// 429: the client's bucket for this class of request is empty (src/limit.rs).
@@ -184,5 +204,11 @@ mod tests {
         let has = |answer: &[u8], part: &[u8]| answer.windows(part.len()).any(|w| w == part);
         assert!(has(rate_limited(Class::Read), b"Retry-After:1\r\n"));
         assert!(has(rate_limited(Class::Login), b"Retry-After:10\r\n"));
+        assert_eq!(
+            cross_site(),
+            &b"HTTP/1.1 403 \r\nConnection:close\r\nContent-Type:application/json\r\nContent-Length:22\r\n\r\n{\"error\":\"cross_site\"}"[..],
+            "{}",
+            String::from_utf8_lossy(cross_site())
+        );
     }
 }

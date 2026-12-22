@@ -72,10 +72,10 @@ refuses an unknown race (`Race::from_km`) or shirt (`Shirt::parse`), and calls `
 (`src/store.rs`):
 
 1. Without any lock: `jmbg::birth_date` (13 digits, control digit, real date) → `bad_jmbg`;
-   `valid_email` → `bad_email`; `App::check_citizen` → `Citizens::lookup` → `unknown_citizen` or
-   `name_mismatch`; `Race::is_open` → `closed`; then two random secrets from `/dev/urandom`
-   (`crypto::random_hex`): the cancellation token (only its SHA-256 is kept) and the payment
-   reference.
+   `valid_email` → `bad_email`; `App::check_citizen` → `Citizens::lookup` → `not_verified` (one
+   code for an unknown JMBG and a wrong name); `Race::is_open` → `closed`; then two random
+   secrets from `/dev/urandom` (`crypto::random_hex`): the cancellation token (only its SHA-256 is
+   kept) and the payment reference.
 2. `App::add` takes the **write lock** of the state and, while holding it: the pool must have a
    free place (`State::taken` against `Race::places`) → `full`; no registration of this JMBG on the
    same day (`Race::day`) → `day_taken`; the start number is `State::next_number`.
@@ -150,7 +150,7 @@ so no connection is behind a lock ([EVENT_LOOP.md](EVENT_LOOP.md)).
 | race and shirt known | `Race::from_km`, `Shirt::parse`, `account_api::package` | `bad_race`, `bad_shirt`, `bad_package` |
 | JMBG format and control digit | `jmbg::birth_date`, `jmbg::control_digit` | `bad_jmbg` |
 | e-mail format | `store::valid_email` | `bad_email` |
-| name belongs to the JMBG | `App::check_citizen` | `unknown_citizen`, `name_mismatch` |
+| name belongs to the JMBG | `App::check_citizen` | `not_verified` |
 | open until 48 h before the start | `Race::is_open` | `closed`, `edit_closed`, `cancel_closed` |
 | places (regular and VIP pools) | `App::add`, `App::edit` with `State::taken`, `Race::places` | `full` |
 | one registration per day | `App::add`, `App::edit` | `day_taken` |

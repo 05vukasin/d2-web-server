@@ -252,6 +252,77 @@ the buckets do, and the table's own limit (`MAX_CONNS`) still holds.
 `a_flood_of_addresses_never_grows_the_gate` counts it: 100,000 distinct addresses that never close
 are all admitted, exactly 1,024 of them are counted, and the gate stays 16,392 B.
 
+## Requests from other sites
+
+A page on another site can make a visitor's browser send a form `POST` to `/api/register`,
+`/api/lookup` or any other of our `POST` targets: a form body needs no preflight, so the browser
+sends it without asking us. The page cannot read the answer, but the request leaves from the
+visitor's address with the visitor's cookies. A busy foreign page could so spread guesses over
+thousands of addresses, and the limits per address would not see them; with a logged-in visitor it
+could act for the account.
+
+Browsers say where a request comes from in `Sec-Fetch-Site` (Fetch Metadata), a header that the
+browser writes itself and that no page script can set or change. `request::parse` keeps it like
+`CF-Connecting-IP`, as one more arm of its table of header names (the first value counts), and
+`router::route` checks it before anything else (`router::cross_site`):
+
+| `Sec-Fetch-Site` | A `POST` is | Why |
+|---|---|---|
+| `same-origin` | answered | our own page; every `fetch` of `static/js/` sends this |
+| `same-site` | refused | another host under the same registrable domain is still somebody else's page (behind a shared tunnel domain, another tunnel can be one) |
+| `cross-site` | refused | another site |
+| `none` | refused | a request the visitor started outside any page (typed, a bookmark); a `POST` never comes that way in normal use |
+| missing | answered | `curl`, scripts, and browsers older than Chrome 76 (2019), Firefox 90 (2021) and Safari 16.4 (2023) never send it |
+
+The refusal is the fixed `403 {"error":"cross_site"}` of `src/errors.rs`: built once, no
+allocation, answered before any field is read, any lock is taken or any password is hashed. Being
+a `403` to a `POST`, it costs the sender's bucket a failed guess (`helpers::failed_guess`), like
+any wrong answer. A `GET` is never refused: no `GET` changes anything, and the cookies a `GET`
+reads (`p<num>` of `/api/mine`) are `SameSite=Strict` already.
+
+**Why a missing header is let through.** The header protects against one thing only: a browser
+used by another site. A browser that does that today sends the header, so the refusal catches it.
+A client without it is either a program (which can send whatever it likes and was never stopped
+by a header) or a browser old enough that refusing it would lock out an honest visitor. What such a
+client can do is bounded by the limits per address below.
+
+## What a guesser can still do
+
+The limits above are the only defence against guessing; nothing else is added for it. These are
+the rates they allow, derived from `limit::WRITE` (40, then 1 every 4 s), `limit::LOGIN` (20, then
+1 every 10 s) and `limit::PENALTY` (a failed guess costs 4 tokens), per address (an IPv4 address,
+or an IPv6 /64):
+
+| What is guessed | Through | Wrong answers per address | So |
+|---|---|---|---|
+| a JMBG for a known name (one answer, `403 not_verified`, for an unknown JMBG and a wrong name) | `POST /api/register` | 10 at once, then 3.75 a minute: 5,400 a day | the roughly 15,000 candidates of one known birthday take 2.8 days, 1.4 on average for a hit; a hit is a real registration in that person's name, written to the journal and shown in the public list |
+| the same | `POST /api/account/register` | 5 at once, then 1.5 a minute: 2,160 a day | 6.9 days for the 15,000; the identity check comes before the password hash, so these cost no hash |
+| whether a JMBG exists, without the name | either of the two | none any more | both failures are the same bytes (e2e "a wrong name and an unknown JMBG get the same answer, byte for byte") |
+| the e-mail of a known JMBG, or the JMBG of a known e-mail | `POST /api/lookup` (an empty list is a failed guess) | 5,400 a day | the answer shows number, race, shirt and status, never the payment reference or the QR code |
+| a cancellation code (128 random bits) | `POST /api/mine/cancel` | 5,400 a day | 2^128 / 5,400 days: never |
+| a password | `POST /api/account/login` | 5 at once, then 1.5 a minute: 2,160 a day | for every user name together, from that address |
+
+What remains, in numbers:
+
+- **More addresses multiply the rates.** An attacker with A addresses gets A times the table. An
+  IPv6 subscriber with a /56 (common for home connections) holds 256 /64s: 1,382,400 register
+  guesses a day, the 15,000 candidates in about 16 minutes. A foreign page can no longer lend its
+  visitors' addresses (above), except those of browsers without the header.
+- **The connection cap does not change these rates.** One request per connection: the cap (64
+  per client and loop) bounds how many connections one address holds at once, not how many
+  requests it sends; the buckets bound those.
+- **Successes are bounded for the whole server.** However many addresses, accepted changes stop at
+  210 at once, then 1 every 5 s (`limit::CHANGES`): a crowd of addresses that registers wins at
+  most that, and while it does, honest visitors get `429` too.
+- **Timing.** An unknown JMBG is answered before the typed name is compared, a wrong name after:
+  a difference of well under a microsecond (estimate: a lower-casing and a comparison of about 20
+  bytes) under network jitter of milliseconds, at a few attempts a minute. It is not removed.
+- **Log-in hashes cost time.** Each log-in, failed or not, is about half a second of password
+  hashing, and one hash runs at a time (`App::hash_gate`); at 1 every 10 s per address that is 5 %
+  of it, so about 20 addresses keep it busy. Log-ins and sign-ups then wait, and while both
+  helpers wait for it, the other requests that need a helper wait in the queue behind them; the
+  page and the state, answered by the loops, do not. This is the limit of #61, not new.
+
 ## Limits
 
 | Limit | Value | Reasoning |
