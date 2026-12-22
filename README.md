@@ -27,6 +27,7 @@ in reading order, [docs/PROTOCOL.md](docs/PROTOCOL.md) describes what goes over 
 ./scripts/dev.sh check        # build + unit tests + end-to-end API test + footprint budget
 ./scripts/dev.sh front cost   # what the page costs in a browser (docs/CLIENT_COST.md)
 ./scripts/dev.sh counters     # bytes, packets, system calls, memory per request (docs/COUNTERS.md)
+./scripts/dev.sh build-small  # optional smallest server, nightly Rust (docs/FOOTPRINT.md)
 ```
 
 Building needs Rust 1.89 or newer (`File::try_lock`, which locks the data folder).
