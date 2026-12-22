@@ -14,11 +14,40 @@ script block. An include line is a line whose trimmed text is exactly
 ```
 
 where `PATH` is relative to `static/`. The build replaces the whole line, including its newline,
-by the bytes of that file. Every other line is copied as it is. The output is written to
+by the lines of that file, after the rule below. Every other line goes through the same rule. The output is written to
 `$OUT_DIR/page.html`, inside the cargo target directory, so git never sees it.
 
 Every module ends with a newline. Keep files in LF, not CRLF: the joined page is compared byte for
 byte (`./.bin/server --page | sha256sum`).
+
+## What the build removes
+
+`build.rs` applies one rule to the skeleton and to every included file, so a comment or an indent
+in the sources costs nothing on the wire:
+
+1. A comment line is dropped. A comment starts on a line whose trimmed text begins with the opener
+   and ends on the line that holds the closer. Opener and closer are `<!--` and `-->` in the
+   skeleton, `/*` and `*/` in `.css` and `.js`. In `.js` a line whose trimmed text begins with
+   `//` is dropped as well. Include lines are recognised first and are never comments.
+2. Leading and trailing white space of every remaining line is removed.
+3. Empty lines are dropped.
+4. Every remaining line ends with one newline. Lines are never joined, so a JavaScript statement
+   ends exactly where it ended in the source.
+
+The rule never looks inside a line, so custom properties, `calc()`, inline SVG strings, regular
+expressions and template literals keep their meaning. The build fails, naming the file and line,
+when text follows the closer of a comment (for example `/* note */ run();`), because that text
+would be dropped with the line, and when a comment is never closed.
+
+Conventions this imposes on the sources:
+
+- A comment stands on its own line or lines. No code after a comment on the same line.
+- Inside a template literal that spans several lines, leading and trailing white space of each
+  line is not kept. Use such literals only for markup, where it does not matter.
+- No line of a string, template literal or regular expression may begin with `/*`, `//` or `<!--`.
+
+`test/e2e.py` checks that the served page has no comment line, no empty line and no line that
+starts or ends with white space.
 
 ## Styles (`static/css/`), in order
 
