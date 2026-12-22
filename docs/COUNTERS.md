@@ -14,23 +14,25 @@ the number of bytes requested. The counters are thread-local, so a test measures
 thread did, even while the test harness runs other tests on other threads at the same time. The
 release binary does not contain this code and is byte for byte the same as without it.
 
-Each test serves one request through the real `http::serve` and `router::route` over a real
-loopback socket. The test thread itself serves the connection (the handler borrows the `App`), which
-is what makes a per-thread count correct.
+Each test answers one request the way a worker does once the bytes are in its buffer:
+`request::parse`, then `http::answer_prepared`, or `http::answer_dynamic` when there is no prepared
+answer. There is no socket: reading and writing one does not allocate. The test thread itself
+answers, which is what makes a per-thread count correct.
 
 ### What is counted
 
-- Every call to `alloc`, `alloc_zeroed` and `realloc` made by the thread that serves the connection,
-  from just before `http::serve` is called until it returns, and the sum of the requested sizes
+- Every call to `alloc`, `alloc_zeroed` and `realloc` made by the thread that answers, from just
+  before `request::parse` is called until the answer is chosen or built, and the sum of the requested sizes
   (for `realloc`, the new size). A `realloc` counts as one allocation: growing a `Vec` or a
   `String` is a visit to the allocator too.
 
 ### What is not counted
 
 - Frees.
-- The client thread of the test, `accept`, and starting the client thread.
-- The worker's request buffer (6,144 B) and output buffer: each worker makes them once, before its
-  first connection (`http::Worker::new`), and reuses them for every request.
+- The socket: `accept`, `recv`, `send` and `close` allocate nothing.
+- The worker's request buffer (6,144 B), output buffer and pointer to the prepared set: each worker
+  makes them once, before its first connection (`http::Worker::new`), and reuses them for every
+  request.
 - Handing the connection to the thread pool. In the real server the pool's channel allocates a
   block roughly once per 31 messages; this cost is known and outside the window.
 - One-time costs: the first use of some standard-library facilities (and the page's ETag, computed
@@ -52,6 +54,7 @@ prints one line per request. The requests carry the `browser` header profile of 
 |---|---|---|---|---|
 | `alloc_state_304` | `GET /api/state` with the current ETag | 304 | 0 | 0 |
 | `alloc_state_200` | `GET /api/state` | 200 | 0 | 0 |
+| `alloc_state_head` | `HEAD /api/state` | 200 | 0 | 0 |
 | `alloc_page_200` | `GET /` | 200 | 0 | 0 |
 | `alloc_page_304` | `GET /` with the current ETag | 304 | 0 | 0 |
 | `alloc_register_rejected` | `POST /api/register` with a wrong JMBG control digit | 400 | 42 | 244 |

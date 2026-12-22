@@ -7,8 +7,8 @@ use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::prepared::{self, Wire};
-use crate::request::{self, Parsed};
+use crate::prepared::{self, Set, Wire};
+use crate::request::{self, Method, Parsed, Request};
 use crate::router;
 use crate::store::App;
 
@@ -64,11 +64,67 @@ impl Response {
     }
 }
 
-/// What the router answers: a prepared response shared by all workers, or one built for this
-/// request.
-pub enum Reply<'a> {
-    Prepared(&'a Wire),
-    Dynamic(Response),
+/// A prepared answer: send `wire.bytes()[..len]`. For a GET `len` is the whole response, for a
+/// HEAD only its head (`Wire::head_len`).
+pub struct Hot<'a> {
+    pub wire: &'a Wire,
+    pub len: usize,
+}
+
+impl<'a> Hot<'a> {
+    /// The bytes to send. `len` never exceeds the response (`answer_prepared` takes it from the
+    /// same `Wire`), so the slice cannot panic.
+    pub fn bytes(&self) -> &'a [u8] {
+        &self.wire.bytes()[..self.len]
+    }
+}
+
+/// For GET and HEAD of a published target. Never blocks, never allocates, takes no lock.
+///
+/// It reads only `req` and `set`: no call into the store or the router, so the event loop
+/// (topic event-loop) can call it on its own thread without ever waiting for a disk or a lock.
+/// `None` means "not a prepared answer": the caller goes on to `answer_dynamic`.
+pub fn answer_prepared<'a>(req: &Request, set: &'a Set) -> Option<Hot<'a>> {
+    let head = match req.method {
+        Method::Get => false,
+        Method::Head => true,
+        _ => return None,
+    };
+    // `find` tries the whole target, then the part before `?`: an unknown query still serves the path.
+    let entry = set.find(req.target)?;
+    // The 304 or the full response; `accept_encoding` chooses the gzip page when the client takes it.
+    let wire = entry.pick(req.if_none_match, req.accept_encoding);
+    // RFC 9110 section 9.3.2: HEAD is GET without the body, so it is the GET answer cut after
+    // its head. For a 304 the head is the whole answer.
+    let len = if head { wire.head_len() } else { wire.bytes().len() };
+    Some(Hot { wire, len })
+}
+
+/// Everything else. Clears `out` and writes one complete response into it.
+/// May block (journal fsync, locks, a disk read) and may allocate.
+///
+/// A HEAD is routed as a GET and its body cut off afterwards, so the handlers never see HEAD and
+/// the headers (`Content-Length` included) are exactly those of the GET.
+pub fn answer_dynamic(req: &Request, app: &App, set: &Set, out: &mut Vec<u8>) {
+    // Rare: a prepared target that reaches this function anyway (a caller that did not ask
+    // `answer_prepared` first). Copying it keeps one output path.
+    if let Some(hot) = answer_prepared(req, set) {
+        out.clear();
+        out.extend_from_slice(hot.bytes());
+        return;
+    }
+    let head = req.method == Method::Head;
+    // `Request` is `Copy`: the copy shares the same slices of the buffer.
+    let as_get = Request { method: if head { Method::Get } else { req.method }, ..*req };
+    let head_len = build(out, &router::route(&as_get, app));
+    if head {
+        out.truncate(head_len);
+    }
+}
+
+/// The answer to a request that `request::parse` refused with `status`.
+fn write_error(out: &mut Vec<u8>, status: u16) {
+    build(out, &Response::text(status, "bad request\n"));
 }
 
 /// One per worker thread, made once when the worker starts: the application, the worker's own
@@ -137,33 +193,43 @@ impl Worker {
             }
         };
 
-        let reply = match parsed {
+        match parsed {
             Ok(req) => {
-                // `set` borrows `self.reader`; `self.app` is a different field, so both can be used here.
+                // `set` borrows `self.reader`; `self.app` and `self.out` are different fields, so
+                // all three can be used here.
                 let set = self.reader.current(&self.app.published);
-                router::route(&req, &self.app, set)
-            }
-            Err(status) => Reply::Dynamic(Response::text(status, "bad request\n")),
-        };
-        match reply {
-            // A prepared response is already the finished bytes: one write, no copy, no allocation.
-            Reply::Prepared(wire) => stream.write_all(wire.bytes()),
-            Reply::Dynamic(resp) => {
-                build(&mut self.out, &resp);
-                let written = stream.write_all(&self.out);
-                if self.out.capacity() > OUT_KEEP {
-                    self.out = Vec::new();
+                // rate-limit (#61): the limiter is asked here, before any answer is chosen.
+                match answer_prepared(&req, set) {
+                    // A prepared response is already the finished bytes: one write, no copy, no allocation.
+                    Some(hot) => stream.write_all(hot.bytes()),
+                    None => {
+                        answer_dynamic(&req, &self.app, set, &mut self.out);
+                        send(&mut stream, &mut self.out)
+                    }
                 }
-                written
+            }
+            Err(status) => {
+                write_error(&mut self.out, status);
+                send(&mut stream, &mut self.out)
             }
         }
         // `stream` goes out of scope here, which closes the connection.
     }
 }
 
+/// Sends the response built in `out` with one `write_all`. One larger answer (a long list) gives
+/// its memory back afterwards instead of pinning it for good.
+fn send(stream: &mut TcpStream, out: &mut Vec<u8>) -> io::Result<()> {
+    let written = stream.write_all(out);
+    if out.capacity() > OUT_KEEP {
+        *out = Vec::new();
+    }
+    written
+}
+
 /// A response built for one request, assembled in `out` by the same three functions that build
-/// the prepared ones.
-fn build(out: &mut Vec<u8>, resp: &Response) {
+/// the prepared ones. Returns the length of the head, where a HEAD answer is cut.
+fn build(out: &mut Vec<u8>, resp: &Response) -> usize {
     let body = resp.body.bytes();
     prepared::begin(out, resp.status); // clears `out` first
     // A 304 has no body, so it needs no type: the answer to "anything new?" should be as short
@@ -174,5 +240,5 @@ fn build(out: &mut Vec<u8>, resp: &Response) {
     for (name, value) in &resp.headers {
         prepared::header(out, name, value);
     }
-    prepared::end(out, resp.status, body);
+    prepared::end(out, resp.status, body)
 }

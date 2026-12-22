@@ -140,6 +140,7 @@ python3 test/fill.py empty    # cancel what the script registered
 | `POST /api/account/reg/edit` (`num, race, shirt`) | `200 {"registration":{...},"receipt":"..."}`; `401 no_session`, `400 missing_num` / `bad_race` / `bad_shirt`, `404 no_registration` (no such number, or not this account's), `409 edit_closed` (its race is in the last 48 hours), and when the race changes `409 closed` / `full` / `day_taken`. Nothing to change answers `200` and writes nothing |
 | `POST /api/account/reg/cancel` (`num`) | `200 {"ok":true}`; `401 no_session`, `400 missing_num`, `404 no_registration`, `409 cancel_closed` |
 | `GET /api/account/receipt/<num>` | the receipt as the file `potvrda-<num>.txt`, without a cancellation code; `401 no_session`, `404 no_registration` |
+| `HEAD` of any path | the status line and headers of the `GET` answer, `Content-Length` included, and no body: `HEAD /api/state` with its `ETag` is `304`, `HEAD /api/mine` is `200`, an unknown path `404`, `HEAD /api/register` `405` |
 
 Every answer under `/api/account/` carries `Cache-Control: no-store`.
 

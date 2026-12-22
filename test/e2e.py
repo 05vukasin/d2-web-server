@@ -146,14 +146,32 @@ S_HEAD_BYTES = len(b"HTTP/1.1 200 OK\r\nConnection: close\r\nCache-Control: max-
 S_EMPTY_BODY = b"110\n30,1807945200,120,5 40,1807977600,120,5 20,1808028000,120,5\n"
 
 
-def raw_answer(port, path):
-    """The whole answer to one GET, read off the socket until the server closes it."""
+def raw_answer(port, path, method="GET"):
+    """The whole answer to one GET (or `method`), read off the socket until the server closes it."""
     with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
-        s.sendall(f"GET {path} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+        s.sendall(f"{method} {path} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
         data = b""
         while chunk := s.recv(65536):
             data += chunk
     return data
+
+
+def raw_head(port, path, headers=""):
+    """A HEAD request over a raw socket, read until the server closes, so that any body bytes the
+    server sends are seen (http.client never reads a body after a HEAD).
+    `headers`: extra header lines, each ending with CR LF. Returns (status, headers dict with
+    lower-case names, every byte after the empty line)."""
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+        s.sendall(f"HEAD {path} HTTP/1.1\r\nHost: x\r\n{headers}\r\n".encode())
+        data = b""
+        while chunk := s.recv(65536):
+            data += chunk
+    head, _, body = data.partition(b"\r\n\r\n")
+    lines = head.decode("latin-1").split("\r\n")
+    parts = lines[0].split(" ")
+    status = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
+    hdrs = {k.strip().lower(): v.strip() for k, v in (l.split(":", 1) for l in lines[1:] if ":" in l)}
+    return status, hdrs, body
 
 
 def decode_state(text, copy):
@@ -309,6 +327,23 @@ def run(srv):
           gone[0] == 404 and (gone[0], gone[2]) == (unknown[0], unknown[2]), (gone[0], gone[2]))
     check("unknown path answers 404", srv.request("GET", "/nope")[0] == 404)
     check("wrong method answers 405", srv.request("POST", "/api/state", {})[0] == 405)
+    # HEAD (RFC 9110 section 9.3.2): the status line and headers of the GET answer, no body.
+    status, hh, hbody = raw_head(srv.port, "/")
+    check("HEAD / has the headers of GET and no body",
+          status == 200 and hbody == b"" and hh.get("content-length") == str(len(plain))
+          and hh.get("etag") == plain_headers.get("etag"), (status, hh, hbody[:40]))
+    _, state_headers, _ = srv.request("GET", "/api/state")
+    status, hh, hbody = raw_head(srv.port, "/api/state", f"If-None-Match: {state_headers.get('etag', '')}\r\n")
+    check("HEAD /api/state with its ETag answers 304", status == 304 and hbody == b"", (status, hh, hbody))
+    s_get = raw_answer(srv.port, "/s")
+    s_head = raw_answer(srv.port, "/s", "HEAD")
+    check(f"HEAD /s is the {S_HEAD_BYTES}-byte head of GET /s", len(s_head) == S_HEAD_BYTES
+          and s_get.startswith(s_head) and s_head.endswith(b"\r\n\r\n"), s_head)
+    status, hh, hbody = raw_head(srv.port, "/nope")
+    check("HEAD of an unknown path answers 404", status == 404 and hbody == b""
+          and hh.get("content-length") == str(len(srv.request("GET", "/nope")[2])), (status, hh, hbody))
+    status, hh, hbody = raw_head(srv.port, "/api/register")
+    check("HEAD /api/register answers 405", status == 405 and hbody == b"", (status, hh, hbody))
 
     print("state")
     status, h, s = srv.json("GET", "/api/state")
@@ -410,6 +445,16 @@ def run(srv):
     status, h, body = srv.request("GET", "/api/mine/receipt/101", headers={"Cookie": both})
     check("receipt downloads as a text file", status == 200 and "attachment" in h.get("content-disposition", "") and b"Kod za otkazivanje" in body, (status, h))
     check("receipt is refused without the cookie", srv.request("GET", "/api/mine/receipt/101")[0] == 403)
+    status, hh, hbody = raw_head(srv.port, "/api/mine", f"Cookie: {both}\r\n")
+    get_mine = srv.request("GET", "/api/mine", headers={"Cookie": both})[2]
+    check("HEAD /api/mine answers 200 with no body", status == 200 and hbody == b""
+          and hh.get("content-length") == str(len(get_mine)) and hh.get("cache-control") == "no-store",
+          (status, hh, hbody[:40]))
+    status, hh, hbody = raw_head(srv.port, "/api/mine/receipt/101", f"Cookie: {both}\r\n")
+    get_receipt = srv.request("GET", "/api/mine/receipt/101", headers={"Cookie": both})[2]
+    check("HEAD of a receipt answers 200 with the headers of GET and no body",
+          status == 200 and hbody == b"" and hh.get("content-length") == str(len(get_receipt))
+          and "attachment" in hh.get("content-disposition", ""), (status, hh, hbody[:40]))
     status, _, found = srv.json("POST", "/api/lookup", {"jmbg": ANA["jmbg"], "email": ANA["email"]})
     check("lookup by JMBG and e-mail finds both", status == 200 and len(found) == 2, found)
     check("own registrations carry the same QR matrix",

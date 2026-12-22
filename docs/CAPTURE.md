@@ -39,7 +39,7 @@ TAG=$(curl -s -D - -o /dev/null http://10.77.0.2:8080/api/state | tr -d '\r' | s
 curl -s -D - -H "If-None-Match: $TAG" http://10.77.0.2:8080/api/state
 ```
 
-(The tag must come from a `GET`. A `HEAD` is answered `405`, so `curl -I` shows no `ETag`.)
+(`curl -sI http://10.77.0.2:8080/api/state` shows the same `ETag`: a `HEAD` has the headers of the `GET` and no body.)
 
 | What | Display filter to type | What the packets show |
 |---|---|---|
