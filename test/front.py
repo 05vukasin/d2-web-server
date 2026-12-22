@@ -27,6 +27,7 @@ import gzip
 import hashlib
 import http.client
 import http.server
+import io
 import json
 import os
 import re
@@ -45,6 +46,9 @@ import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+import harness  # noqa: E402  (scripts/harness.py: the full journal, servers for the weight of a visit)
+
 SHARED = Path(os.environ.get("MARATHON_SHARED") or Path.home() / ".cache" / "d2-web-server")
 LOCK = str(SHARED / "heavy.lock")
 PROBE = (ROOT / "test" / "front_probe.js").read_text(encoding="utf-8")
@@ -80,7 +84,12 @@ KEYS = ["page_bytes", "page_bytes_gz", "script_bytes", "script_bytes_gz", "style
         "view_overflow_x", "small_targets", "unnamed", "small_targets_own", "unnamed_own",
         "tab_order", "live", "search_say", "dialog_name", "tab_dialog", "err_walk", "tab_dialog_own", "arm",
         "asks_h_active", "asks_h_idle", "asks_h_hidden", "wakes_h_hidden", "ask_req_bytes", "ask_req_headers",
-        "ask_resp_bytes"]
+        "ask_resp_bytes",
+        # the weight of a visit (visit_wire): printed, not limited
+        "page_req_bytes", "page_resp_empty", "page_resp_46", "page_resp_full",
+        "asks_2min", "asks_5min",
+        "old_state_req_bytes", "old_state_resp_empty", "old_state_resp_46", "old_state_resp_full",
+        "old_poll_req_bytes", "old_poll_inm", "old_poll_resp_bytes", "old_mine_req_bytes", "old_mine_resp_bytes"]
 
 SHOT_SIZES = ["320x568", "360x740", "390x844", "430x932", "844x390", "1280x800"]
 SCENES = ["page", "sel", "list", "dialog", "error", "own", "qr", "my"]
@@ -174,6 +183,14 @@ class Proxy:
         # policies: the Content-Security-Policy of every GET / 200 as the server sent it ("" when
         # it sent none); `sync` fails if the page ever came without one.
         self.policies = []
+        # wire: one entry per entry of `log`, (request, answer bytes): the request exactly as the
+        # browser sent it (request line, headers, body) and the length of the server's answer to
+        # it, head and body, as the server wrote it to the socket. A GET is sent again to the
+        # server byte for byte (its Accept-Encoding included, which the forwarded copy lacks); a
+        # POST is forwarded byte for byte, so its answer is the one the browser gets. None for an
+        # answer the proxy made up (`fake`). This is how docs/STATE-PROTOCOL.md, "Measured",
+        # weighs a visit.
+        self.wire = []
         self.got = threading.Event()
         proxy = self
 
@@ -210,27 +227,38 @@ class Proxy:
             self.answer(h, 204, [], b"")
             return
         hold = None
+        raw = h.raw_requestline + b"".join(f"{k}: {v}\r\n".encode("latin-1") for k, v in h.headers.items()) + b"\r\n"
         if path.startswith("/s/"):
             hold, self.hold = self.hold, None
             if hold and hold.get("before"):
                 time.sleep(hold["before"])
                 if hold.get("fn"):
                     hold["fn"]()
-            self.raw_asks.append(h.raw_requestline + b"".join(f"{k}: {v}\r\n".encode("latin-1")
-                                                              for k, v in h.headers.items()) + b"\r\n")
+            self.raw_asks.append(raw)
             if self.fake is not None:
                 data, self.fake = self.fake, None
                 self.log.append((h.command, h.path, 200, data))
+                self.wire.append((raw, None))
                 self.answer(h, 200, [], data)
                 return
-        # Accept-Encoding is never forwarded, so the HTML arrives uncompressed and can be edited.
-        sent = {k: h.headers[k] for k in ("Cookie", "Content-Type", "If-None-Match") if h.headers.get(k)}
-        conn = http.client.HTTPConnection("127.0.0.1", self.upstream, timeout=10)
-        conn.request(h.command, h.path, body=body or None, headers=sent)
-        r = conn.getresponse()
-        data = r.read()
-        conn.close()
+        if h.command == "POST":
+            # A POST changes the server, so it is sent once: exactly as the browser sent it.
+            answer = exchange(self.upstream, raw + body)
+            r = http.client.HTTPResponse(Replay(answer))
+            r.begin()
+            data, weight = r.read(), len(answer)
+        else:
+            # Accept-Encoding is never forwarded, so the HTML arrives uncompressed and can be edited.
+            sent = {k: h.headers[k] for k in ("Cookie", "Content-Type", "If-None-Match") if h.headers.get(k)}
+            conn = http.client.HTTPConnection("127.0.0.1", self.upstream, timeout=10)
+            conn.request(h.command, h.path, body=body or None, headers=sent)
+            r = conn.getresponse()
+            data = r.read()
+            conn.close()
+            # The same request once more, byte for byte, to weigh the answer the browser would get.
+            weight = len(exchange(self.upstream, raw + body))
         self.log.append((h.command, h.path, r.status, data if h.path.startswith("/s") else b""))
+        self.wire.append((raw + body, weight))
         if hold and hold.get("after"):
             time.sleep(hold["after"])
         keep = ("Content-Type", "Set-Cookie", "ETag", "Cache-Control", "Content-Disposition")
@@ -275,6 +303,33 @@ class Proxy:
         h.end_headers()
         if h.command != "HEAD":
             h.wfile.write(data)
+
+
+def exchange(port, request):
+    """Sends request bytes to the server over a raw socket; returns every byte of its answer. The
+    server closes the connection after one answer, so the answer ends where the stream ends."""
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as c:
+        c.sendall(request)
+        answer = b""
+        while chunk := c.recv(65536):
+            answer += chunk
+    return answer
+
+
+class Replay:
+    """The bytes of an answer, as a socket from which http.client.HTTPResponse can read them."""
+
+    def __init__(self, data):
+        self.data = data
+
+    def makefile(self, *_):
+        return io.BytesIO(self.data)
+
+
+def weigh(entries):
+    """(requests, bytes up, bytes down) of entries of Proxy.wire; an answer the proxy made up
+    counts its request and not its answer."""
+    return len(entries), sum(len(q) for q, _ in entries), sum(a or 0 for _, a in entries)
 
 
 # ---------- Chromium, always under the machine-wide lock ----------
@@ -608,6 +663,7 @@ def sync(proxy, srv):
         sent = [p for _, p, _, _ in proxy.log[loaded[0]:]]
         if sent != ["/"]:
             return f'expected the one request GET /, the browser sent {sent}'
+        note[0] = "weight: " + weighed(proxy.wire[loaded[0]:])
         return same(r) or pending(r, BASE)
 
     times = []
@@ -694,7 +750,7 @@ def sync(proxy, srv):
             acct = lookup(47, "sync47@example.rs") if logged[0] else []
             session["areg"] = acct[-1] if acct else None
             got = requests()
-            note[0] = "requests: " + ", ".join(got)
+            note[0] = "requests: " + ", ".join(got) + "; weight: " + weighed(proxy.wire[proxy.mark:])
             if got not in [sorted(w) for w in wants]:
                 return f"the requests were {got}, expected {' or '.join(str(sorted(w)) for w in wants)}"
             past = len([a for a in r["asks"] if a["cache"] == "no-cache"])
@@ -854,7 +910,7 @@ def sync(proxy, srv):
     if any(p.startswith("/api/state") for _, p, _, _ in proxy.log):
         bad.append("the page requested /api/state")
         print("  FAIL the page requested /api/state")
-    server_final(srv.binary, people, runner)
+    server_final(srv.binary, people, runner, note)
     return bad + unprotected(proxy)
 
 
@@ -1005,14 +1061,25 @@ def views(proxy, srv):
     return bad + unprotected(proxy)
 
 
-def server_final(binary, people, runner):
+def weighed(entries):
+    """The weight of entries of Proxy.wire as one line: requests, bytes up, bytes down (HTTP only)."""
+    n, up, down = weigh(entries)
+    made_up = sum(1 for _, a in entries if a is None)
+    return f"{n} request(s), {up} B up, {down} B down" + (f" ({made_up} answer(s) made up by the proxy, not counted)" if made_up else "")
+
+
+def server_final(binary, people, runner, note):
     """C: FINAL from the server itself, not from the proxy. A server of its own whose clock
     starts one minute before the last race closes (FAKE_NOW 2027-04-16T07:59, docs/STATE-PROTOCOL.md
     "The final state"); the page is loaded while the state is not final, on the simulated clock,
     so it asks nothing by itself. When the server's own clock has passed the moment (up to 60 s
     of real time: FAKE_NOW has whole minutes), the page's next question is answered FINAL by the
     server (`12<V>`), and after that not one question or timer in an hour of touches, returns and
-    events. A failed step is recorded by `runner` with the failures of parts A and B."""
+    events. Then a second page is loaded after the moment: its one request is GET /, and it asks
+    nothing in an hour. `note` is the line `runner` prints under a step: here the weight of the
+    requests (docs/STATE-PROTOCOL.md, "Measured"). A failed step is recorded by `runner` with the
+    failures of parts A and B."""
+    mark = [0]  # where proxy.wire stood when the measured part began
     print("C: FINAL from the server's clock (FAKE_NOW one minute before the last race closes)")
     data = Path(tempfile.mkdtemp(prefix="marathon-front-final-"))
     shutil.copy(ROOT / "data" / "citizens.csv", data / "citizens.csv")
@@ -1046,6 +1113,8 @@ def server_final(binary, people, runner):
 
         def final(r):
             a = r["asks"]
+            got = proxy.wire[mark[0]:]
+            note[0] = f"weight: the question answered FINAL {weighed(got[:1])}; after it {weighed(got[1:])}"
             if len(a) != 1:
                 return f'{len(a)} questions, expected exactly 1 (the one the server answered FINAL)'
             if a[0].get("status") != 200 or not a[0].get("body", "").startswith("12"):
@@ -1055,10 +1124,34 @@ def server_final(binary, people, runner):
         steps = [
             ("one minute before: the state in the page is not final, one question planned", None, [], before),
             ("the server's clock passes the moment: the next question is answered FINAL, then nothing for an hour",
-             until_final, [["poll"], ["sleep", 1000], ["touch"], ["hide"], ["show"], ["online"], ["pageshow"],
+             lambda: (until_final(), mark.__setitem__(0, len(proxy.wire))), [["poll"], ["sleep", 1000], ["touch"], ["hide"], ["show"], ["online"], ["pageshow"],
                            ["go"], ["close"], ["advance", 3600000]], final),
         ]
         proxy.inject, proxy.on_sync = (SYNC_HEAD, SYNC_TAIL), runner(steps, proxy)
+        chromium_cost(proxy, f"http://127.0.0.1:{proxy.port}/#sim", "390x844", limit=150)
+
+        # A visitor who comes after the moment: the page holds FINAL, so it never asks.
+        def fresh(r):
+            got = proxy.wire[mark[0]:]
+            note[0] = "weight: " + weighed(got)
+            if [q.split(b" ")[1] for q, _ in got] != [b"/"]:
+                return f'expected the one request GET /, the browser sent {[q.split(b" ")[1] for q, _ in got]}'
+            if r["asks"] or r["pend"]:
+                return f'{len(r["asks"])} questions and {len(r["pend"])} planned, expected none'
+            return None
+
+        def idle(r):
+            got = proxy.wire[mark[0]:]
+            note[0] = "weight: " + weighed(got)
+            return f'{len(got)} requests in an hour, expected none' if got or r["asks"] or r["pend"] else None
+
+        steps = [
+            ("a page loaded after the moment: one request (GET /), no question planned", None, [], fresh),
+            ("an hour of that page with touches, returns and events: no request", lambda: mark.__setitem__(0, len(proxy.wire)),
+             [["touch"], ["hide"], ["show"], ["online"], ["pageshow"], ["go"], ["close"], ["advance", 3600000]], idle),
+        ]
+        proxy.on_sync = runner(steps, proxy)
+        mark[0] = len(proxy.wire)
         chromium_cost(proxy, f"http://127.0.0.1:{proxy.port}/#sim", "390x844", limit=150)
     finally:
         if proxy:
@@ -1078,19 +1171,28 @@ def rates(proxy, srv):
     five-digit port, 15 characters), the names of its headers, and the bytes of the answer."""
     hour = 3600000
     out = {}
+    # The idle hour is counted in three parts, so that a visit of two and of five minutes are
+    # weighed as well: from loading to 2 min, 2 to 5 min, 5 to 60 min.
     plan = [  # (key counted from the report after the previous actions, actions)
-        (None, [["advance", hour]]),
-        ("asks_h_idle", [["hide"], ["advance", hour]]),
+        (None, [["advance", 120000]]),
+        ("idle_2min", [["advance", 180000]]),
+        ("idle_5min", [["advance", hour - 300000]]),
+        ("idle_rest", [["hide"], ["advance", hour]]),
         ("asks_h_hidden", [["show"], ["touches", 2000, hour]]),
-        ("asks_h_active", None),
+        ("asks_h_active", [["legacy"]]),
+        ("legacy", None),
     ]
-    fired = [0]
+    fired, parts, start = [0], {}, [len(proxy.wire)]
 
     def on_sync(report):
         k = report["step"]
         key, actions = plan[k]
         if key:
             out[key] = len(report["asks"])
+            # What reached the proxy during this part: the questions (and, in the first part, the
+            # page itself), as the browser sent them and as the server answered.
+            parts[key] = proxy.wire[start[0]:]
+            start[0] = len(proxy.wire)
         if key == "asks_h_hidden":
             out["wakes_h_hidden"] = report["fired"] - fired[0]
         fired[0] = report["fired"]
@@ -1105,6 +1207,12 @@ def rates(proxy, srv):
         chromium_cost(proxy, f"http://127.0.0.1:{proxy.port}/#sim,half", "390x844", limit=150)
     finally:
         proxy.inject, proxy.on_sync = (HEAD, TAIL), None
+    # asks_: questions counted in the page, from loading (2 and 5 minutes, the first hour)
+    out["asks_2min"] = out.pop("idle_2min")
+    out["asks_5min"] = out["asks_2min"] + out.pop("idle_5min")
+    out["asks_h_idle"] = out["asks_5min"] + out.pop("idle_rest")
+    del out["legacy"]
+    out.update(visit_wire(srv, parts))
     raw = proxy.raw_asks[-1]
     out["ask_req_bytes"] = len(raw)
     names = [line.split(b":")[0].decode() for line in raw.split(b"\r\n")[1:] if line]
@@ -1115,6 +1223,54 @@ def rates(proxy, srv):
         while chunk := c.recv(65536):
             answer += chunk
     out["ask_resp_bytes"] = len(answer)
+    return out
+
+
+def visit_wire(srv, parts):
+    """The weight of a first visit and of the old page's requests, from the requests the browser
+    sent during `rates` (docs/STATE-PROTOCOL.md, "Measured"): `_req_` keys are request bytes as the
+    browser sent them, `_resp_` keys the server's whole answer, HTTP only (no TCP/IP).
+
+    The page: the browser's GET / of the first part, answered by this server (46 runners) and
+    sent once more, byte for byte, to a server with no registrations and to one with every place
+    taken (scripts/harness.py, the journal docs/STATE-PROTOCOL.md calls "90 places").
+
+    `legacy`: what the page of docs/BASELINE.md asked, sent by this same browser with the same
+    calls (`fetch('/api/state')` twice, then `fetch('/api/mine')`), so that "before" has measured
+    request bytes too. The answers are this server's; those of the baseline's server are in
+    docs/BASELINE.md. `old_poll_inm` says whether the second question revalidated with
+    If-None-Match, as it should with an ETag and `Cache-Control: no-cache`: through this proxy
+    (whose answers are HTTP/1.0, Python's http.server) Chromium 153 does not, and gets the whole
+    state again (docs/STATE-PROTOCOL.md, "Measured")."""
+    out = {}
+    first = parts["idle_2min"]
+    page = [(q, a) for q, a in first if q.startswith(b"GET / ") or q.startswith(b"GET /#")]
+    if len(page) != 1:
+        raise RuntimeError(f"expected one GET / in the first part, got {[q.split(b' ')[1] for q, _ in first]}")
+    request = page[0][0]
+    out["page_req_bytes"] = len(request)
+    out["page_resp_46"] = page[0][1]
+    old = parts["legacy"]
+    if len(old) != 3:
+        raise RuntimeError(f"expected 3 legacy requests, got {[q.split(b' ')[1] for q, _ in old]}")
+    for empty in (True, False):
+        data = harness.new_data_dir(journal=None if empty else harness.full_journal(srv.binary))
+        other = harness.Server(srv.binary, data).start()
+        try:
+            suffix = "empty" if empty else "full"
+            out["page_resp_" + suffix] = len(exchange(other.port, request))
+            out["old_state_resp_" + suffix] = len(exchange(other.port, old[0][0]))
+        finally:
+            other.stop()
+            shutil.rmtree(data, ignore_errors=True)
+    # The questions of the parts are not weighed here: on the simulated clock they follow each other
+    # within real milliseconds, so the browser answers most of them from its 5 s cache and only a
+    # few reach the proxy. In real time they are at least 7.5 s apart and every one reaches the
+    # server; one of them is weighed below (ask_req_bytes, ask_resp_bytes).
+    out["old_state_req_bytes"], out["old_state_resp_46"] = len(old[0][0]), old[0][1]
+    out["old_poll_req_bytes"], out["old_poll_resp_bytes"] = len(old[1][0]), old[1][1]
+    out["old_poll_inm"] = b"\r\nif-none-match:" in old[1][0].lower()
+    out["old_mine_req_bytes"], out["old_mine_resp_bytes"] = len(old[2][0]), old[2][1]
     return out
 
 

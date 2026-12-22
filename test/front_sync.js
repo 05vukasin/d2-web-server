@@ -162,6 +162,14 @@
     // Log in through the page's own form (acct.js), and log out with its button.
     login: (u, p) => { field('a-u', u); field('a-p', p); document.getElementById('acct').dispatchEvent(new Event('submit', {cancelable: true})); },
     logout: () => document.querySelector('#dlg [data-a="o"]').click(),
+    // What the page of docs/BASELINE.md asked, with the same calls: the state, the state again
+    // (the browser revalidates it with If-None-Match), and the device's own registrations. Sent
+    // past the wrapper, so they are not counted as questions; the proxy weighs them (`cost`).
+    // Each waits a second after the last, so that the browser has finished storing the answer
+    // before the same URL is asked again (the old page waited 15 s).
+    legacy: async () => {
+      for (const u of ['/api/state', '/api/state', '/api/mine']) { await s.real.fetch(u).then(r => r.text()); await wait(1000); }
+    },
     // The requests of the next action are the proxy's log from here (front.py, Proxy.mark).
     mark: () => s.real.fetch('/__mark', {method: 'POST'}),
     // A new registration through the page's form: PRIJAVA (or NOVA PRIJAVA under MOJ QR), then

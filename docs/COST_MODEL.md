@@ -25,27 +25,31 @@ Results computed from inputs are marked **computed**, and inherit the weakest ki
 
 ## 1. The visitor
 
-A visit is one page load and the polling that follows while the tab stays open:
+A visit is one page load and the questions that follow while the tab stays open. The inputs below
+were measured in a real browser by #43 (docs/STATE-PROTOCOL.md, "Measured"); the values they
+replaced are named in the source column.
 
-1. `GET /`, the page: 35,277 bytes on the wire as the response (measured).
-2. `GET /api/state`, the state: 2,782 bytes with every place taken (measured). Once the state is
-   embedded in the page, a visit starts with one request, not two (`visit_requests`).
-3. Every 15 seconds (measured, `static/js/boot.js`), while the tab is visible, `GET /api/state`
-   again; when nothing changed the answer is a `304` of 60 bytes (measured; 74 before #99).
+1. `GET /`, the page with the state inside it: 20,108 bytes on the wire as the response, gzip, with
+   every place taken (measured). The state needs no second request any more (`visit_requests` 1;
+   it was `GET /api/state`, 2,782 bytes).
+2. "Anything new since version N?", `GET /s/<N>`, on a schedule that backs off from 15 s to 300 s
+   while nothing changes (#40): 4 questions in the first 5 minutes after loading (measured), so
+   one every 75 s on average over such a visit. When nothing changed the answer is 60 bytes
+   (measured). The browser's request is 457 bytes (measured), larger than the answer.
 
 With a visit of 5 minutes (assumption) and every tab visible (assumption, the worst case), that is
-20 polls, so 22 requests per visit (computed).
+4 questions, so 5 requests per visit (computed; 22 with the inputs of docs/BASELINE.md).
 
 ### Inputs
 
 | Symbol | Value | Unit | Kind | Source |
 |---|---:|---|---|---|
-| `visit_requests` | 2 | requests | measured | page + state (docs/BASELINE.md); 1 once the state is inside the page |
+| `visit_requests` | 1 | requests | measured | GET / alone, the state inside it (front sync part B, #71); 2 in docs/BASELINE.md (page + state) |
 | `visit_minutes` | 5 | minutes | assumption | how long a tab stays open and visible; the owner may change it |
-| `poll_period_s` | 15 | s | measured | setInterval in static/js/boot.js |
+| `poll_period_s` | 75 | s | measured | 300 s / 4 questions in the first 5 minutes from loading (front cost asks_5min, jitter 1.0, #40); valid for visit_minutes = 5 only; 15 in docs/BASELINE.md |
 | `visible_share` | 1.0 | ratio | assumption | worst case: every open tab is visible and polls |
-| `req_bytes` | 450 | bytes | estimate | a browser's request; the load generator's browser profile is 395 to 439 |
-| `page_resp_bytes` | 35277 | bytes | measured | 35,125 body + 152 head (docs/BASELINE.md) |
+| `req_bytes` | 457 | bytes | measured | one question as Chromium 153 sent it, Host of 15 characters (front cost ask_req_bytes); GET / is 635 (page_req_bytes); was an estimate of 450 |
+| `page_resp_bytes` | 20108 | bytes | measured | GET / gzip at full state, the server's answer to Chromium's own request (front cost page_resp_full, src of a1f296e); 35,277 uncompressed in docs/BASELINE.md |
 | `state_resp_bytes` | 2782 | bytes | measured | 2,646 (docs/BASELINE.md) + 136 of head since #99 (158 before), all places taken |
 | `poll_resp_bytes` | 60 | bytes | measured | the whole 304, and the 204 of GET /s/<current> (#99; 74 in docs/BASELINE.md) |
 | `packets_fixed` | 10 | packets | measured | loopback, 2,000 exchanges, 2026-12-22 |
@@ -128,41 +132,39 @@ $ python3 scripts/capacity.py
 
 | Kind | Response bytes | Segments | Bytes down | Bytes up | Packets |
 |---|---:|---:|---:|---:|---:|
-| page | 35,277 | 25 | 36,793.0 | 1,342.0 | 46.0 |
-| state | 2,782 | 2 | 3,102.0 | 744.0 | 11.5 |
-| poll | 60 | 1 | 328.0 | 718.0 | 10.0 |
+| page | 20,108 | 14 | 21,052.0 | 1,063.0 | 29.5 |
+| poll | 60 | 1 | 328.0 | 725.0 | 10.0 |
 
-#### 2. One visit (5 minutes, 20.0 polls)
+#### 2. One visit (5 minutes, 4.0 polls)
 
 | Requests | Bytes down | Bytes up | CPU microseconds |
 |---:|---:|---:|---:|
-| 22.0 | 46,455.0 | 16,446.0 | 880.0 |
+| 5.0 | 22,364.0 | 3,963.0 | 200.0 |
 
 #### 3. One minute of an open tab
 
 | Requests | Bytes down | Bytes up | CPU microseconds | Memory held between polls |
 |---:|---:|---:|---:|---:|
-| 4.0 | 1,312.0 | 2,872.0 | 160.0 | 0 (no connection stays open) |
+| 0.8 | 262.4 | 580.0 | 32.0 | 0 (no connection stays open) |
 
 #### 4. Limits (new visits per second)
 
 | Resource | Visits per second |
 |---|---:|
-| down | 269.1 (binding) |
-| up | 760.1 |
-| cpu | 795.5 |
-| memory | 54,269.3 |
-| orphans | 1,974.9 |
+| down | 558.9 (binding) |
+| up | 3,154.2 |
+| cpu | 3,500.0 |
+| memory | 172,409.5 |
+| orphans | 7,278.1 |
 
-Binding resource: **down**, 269.1 new visits per second; 80,723 visitors present at the same time (Little's law: rate x 5 minutes); 5,920 requests per second.
+Binding resource: **down**, 558.9 new visits per second; 167,680 visitors present at the same time (Little's law: rate x 5 minutes); 2,795 requests per second.
 
-Connections in flight per (visit per second): 2.0741; memory per (visit per second): 14,876 bytes; memory available: 807,297,024 bytes.
+Connections in flight per (visit per second): 0.5628; memory per (visit per second): 4,682 bytes; memory available: 807,297,024 bytes.
 
 #### 5. Warnings
 
 These inputs are not measurements; any limit that depends on them is illustrative:
 
-- `req_bytes` = 450 (estimate)
 - `cpu_us_page` = 40 (placeholder)
 - `cpu_us_state` = 40 (placeholder)
 - `cpu_us_poll` = 40 (placeholder)
@@ -174,14 +176,16 @@ These inputs are not measurements; any limit that depends on them is illustrativ
 - `max_tw_buckets` = 4,096 (estimate)
 - `max_orphans` = 4,096 (estimate)
 
-What it says (computed): the downstream link runs out first, at about 269 new visits per second on
-an assumed 100 Mbit/s, about 80,700 visitors present at once. Of the 46,455 bytes a visit moves
-towards the visitor, 39,895 (86 %) are the page and the state; the page alone is 36,793 because it is
-sent uncompressed. A `304` poll moves 328 bytes down and 718 up (computed), and the server's own 60
-bytes (measured) are a small part of that exchange: making the answer smaller gains little, asking
-less often gains more (`--set poll_period_s=60` raises the downstream limit from 269.1 to 301.0,
-computed). Sending the page compressed with the state inside
-(`--set visit_requests=1 --set page_resp_bytes=12549`) raises it to 631.5 (computed).
+What it says (computed): the downstream link still runs out first, now at about 559 new visits per
+second on an assumed 100 Mbit/s (269 with the inputs of docs/BASELINE.md), about 168,000 visitors
+present at once. Of the 22,364 bytes a visit moves towards the visitor, 21,052 (94 %) are the page;
+the four questions are 1,312. The assumptions it rests on: a 100 Mbit/s link each way (the
+reference machine's virtual link is not the limit; the public test's uplink is, and nobody has
+measured it), a visit of 5 minutes, every tab visible, one fresh TCP connection per request over
+IPv4 with timestamps and no loss, no cache in front of the server, and the question's 457 B for
+every request (the page's own request is 635 B, so a visit sends 178 B more upstream than the
+model says). With `--set link_mbit_down=1000 --set link_mbit_up=1000` the binding resource
+becomes the CPU, whose inputs are placeholders (#116).
 
 ## 4. What "theoretical limit" means, per resource
 
