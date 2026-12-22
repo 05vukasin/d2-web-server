@@ -1,7 +1,8 @@
 """Durability checks of the journal (data/registrations.log): its checksummed format, the repair
 of an unfinished last record, the refusal to start on damage or on an old format, one server per
-data folder, kill -9 in the middle of a burst of registrations, and a write that fails half way
-as on a full disk.
+data folder, kill -9 in the middle of a burst of registrations, a write that fails half way
+as on a full disk, and the rewrite of the journal to its live content (at start, and after 256
+dead records while running) with a crash and a full disk at every point of it.
 
 test/e2e.py calls `run(binary)`; every check here uses data folders of its own. The checksums
 are verified with `zlib.crc32`, an implementation independent of src/crc32.rs, so these checks
@@ -82,6 +83,7 @@ def run(binary):
         kill_test(binary, folders)
         full_disk(binary, folders)
         print(f"  (lock, kill and full-disk checks took {time.monotonic() - started:.1f} s)")
+        rewrite(binary, folders)
     finally:
         for data in folders:
             shutil.rmtree(data, ignore_errors=True)
@@ -350,3 +352,194 @@ def full_disk(binary, folders):
         srv.stop()
     check("full disk: after a restart exactly the successful registration is there",
           num is not None and listed == [num], (num, listed))
+
+
+# ---- The rewrite (#10) --------------------------------------------------------------------------
+
+PASSWORD = "correct horse 79"
+NEW = JOURNAL + ".new"
+
+
+def session_cookie(headers):
+    """`s=<token>; HttpOnly; ...` -> {"Cookie": "s=<token>"}"""
+    return {"Cookie": headers.get("set-cookie", "").split(";")[0]}
+
+
+def fields(line):
+    return line.split(b"\t")
+
+
+def rewrite(binary, folders):
+    """A journal with every kind of record (registrations, a VIP place, an edit, an account, a
+    cancellation) is rewritten at the next start. Then: what a crash at every point of the
+    rewrite leaves behind, a full disk during it, and the rewrite while running."""
+    print("journal rewrite")
+    data = fresh(folders)
+    path = data / JOURNAL
+    srv = Server(binary, data)
+    srv.start()
+    try:
+        codes, who = {}, {}
+        for p in PEOPLE[:3]:
+            d = register(srv, p)[2]
+            codes[d["registration"]["num"]] = d["code"]
+            who[d["registration"]["num"]] = p
+        status, h, d = srv.json("POST", "/api/account/register",
+                                {**LATER, "username": "nikola_79", "password": PASSWORD})
+        cookie = session_cookie(h)
+        d = srv.json("POST", "/api/account/reg", {"race": "10", "shirt": "M", "package": "vip"}, cookie)[2]
+        vip_num = d["registration"]["num"]
+        edit_status, _, d = srv.json("POST", "/api/account/reg/edit", {"num": vip_num, "race": "42", "shirt": "XL"},
+                                     cookie)
+        cancelled = max(codes)  # the highest half-marathon number: the counter has passed it
+        cancel_status = srv.json("POST", "/api/mine/cancel", {"num": cancelled, "code": codes[cancelled]})[0]
+        state = srv.request("GET", "/api/state")[2]
+        mine = srv.json("GET", "/api/account/me", headers=cookie)[2]
+    finally:
+        srv.stop()
+    old = path.read_bytes()
+    last_seq = int(fields(read_journal(path)[-1])[1])
+    check("rewrite: the history has seven changes, among them an edit and a cancellation",
+          status == 201 and edit_status == 200 and cancel_status == 200 and last_seq == 7,
+          (status, edit_status, cancel_status, last_seq))
+
+    srv.start()
+    try:
+        new = path.read_bytes()
+        state_after = srv.request("GET", "/api/state")[2]
+        status, h, _ = srv.json("POST", "/api/account/login", {"username": "nikola_79", "password": PASSWORD})
+        mine_after = srv.json("GET", "/api/account/me", headers=session_cookie(h))[2]
+        later = register(srv, PEOPLE[3])[2].get("registration", {}).get("num")
+        grown = read_journal(path)
+    finally:
+        srv.stop()
+    lines = new.splitlines(keepends=True)
+    gone = who[cancelled]
+    check("rewrite: after a restart the journal holds only the header, the account and the live registrations",
+          len(lines) == 1 + 1 + 3 and all(crc_ok(l) for l in lines)
+          and [l[:2] for l in lines] == [b"H\t", b"A\t", b"R\t", b"R\t", b"R\t"], [l[:12] for l in lines])
+    check("rewrite: a cancelled person's JMBG and e-mail are gone from the file after a restart",
+          gone["jmbg"].encode() not in new and gone["email"].encode() not in new
+          and gone["jmbg"].encode() in old, gone["name"])
+    check("rewrite: the same public state (registrations, VIP mark, edited race) after the rewrite",
+          state_after == state and f'[{d["registration"]["num"]},"{LATER["name"]}",2,1]'.encode() in state,
+          (state, state_after))
+    check("rewrite: the user logs in with the same password and sees the same edited registration",
+          status == 200 and mine_after == mine and [(r["race"], r["shirt"]) for r in mine["registrations"]] == [("42", "XL")],
+          (status, mine, mine_after))
+    check("rewrite: start numbers continue after a rewrite (the cancelled number is not given again)",
+          later == cancelled + 1, (later, cancelled))
+    base_seq = int(fields(lines[0])[3])
+    check("rewrite: the version continues after a rewrite",
+          base_seq == last_seq and all(int(fields(l)[1]) == base_seq for l in lines[1:])
+          and int(fields(grown[-1])[1]) == base_seq + 1 == last_seq + 1 and grown[:-1] == lines,
+          (base_seq, last_seq, grown[-1][:12]))
+
+    crash_points(binary, folders, old, new, state)
+    full_disk_during_rewrite(binary, folders, old, new, state, later)
+    while_running(binary, folders)
+    check("rewrite: no registrations.log.new is left in any data folder",
+          not any((f / NEW).exists() for f in folders), [str(f) for f in folders if (f / NEW).exists()])
+
+
+def crash_points(binary, folders, old, new, state):
+    """kill -9 cannot lose what was written (the kernel keeps it), so the folder after a kill at
+    any point of the rewrite is one of these: the old journal and a .new holding any prefix of
+    the new one (steps 1 and 2: unlink, create, write, fsync), or the new journal alone (after
+    the rename). Each is started once; the server must list the same state and end up with
+    exactly the new journal, byte for byte. A power cut adds nothing: the new file is synced
+    before the rename, and an unsynced rename leaves the old name, as in the first case."""
+    ends = [0]
+    for line in new.splitlines(keepends=True):
+        ends.append(ends[-1] + len(line))
+    cuts = set(ends) | {e + 1 for e in ends[:-1]} | {e - 1 for e in ends[1:]}
+    cuts |= {(a + b) // 2 for a, b in zip(ends, ends[1:])}
+    cuts.add(None)  # None: the rename has happened, only the new journal is there
+    bad = []
+    for cut in sorted(cuts, key=lambda c: -1 if c is None else c):
+        data = fresh(folders)
+        (data / JOURNAL).write_bytes(new if cut is None else old)
+        if cut is not None:
+            (data / NEW).write_bytes(new[:cut])
+        srv = Server(binary, data)
+        srv.start()
+        try:
+            listed = srv.request("GET", "/api/state")[2]
+        finally:
+            srv.stop()
+        if listed != state or (data / JOURNAL).read_bytes() != new or (data / NEW).exists():
+            bad.append(cut)
+    check(f"rewrite: kill -9 at any point of it leaves the old or the new journal, never a mix "
+          f"({len(cuts)} crash points)", not bad, bad)
+
+
+def full_disk_during_rewrite(binary, folders, old, new, state, later):
+    """The rewrite at start, with one byte less room than the new journal needs (RLIMIT_FSIZE,
+    as in `full_disk`): the write into .new fails half way. The old journal stays in use and the
+    server runs. The new file is always smaller than the old one, so this limit can only hit
+    the rewrite; while running, the same code (`replace_file`) handles the same error."""
+    data = fresh(folders)
+    path = data / JOURNAL
+    path.write_bytes(old)
+    hard = resource.getrlimit(resource.RLIMIT_FSIZE)[1]
+
+    def limited():
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (len(new) - 1, hard))
+
+    srv = Server(binary, data)
+    srv.start(preexec_fn=limited)
+    try:
+        listed = srv.request("GET", "/api/state")[2]
+        check("rewrite on a full disk: the server runs on the old journal, untouched",
+              listed == state and path.read_bytes() == old and not (data / NEW).exists(),
+              (path.stat().st_size, len(old)))
+        resource.prlimit(srv.proc.pid, resource.RLIMIT_FSIZE, (resource.RLIM_INFINITY, hard))
+        num = register(srv, PEOPLE[3])[2].get("registration", {}).get("num")
+        appended = read_journal(path)
+    finally:
+        srv.stop()
+    check("rewrite on a full disk: once there is room, the next change is appended to the old journal",
+          num == later and b"".join(appended[:-1]) == old and int(fields(appended[-1])[1]) == 8, (num, later))
+    srv.start()
+    try:
+        listed = numbers(srv)
+    finally:
+        srv.stop()
+    check("rewrite on a full disk: the next start rewrites it", num in listed
+          and len(read_journal(path)) == len(new.splitlines()) + 1, listed)
+
+
+def while_running(binary, folders):
+    """One person registers and cancels 140 times, alternating between the half marathon and the
+    10 km race (70 numbers of each block, so no race runs out). Every 256 dead records the
+    journal is rewritten without a restart."""
+    started = time.monotonic()
+    data = fresh(folders)
+    path = data / JOURNAL
+    srv = Server(binary, data)
+    srv.start()
+    sizes, ok = [], True
+    try:
+        for i in range(140):
+            p = {**PEOPLE[0], "race": ("21", "10")[i % 2], "shirt": "M"}
+            status, _, d = srv.json("POST", "/api/register", p)
+            ok = ok and status == 201
+            if status == 201:
+                num = d["registration"]["num"]
+                ok = ok and srv.json("POST", "/api/mine/cancel", {"num": num, "code": d["code"]})[0] == 200
+            if i % 10 == 9:
+                sizes.append(len(read_journal(path)))
+        header = read_journal(path)[0]
+        acked = [register(srv, p)[2].get("registration", {}).get("num") for p in PEOPLE[1:3]]
+        srv.proc.kill()  # SIGKILL, right after the rewrite and two more registrations
+        srv.proc.wait()
+        srv.start()
+        listed = numbers(srv)
+    finally:
+        srv.stop()
+    check("rewrite: the journal never exceeds live + 256 records while running",
+          ok and all(n <= 256 + 1 for n in sizes) and int(fields(header)[3]) > 0, (ok, sizes, header[:30]))
+    check("rewrite: kill -9 right after a rewrite loses nothing",
+          None not in acked and sorted(listed) == sorted(acked), (acked, listed))
+    print(f"  (the 140 cycles and the kill took {time.monotonic() - started:.1f} s)")

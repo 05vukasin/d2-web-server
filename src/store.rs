@@ -18,6 +18,11 @@ use crate::{assets, crypto, date, jmbg};
 /// The front end turns the code into a message for the visitor.
 pub struct Rejection(pub u16, pub &'static str);
 
+/// While running, the journal is rewritten to its live content (`State::to_events`) as soon as it
+/// holds this many records more than that. At rest it therefore holds at most live + 255 records
+/// and the header; at start it is rewritten after any dead record at all.
+const COMPACT_AFTER: usize = 256;
+
 struct State {
     regs: Vec<Registration>,
     /// Where the search for the next start number begins, per race. Numbers go up inside the
@@ -64,10 +69,28 @@ impl App {
 
         let citizens = Citizens::open(dir)?;
 
-        let Opened { journal, header, records } = Journal::open(dir)?;
+        let Opened { mut journal, header, records } = Journal::open(dir)?;
         let mut state = State { regs: Vec::new(), next: header.next, accounts: Vec::new() };
         for record in &records {
             state.apply(&record.event);
+            // A snapshot record (written by a rewrite, seq == base_seq) moved a counter as a new
+            // registration does, to the number after its own. The counters had moved further,
+            // past numbers of registrations that were cancelled and are no longer in the file:
+            // the header holds where they stood.
+            if record.seq == header.base_seq {
+                state.next = header.next;
+            }
+        }
+        // After any restart the file holds only the header and the live content. An error before
+        // the rename leaves the old journal, complete and in use, so the server still starts
+        // (on a full disk, for instance); an error after it closes the journal, and a journal
+        // that refuses every change is better found out now than at the first registration.
+        if journal.records() > state.live() {
+            if let Err(e) = journal.rewrite(&state.to_events(), state.next) {
+                if journal.failed() {
+                    return Err(e);
+                }
+            }
         }
         let (extra, big) = citizens.counts();
         println!(
@@ -106,7 +129,19 @@ impl App {
         let version = self.log(event)?;
         state.apply(event);
         self.published.publish(prepare(state, version));
+        self.compact_if_needed(state);
         Ok(())
+    }
+
+    /// Rewrites the journal once it holds `COMPACT_AFTER` records more than the live content.
+    /// Called by `commit` with the state write lock held, after the change is in memory, so
+    /// `to_events` already contains it. An error is printed by `rewrite` and not returned: the
+    /// change is safely in the old journal and the client is told it succeeded.
+    fn compact_if_needed(&self, state: &State) {
+        let mut journal = self.journal.lock().unwrap(); // `rewrite` never panics: never poisoned
+        if journal.records() >= state.live() + COMPACT_AFTER {
+            let _ = journal.rewrite(&state.to_events(), state.next);
+        }
     }
 
     /// A new registration. Returns it together with the secret token, which the server does not keep.
@@ -472,6 +507,21 @@ impl App {
 }
 
 impl State {
+    /// The live content as journal events: every account, then every registration in list
+    /// order. This is the definition of "live": replaying these events on top of the header's
+    /// next start numbers (`state.next`) must rebuild exactly this state. A topic that adds an
+    /// event type or a field to the state keeps that rule here. Cancellations and edits are
+    /// already folded into the registrations they changed.
+    fn to_events(&self) -> Vec<Event> {
+        let accounts = self.accounts.iter().map(|a| Event::AccountCreated(a.clone()));
+        accounts.chain(self.regs.iter().map(|r| Event::Registered(r.clone()))).collect()
+    }
+
+    /// How many records `to_events` gives.
+    fn live(&self) -> usize {
+        self.accounts.len() + self.regs.len()
+    }
+
     /// Whether one more account with this username and JMBG may be added. Called twice by
     /// `create_account`: first under the read lock, then again under the write lock.
     fn can_add_account(&self, username: &str, jmbg: &str) -> Result<(), Rejection> {
@@ -779,6 +829,125 @@ mod tests {
         assert!(json.contains(r#"[202,"Goran ",1,1]"#), "the VIP edit is replayed: {}", json);
         assert_eq!(state.next, next, "start numbers continue where they stopped");
         drop(state);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn to_events_rebuilds_the_state() {
+        let mut state = empty_state();
+        for event in [
+            Event::Registered(reg(101, Race::Half)),
+            Event::Registered(reg(102, Race::Half)),
+            Event::Registered(Registration { vip: true, ..reg(201, Race::Ten) }),
+            Event::Cancelled { num: 102, at: 1_800_000_000 },
+        ] {
+            state.apply(&event);
+        }
+        let mut again = empty_state();
+        for event in state.to_events() {
+            again.apply(&event);
+        }
+        again.next = state.next; // what the header carries
+        let fields = |s: &State| s.regs.iter().map(|r| r.journal_fields()).collect::<Vec<_>>();
+        assert_eq!(fields(&again), fields(&state));
+        assert_eq!(again.regs.iter().map(|r| r.num).collect::<Vec<_>>(), [101, 201]);
+        assert_eq!(again.public_json(), state.public_json());
+    }
+
+    fn account(id: u32, username: &str, password: &str) -> Account {
+        // Few rounds: the test checks that the hash survives, not that it is slow.
+        let salt = format!("{:032x}", id);
+        Account {
+            id,
+            username: username.to_string(),
+            hash: accounts::hash_password(password, &salt, 1000),
+            salt,
+            rounds: 1000,
+            jmbg: format!("{:013}", id),
+            first: "Ana".to_string(),
+            last: "Petrović".to_string(),
+            email: format!("a{}{}example.rs", id, '@'),
+            created: 1_800_000_000,
+        }
+    }
+
+    /// Everything the server knows survives a rewrite at start and one while running: the
+    /// registrations with VIP marks and edited values, the accounts with their passwords, the
+    /// next start number of every race (also after a block wrapped), and the version.
+    #[test]
+    fn rewrite_keeps_the_state_and_the_version() {
+        let dir = std::env::temp_dir().join(format!("d2-store-{}-rewrite", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        crypto::init().unwrap(); // a new journal's id is random; every Linux has /dev/urandom
+        let path = dir.to_str().unwrap(); // temp_dir is valid UTF-8 here
+
+        type Seen = (u64, String, [u16; 3], Vec<u16>, Vec<String>, Vec<String>);
+        let seen = |app: &App| -> Seen {
+            let state = app.state.read().unwrap();
+            (
+                app.journal.lock().unwrap().seq(),
+                state.public_json().0,
+                state.next,
+                Race::ALL.iter().map(|r| state.next_number(*r)).collect(),
+                state.regs.iter().map(|r| r.journal_fields()).collect(),
+                state.accounts.iter().map(|a| a.journal_fields()).collect(),
+            )
+        };
+        let before = {
+            let app = App::open(path).unwrap();
+            let mut state = app.state.write().unwrap();
+            for event in [
+                Event::AccountCreated(account(1, "ana_90", "correct horse 1")),
+                Event::Registered(reg(199, Race::Half)), // the counter wraps to 101
+                Event::Registered(reg(101, Race::Half)),
+                Event::Registered(reg(102, Race::Half)),
+                Event::Cancelled { num: 102, at: 1_800_000_000 }, // the counter stays at 103
+                Event::Registered(Registration { vip: true, ..reg(201, Race::Ten) }),
+                Event::Edited { old: 201, new: 301, race: Race::Full, shirt: Shirt::XL },
+                Event::Registered(reg(202, Race::Ten)),
+                Event::Cancelled { num: 202, at: 1_800_000_000 }, // the 10 km counter stays at 203
+                Event::AccountCreated(account(2, "bojan", "battery staple 2")),
+            ] {
+                app.commit(&mut state, &event).unwrap();
+            }
+            drop(state);
+            seen(&app)
+        };
+        assert_eq!(before.0, 10);
+        assert_eq!(before.3, [103, 203, 302], "the numbers a server without a rewrite gives");
+
+        let app = App::open(path).unwrap(); // 10 records, 5 live: rewritten at start
+        assert_eq!(app.journal.lock().unwrap().records(), 5);
+        assert_eq!(seen(&app), before);
+        let state = app.state.read().unwrap();
+        assert!(accounts::password_matches(&state.accounts[1], "battery staple 2"));
+        assert!(state.regs.iter().any(|r| r.num == 301 && r.vip && r.shirt == Shirt::XL));
+        drop(state);
+        // The next change gets the next version, as without the rewrite.
+        let version = {
+            let mut state = app.state.write().unwrap();
+            app.commit(&mut state, &Event::Cancelled { num: 101, at: 1_800_000_000 }).unwrap();
+            app.journal.lock().unwrap().seq()
+        };
+        assert_eq!(version, 11);
+
+        // While running: register and cancel until COMPACT_AFTER dead records pile up.
+        let mut state = app.state.write().unwrap();
+        let mut most = 0;
+        for _ in 0..COMPACT_AFTER {
+            let num = state.next_number(Race::Ten);
+            app.commit(&mut state, &Event::Registered(reg(num, Race::Ten))).unwrap();
+            app.commit(&mut state, &Event::Cancelled { num, at: 1_800_000_000 }).unwrap();
+            most = most.max(app.journal.lock().unwrap().records());
+        }
+        let records = app.journal.lock().unwrap().records();
+        assert!(most < state.live() + COMPACT_AFTER, "rewritten as soon as {} records are dead", COMPACT_AFTER);
+        assert!(records < 2 * COMPACT_AFTER, "the file was rewritten at least once: {}", records);
+        drop(state);
+        let running = seen(&app);
+        assert_eq!(running.0, 11 + 2 * COMPACT_AFTER as u64);
+        drop(app);
+        assert_eq!(seen(&App::open(path).unwrap()), running);
         let _ = fs::remove_dir_all(dir);
     }
 
