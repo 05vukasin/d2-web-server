@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 
 use crate::exchange::{exchange, Failure};
 use crate::hist::Hist;
+use crate::limits::Kernel;
 
 /// The request kinds of the scenario `mix`, in the order of `Plan::requests`.
 pub const MIX: [&str; 4] = ["page", "state", "register-full", "state-304"];
@@ -243,15 +244,19 @@ fn worker(plan: &Plan, shared: &Shared) -> Totals {
     totals
 }
 
-/// Runs the plan. Returns the merged totals, the length of the measured window and the number
-/// of scheduled requests that were never started (open loop; 0 in closed loop).
-pub fn run(plan: &Plan) -> (Totals, Duration, u64) {
+/// Runs the plan. Returns the merged totals, the length of the measured window, the number
+/// of scheduled requests that were never started (open loop; 0 in closed loop) and what the
+/// kernel's counters did during the run.
+pub fn run(plan: &Plan) -> (Totals, Duration, u64, Kernel) {
     let threads = match plan.mode {
         Mode::Closed { conns } => conns,
         Mode::Open { workers, .. } => workers,
     };
     let shared = Shared { counter: AtomicU64::new(0), start: OnceLock::new(), barrier: Barrier::new(threads + 1) };
     let mut totals = Totals::new();
+    // The kernel's counters just before the first worker exists and just after the last one
+    // has stopped; reading /proc takes a moment, so neither reading is inside the measured window.
+    let before = Kernel::read();
     let mut start = Instant::now();
     thread::scope(|scope| {
         let mut handles = Vec::with_capacity(threads);
@@ -274,6 +279,7 @@ pub fn run(plan: &Plan) -> (Totals, Duration, u64) {
             totals.merge(&h.join().expect("a worker thread panicked"));
         }
     });
+    let kernel = Kernel::read().minus(&before);
     let measured = match plan.limit {
         Limit::Time(d) => d,
         // With a count there is no window: report the wall time of the whole run.
@@ -290,11 +296,29 @@ pub fn run(plan: &Plan) -> (Totals, Duration, u64) {
         }
         _ => 0,
     };
-    (totals, measured, dropped)
+    (totals, measured, dropped, kernel)
+}
+
+/// True when the kernel, not the server, limited the run: a full accept or SYN queue, a
+/// retransmitted handshake (each costs one second), a connection reset for lack of memory, or
+/// the generator running out of local ports. Every one of these is 0 in a healthy run.
+pub fn os_limited(delta: &Kernel, err_ports: u64) -> bool {
+    [delta.listen_overflows, delta.listen_drops, delta.reqq_drops, delta.reqq_cookies, delta.syn_retrans, delta.abort_mem]
+        .iter()
+        .any(|v| v.is_some_and(|n| n > 0))
+        || err_ports > 0
 }
 
 /// The one result line. Fields are always all present and always in this order.
-pub fn format_line(scenario: &str, headers: &str, plan: &Plan, totals: &Totals, measured: Duration, dropped: u64) -> String {
+pub fn format_line(
+    scenario: &str,
+    headers: &str,
+    plan: &Plan,
+    totals: &Totals,
+    measured: Duration,
+    dropped: u64,
+    kernel: &Kernel,
+) -> String {
     let (mode, conns, rate, workers) = match plan.mode {
         Mode::Closed { conns } => ("closed", conns, 0, 0),
         Mode::Open { rate, workers } => ("open", 0, rate, workers),
@@ -311,7 +335,7 @@ pub fn format_line(scenario: &str, headers: &str, plan: &Plan, totals: &Totals, 
          err_connect={} err_timeout={} err_reset={} err_ports={} err_malformed={} err_length={} \
          err_status={} err_other={} req_bytes={} resp_bytes={} bytes_out={} bytes_in={} \
          p50_us={} p90_us={} p99_us={} p999_us={} max_us={} mean_us={} conn_p50_us={} conn_p99_us={} \
-         svc_p50_us={} svc_p99_us={} lag_p99_us={} late={} dropped={dropped}",
+         svc_p50_us={} svc_p99_us={} lag_p99_us={} late={} dropped={dropped} {} os_limited={}",
         plan.warmup.as_secs_f64(),
         totals.issued,
         totals.requests(),
@@ -340,6 +364,8 @@ pub fn format_line(scenario: &str, headers: &str, plan: &Plan, totals: &Totals, 
         svc.percentile(99.0),
         totals.lag.percentile(99.0),
         totals.late,
+        kernel.delta_fields(),
+        os_limited(kernel, e[Failure::Ports.index()]) as u8,
     )
 }
 
@@ -398,14 +424,18 @@ mod tests {
         t.bytes_out = 3 * 439;
         t.bytes_in = 3 * 74;
         let p = plan("127.0.0.1:1".parse().unwrap(), Mode::Closed { conns: 2 }, Limit::Count(6));
-        let line = format_line("state-304", "browser", &p, &t, Duration::from_secs(2), 0);
+        let k = Kernel { passive_opens: Some(7), out_rsts: Some(1), conntrack: Some(-2), ..Kernel::default() };
+        let line = format_line("state-304", "browser", &p, &t, Duration::from_secs(2), 0, &k);
         assert_eq!(
             line,
             "run mode=closed scenario=state-304 headers=browser conns=2 rate=0 workers=0 warmup_s=0 \
              duration_s=2.000 issued=7 requests=6 ok=3 rps=1.5 err_connect=1 err_timeout=0 err_reset=0 \
              err_ports=0 err_malformed=0 err_length=0 err_status=2 err_other=0 req_bytes=439 resp_bytes=74 \
              bytes_out=1317 bytes_in=222 p50_us=20 p90_us=30 p99_us=30 p999_us=30 max_us=30 mean_us=20 \
-             conn_p50_us=5 conn_p99_us=5 svc_p50_us=20 svc_p99_us=30 lag_p99_us=0 late=0 dropped=0"
+             conn_p50_us=5 conn_p99_us=5 svc_p50_us=20 svc_p99_us=30 lag_p99_us=0 late=0 dropped=0 \
+             k_listen_overflows=na k_listen_drops=na k_reqq_drops=na k_reqq_cookies=na k_syn_retrans=na \
+             k_retrans_segs=na k_tw_overflow=na k_abort_mem=na k_attempt_fails=na k_estab_resets=na \
+             k_out_rsts=1 k_passive_opens=7 k_conntrack=-2 os_limited=0"
         );
     }
 
@@ -440,7 +470,7 @@ mod tests {
         // Open loop: about 60 of the 300 requests were due during the stall, and each is charged
         // from its due time, so the corrected p90 is large while the service time stays small.
         let open = plan(stalling_server(), Mode::Open { rate: 200, workers: 64 }, Limit::Time(Duration::from_millis(1500)));
-        let (t, _, dropped) = run(&open);
+        let (t, _, dropped, _) = run(&open);
         assert!(t.ok >= 280, "ok={}", t.ok);
         assert_eq!(dropped, 0);
         assert!(t.latency.percentile(90.0) >= 100_000, "open p90={}", t.latency.percentile(90.0));
@@ -449,7 +479,7 @@ mod tests {
         // Closed loop: the stall holds at most the two connections that were open, so it is
         // two slow samples among 200 and p90 does not see it.
         let closed = plan(stalling_server(), Mode::Closed { conns: 2 }, Limit::Count(200));
-        let (t, _, _) = run(&closed);
+        let (t, _, _, _) = run(&closed);
         assert_eq!(t.ok, 200);
         assert!(t.latency.percentile(90.0) < 50_000, "closed p90={}", t.latency.percentile(90.0));
     }
