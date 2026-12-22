@@ -10,6 +10,7 @@ Every check prints one line. The exit code is 0 only if all of them pass.
 It needs nothing but the Python standard library (zbarimg, if installed, adds one more check).
 """
 import calendar
+import csv
 import gzip
 import http.client
 import json
@@ -873,12 +874,45 @@ def section_page_state(binary):
         if srv:
             srv.stop()
         shutil.rmtree(folder, ignore_errors=True)
+    # The races filled one registration at a time, in the order of scripts/harness.py
+    # (`fill_all`), and the gzip page decoded after EVERY registration (#72): about 90 different
+    # states, each a different fixed Huffman block for HEAD + state in front of the same tail.
     sys.path.insert(0, str(ROOT / "scripts"))
     import harness
-    data = harness.new_data_dir(journal=harness.full_journal(str(binary)))
+    data = harness.new_data_dir()
     srv = Server(binary, data)
     srv.start()
     try:
+        with open(harness.CITIZENS, encoding="utf-8") as f:
+            citizens = list(csv.DictReader(f))
+        tried = {"sat": set(), "sun": set()}
+        states, wrong = 0, []
+        for race in srv.json("GET", "/api/state")[2]["races"]:
+            km, day = race["km"], "sat" if race["km"] in harness.SATURDAY else "sun"
+            need = race["capacity"] - race["taken"]
+            for i, c in enumerate(citizens):
+                if need <= 0:
+                    break
+                if c["jmbg"] in tried[day]:
+                    continue
+                tried[day].add(c["jmbg"])
+                status, _, _ = srv.json("POST", "/api/register", {
+                    "name": f'{c["first_name"]} {c["last_name"]}', "jmbg": c["jmbg"],
+                    "email": f'runner{c["jmbg"][-5:]}@example.rs', "race": km,
+                    "shirt": harness.SHIRTS[i % len(harness.SHIRTS)]})
+                if status != 201:
+                    continue  # an age rule of the race, say: the next person
+                need -= 1
+                states += 1
+                plain = srv.request("GET", "/")[2]
+                gz = srv.request("GET", "/", headers={"Accept-Encoding": BROWSER_ENCODING})[2]
+                state = raw_answer(srv.port, "/s").split(b"\r\n\r\n", 1)[1]
+                decoded = gunzip_all(gz)
+                if (SLOT + state + b"</script>" not in plain or decoded.get("gzip -t", b"ok") != b"ok"
+                        or any(v != plain for k, v in decoded.items() if k != "gzip -t")):
+                    wrong.append((states, {k: (v if isinstance(v, (str, Exception)) else len(v)) for k, v in decoded.items()}))
+        check(f"the gzip page decodes to the plain page with the state after every one of {states} registrations",
+              states >= 90 and not wrong, (states, wrong[:3]))
         races = srv.json("GET", "/api/state")[2]["races"]
         check("every regular place is taken", all(r["taken"] == r["capacity"] for r in races), races)
         page_carries_state(srv, "every place taken")
