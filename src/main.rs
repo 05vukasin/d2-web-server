@@ -22,6 +22,7 @@ mod pool;
 #[allow(dead_code)] // used by the API from the next change on
 mod qr;
 mod receipt;
+mod request;
 mod router;
 mod store;
 #[allow(unsafe_code)]
