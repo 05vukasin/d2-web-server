@@ -88,8 +88,9 @@ use it, or at once when you switch to it (it asks then if its last question is o
 
 **8. Wrong input.** Change one thing at a time in step 7's command, with `race=42`:
 `jmbg=0101990715558` (wrong control digit) → `{"error":"bad_jmbg"}`; `email=ana@example` →
-`{"error":"bad_email"}`; `name=Ana Marković` → `{"error":"name_mismatch"}`; `jmbg=0101990715565`
-(valid, but nobody in the database) → `{"error":"unknown_citizen"}`. In the page the same mistakes
+`{"error":"bad_email"}`; `name=Ana Marković` → `{"error":"not_verified"}`; `jmbg=0101990715565`
+(valid, but nobody in the database) → the same `{"error":"not_verified"}`, byte for byte, so the
+answer never tells whether a JMBG exists. In the page the same mistakes
 mark the field red before anything is sent. *Say:* the page's check only saves a round trip; the
 server decides.
 

@@ -46,6 +46,11 @@ pub struct Request<'a> {
     /// How many `CF-Connecting-IP` lines the request had (counting stops at 255). A proxy writes
     /// exactly one; two mean that one of them came from somebody else.
     pub connecting_ip_count: u8,
+    /// `Sec-Fetch-Site`: where the browser says the request comes from (`same-origin`,
+    /// `same-site`, `cross-site`, `none`). The browser writes it itself and page script cannot
+    /// set or change it; `router::route` refuses a POST whose value is not `same-origin`. The
+    /// first value counts. `None` for a client that does not send it (curl, an old browser).
+    pub fetch_site: Option<&'a [u8]>,
     pub body: &'a [u8],
     /// Head plus body: how much of the buffer this request used.
     pub consumed: usize,
@@ -146,6 +151,7 @@ pub fn parse(buf: &[u8]) -> Parsed<'_> {
     let mut forwarded_proto: Option<&[u8]> = None;
     let mut connecting_ip = None;
     let mut connecting_ip_count: u8 = 0;
+    let mut fetch_site = None;
     let mut content_length: Option<usize> = None;
 
     let mut pos = 0; // start of the next line
@@ -212,6 +218,11 @@ pub fn parse(buf: &[u8]) -> Parsed<'_> {
                     Err(status) => return Parsed::Invalid(status),
                 }
             }
+            14 if name.eq_ignore_ascii_case(b"Sec-Fetch-Site") => {
+                if fetch_site.is_none() {
+                    fetch_site = Some(value);
+                }
+            }
             15 if name.eq_ignore_ascii_case(b"Accept-Encoding") => {
                 if accept_encoding.is_none() {
                     accept_encoding = Some(value);
@@ -264,6 +275,7 @@ pub fn parse(buf: &[u8]) -> Parsed<'_> {
         forwarded_https: forwarded_proto == Some(&b"https"[..]),
         connecting_ip,
         connecting_ip_count,
+        fetch_site,
         body,
         consumed: head_len + n,
     })
@@ -374,6 +386,7 @@ mod tests {
             forwarded_https: false,
             connecting_ip: None,
             connecting_ip_count: 0,
+            fetch_site: None,
             body: b"",
             consumed,
         }
@@ -471,6 +484,17 @@ mod tests {
                     connecting_ip: Some(b"198.51.100.7"),
                     connecting_ip_count: 2,
                     ..get(b"/", "/", "", 83)
+                },
+            ),
+            (
+                "Sec-Fetch-Site: the first value is kept, next to a Content-Length of the same length",
+                b"POST /api/lookup HTTP/1.1\r\nsec-fetch-site: cross-site\r\nContent-Length: 1\r\nSec-Fetch-Site: same-origin\r\n\r\nx"
+                    .to_vec(),
+                Request {
+                    method: Method::Post,
+                    fetch_site: Some(b"cross-site"),
+                    body: b"x",
+                    ..get(b"/api/lookup", "/api/lookup", "", 106)
                 },
             ),
             (

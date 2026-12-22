@@ -163,6 +163,18 @@ S_EMPTY_BODY = b"110\n30,1807945200,120,5 40,1807977600,120,5 20,1808028000,120,
 S_NOTHING_NEW = b"HTTP/1.1 204 \r\nConnection:close\r\nCache-Control:max-age=5\r\n\r\n"
 
 
+def raw_post(port, path, form, headers=""):
+    """The whole answer to one form POST, read off the socket until the server closes it, so that
+    two answers can be compared byte for byte. `headers`: extra lines, each ending with CR LF."""
+    body = urllib.parse.urlencode(form).encode()
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as s:
+        s.sendall(f"POST {path} HTTP/1.1\r\nHost: x\r\n{headers}Content-Length: {len(body)}\r\n\r\n".encode() + body)
+        data = b""
+        while chunk := s.recv(65536):
+            data += chunk
+    return data
+
+
 def raw_answer(port, path, method="GET"):
     """The whole answer to one GET (or `method`), read off the socket until the server closes it."""
     with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
@@ -396,6 +408,7 @@ def main():
     section_page_state(binary)
     section_rate_limits(binary)
     section_connection_cap(binary)
+    section_cross_site(binary)
     print(f"\n{'ALL PASSED' if not failures else 'FAILED: ' + ', '.join(failures)}")
     sys.exit(1 if failures else 0)
 
@@ -552,9 +565,14 @@ def run(srv):
     status, _, d = srv.json("POST", "/api/register", {**ANA, "race": "21", "shirt": "M", "email": "ana@example"})
     check("bad e-mail is rejected", (status, d["error"]) == (400, "bad_email"), (status, d))
     status, _, d = srv.json("POST", "/api/register", {**ANA, "race": "21", "shirt": "M", "name": "Ana Petrovic"})
-    check("name must match the citizens database", (status, d["error"]) == (403, "name_mismatch"), (status, d))
+    check("name must match the citizens database", (status, d["error"]) == (403, "not_verified"), (status, d))
     status, _, d = srv.json("POST", "/api/register", {**ANA, "race": "21", "shirt": "M", "jmbg": "0101990715549"})
-    check("valid JMBG that is not in the database", (status, d.get("error")) in [(403, "unknown_citizen"), (400, "bad_jmbg")], (status, d))
+    check("valid JMBG that is not in the database", (status, d.get("error")) == (403, "not_verified"), (status, d))
+    # #63: the two failures must not be told apart, or a wrong name would reveal that a JMBG exists.
+    wrong_name = raw_post(srv.port, "/api/register", {**ANA, "race": "21", "shirt": "M", "name": "Ana Petrovic"})
+    unknown_jmbg = raw_post(srv.port, "/api/register", {**ANA, "race": "21", "shirt": "M", "jmbg": "0101990715549"})
+    check("a wrong name and an unknown JMBG get the same answer, byte for byte",
+          wrong_name == unknown_jmbg and wrong_name.endswith(b'\r\n\r\n{"error":"not_verified"}'), (wrong_name, unknown_jmbg))
     status, _, d = srv.json("POST", "/api/register", {**ANA, "race": "5", "shirt": "M"})
     check("unknown race is rejected", (status, d["error"]) == (400, "bad_race"), (status, d))
     status, _, d = srv.json("POST", "/api/register", {**ANA, "race": "21", "shirt": "XXL"})
@@ -578,6 +596,7 @@ def run(srv):
     check("status is open", reg.get("status") == "open", reg)
     check("receipt lists the required fields", all(x in d.get("receipt", "") for x in ["Startni broj", "101", "Petrović", ANA["jmbg"], ANA["email"], "17.04.2027. 09:00", "Startnina"]), d.get("receipt"))
     ana_cookie, ana_code = cookie_of(h), d.get("code", "")
+    check("the answer with the code is not stored (Cache-Control: no-store)", h.get("cache-control") == "no-store", h)
     check("cookie is HttpOnly and limited to /api/mine", "httponly" in h.get("set-cookie", "").lower() and "Path=/api/mine" in h.get("set-cookie", ""), h.get("set-cookie"))
 
     print("QR code")
@@ -814,20 +833,22 @@ def big_file(binary):
         check("the last serial number and the last names in the lists decode correctly",
               status == 201 and d.get("registration", {}).get("name") == "Živka Čolić", (status, d))
         status, d = register("0101990720038", "Goran Petrović")
-        check("a wrong name for a person in citizens.bin is a name mismatch",
-              (status, d.get("error")) == (403, "name_mismatch"), (status, d))
+        # Since #63 a wrong name and an unknown JMBG give the same `not_verified`; that the decoder
+        # tells them apart is in the unit tests of src/citizens.rs.
+        check("a wrong name for a person in citizens.bin is not verified",
+              (status, d.get("error")) == (403, "not_verified"), (status, d))
         status, d = register("0101990710008", "Stefan Mitrović")
-        check("a free serial number is an unknown citizen", (status, d.get("error")) == (403, "unknown_citizen"), (status, d))
+        check("a free serial number is not verified", (status, d.get("error")) == (403, "not_verified"), (status, d))
         status, d = register("0101990730106", "Stefan Mitrović")
-        check("a region the file does not hold is an unknown citizen",
-              (status, d.get("error")) == (403, "unknown_citizen"), (status, d))
+        check("a region the file does not hold is not verified",
+              (status, d.get("error")) == (403, "not_verified"), (status, d))
         answers = [register(j, "Stefan Mitrović") for j in ("3112989710102", "0301990710104")]
-        check("days before and after the file are unknown citizens",
-              all((s, d.get("error")) == (403, "unknown_citizen") for s, d in answers), answers)
+        check("days before and after the file are not verified",
+              all((s, d.get("error")) == (403, "not_verified") for s, d in answers), answers)
         milica = register("0101990715557", "Milica Jovanović")
         ana = register("0101990715557", "Ana Petrović", "10")
         check("citizens.csv wins over citizens.bin",
-              (milica[0], milica[1].get("error")) == (403, "name_mismatch") and ana[0] == 201, (milica, ana))
+              (milica[0], milica[1].get("error")) == (403, "not_verified") and ana[0] == 201, (milica, ana))
     finally:
         if srv is not None and srv.proc is not None:
             srv.stop()
@@ -929,6 +950,51 @@ def section_page_state(binary):
         races = srv.json("GET", "/api/state")[2]["races"]
         check("every regular place is taken", all(r["taken"] == r["capacity"] for r in races), races)
         page_carries_state(srv, "every place taken")
+    finally:
+        srv.stop()
+        shutil.rmtree(data, ignore_errors=True)
+
+
+def section_cross_site(binary):
+    """POSTs a browser marks as sent from another site (#63, `router::cross_site`), on a server of
+    its own: refused before any work, while our own page (`same-origin`), a client without the
+    header and curl go through, and the lookup and the registration still work for them."""
+    print("cross-site requests")
+    data = Path(tempfile.mkdtemp(prefix="marathon-e2e-cross-"))
+    shutil.copy(ROOT / "data" / "citizens.csv", data / "citizens.csv")
+    srv = Server(binary, data)
+    srv.start()
+    try:
+        v0, list0 = version(srv), api_list(srv)
+        refused = {site: srv.json("POST", "/api/register", {**ANA, "race": "21", "shirt": "M"}, {"Sec-Fetch-Site": site})
+                   for site in ("cross-site", "same-site", "none")}
+        check("a cross-site POST is refused with 403 cross_site (also same-site and none)",
+              all((s, d) == (403, {"error": "cross_site"}) for s, _, d in refused.values()), refused)
+        check("a refused POST changes nothing", (version(srv), api_list(srv)) == (v0, list0), (version(srv), api_list(srv)))
+        status, _, d = srv.json("POST", "/api/lookup", {"jmbg": ANA["jmbg"], "email": ANA["email"]}, {"Sec-Fetch-Site": "cross-site"})
+        check("a cross-site lookup is refused", (status, d) == (403, {"error": "cross_site"}), (status, d))
+        status, _, d = srv.json("POST", "/api/account/login", {"username": "nobody", "password": "whatever1"},
+                                {"Sec-Fetch-Site": "cross-site"})
+        check("a cross-site log-in is refused before any password is hashed", (status, d) == (403, {"error": "cross_site"}), (status, d))
+        status, _, d = srv.json("GET", "/api/mine", headers={"Sec-Fetch-Site": "cross-site"})
+        check("a cross-site GET is not refused", (status, d) == (200, []), (status, d))
+
+        status, h, d = srv.json("POST", "/api/register", {**ANA, "race": "21", "shirt": "M"}, {"Sec-Fetch-Site": "same-origin"})
+        check("a same-origin POST registers (201)", status == 201 and d.get("registration", {}).get("num") == 101, (status, d))
+        status, _, d = srv.json("POST", "/api/register", {**PETAR, "race": "21", "shirt": "M"})
+        check("a POST without the header registers (201)", status == 201 and d.get("registration", {}).get("num") == 102, (status, d))
+        status, _, found = srv.json("POST", "/api/lookup", {"jmbg": ANA["jmbg"], "email": ANA["email"]}, {"Sec-Fetch-Site": "same-origin"})
+        check("an honest visitor's lookup still finds the registration",
+              status == 200 and [f.get("num") for f in found] == [101], (status, found))
+        if shutil.which("curl"):
+            r = subprocess.run(["curl", "-s", "-w", "\n%{http_code}", "--data-urlencode", f"jmbg={PETAR['jmbg']}",
+                                "--data-urlencode", f"email={PETAR['email']}", f"http://127.0.0.1:{srv.port}/api/lookup"],
+                               capture_output=True, text=True, timeout=10)
+            body, _, code = r.stdout.rpartition("\n")
+            found = json.loads(body) if code == "200" else body
+            check("curl (no Sec-Fetch-Site) gets its lookup", code == "200" and [f.get("num") for f in found] == [102], r.stdout)
+        else:
+            print("  skip curl (no Sec-Fetch-Site) gets its lookup (curl is not installed)")
     finally:
         srv.stop()
         shutil.rmtree(data, ignore_errors=True)
@@ -1126,8 +1192,9 @@ def section_lookup(srv):
     status, _, d = srv.json("POST", "/api/lookup", {"jmbg": ANA["jmbg"], "email": "ana@example"})
     check("lookup rejects a malformed e-mail", (status, d) == (400, {"error": "bad_email"}), (status, d))
     status, _, found = srv.json("POST", "/api/lookup", {"jmbg": ANA["jmbg"], "email": ANA["email"]})
-    keys = {"num", "name", "race", "shirt", "fee", "ref", "status"}
+    keys = {"num", "name", "race", "shirt", "fee", "status"}
     check("lookup lists number, race, shirt, fee and status", status == 200 and found and keys <= set(found[0]), (status, found))
+    check("lookup does not reveal the payment reference", found and all("ref" not in f for f in found), found)
     # Marko is in the citizens file but has not registered (yet: the race for the last places comes later).
     status, _, found = srv.json("POST", "/api/lookup", {"jmbg": "1206985714747", "email": "marko@example.rs"})
     check("lookup of a person with no registration is an empty list", (status, found) == (200, []), (status, found))
@@ -1306,7 +1373,11 @@ def section_accounts(srv, people):
     status, _, d = call("POST", "/api/account/register", {**a, "password": "short"})
     check("account: a short password is rejected", (status, d) == (400, {"error": "bad_password"}), (status, d))
     status, _, d = call("POST", "/api/account/register", {**a, "name": people[71]["name"]})
-    check("account: a wrong name for the JMBG is rejected", (status, d) == (403, {"error": "name_mismatch"}), (status, d))
+    check("account: a wrong name for the JMBG is rejected", (status, d) == (403, {"error": "not_verified"}), (status, d))
+    wrong_name = raw_post(srv.port, "/api/account/register", {**a, "name": people[71]["name"]})
+    unknown_jmbg = raw_post(srv.port, "/api/account/register", {**a, "jmbg": "0101990715565"})
+    check("account: a wrong name and an unknown JMBG get the same answer, byte for byte",
+          wrong_name == unknown_jmbg and wrong_name.endswith(b'\r\n\r\n{"error":"not_verified"}'), (wrong_name, unknown_jmbg))
 
     _, h_before, state_before = srv.request("GET", "/api/state")
     status, h, d = call("POST", "/api/account/register", a)

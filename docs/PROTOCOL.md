@@ -46,12 +46,12 @@ the lookup's do not.
 | `GET /` | | `200` the page (gzip when `Accept-Encoding` allows), `ETag`, `304` on a match | | |
 | `GET /api/state` | | `200 {"races":[{"km","start","local","capacity","taken"}...],"vip":5,"list":[[num,"name",race,(1 if VIP)]...]}` (`"skew"` with `FAKE_NOW`), `ETag`, `304` | | |
 | `GET /s` | | `200` the same state as lines ([STATE-PROTOCOL.md](STATE-PROTOCOL.md)) | | |
-| `POST /api/register` | `name, jmbg, email, race, shirt` | `201 {"registration":{...},"code":"<32 hex>","receipt":"...","v":<version>}` | `400 bad_race, bad_shirt, bad_jmbg, bad_email`; `403 unknown_citizen, name_mismatch`; `409 closed, full, day_taken`; `500 storage` | sets `p<num>` |
+| `POST /api/register` | `name, jmbg, email, race, shirt` | `201 {"registration":{...},"code":"<32 hex>","receipt":"...","v":<version>}` | `400 bad_race, bad_shirt, bad_jmbg, bad_email`; `403 not_verified`; `409 closed, full, day_taken`; `500 storage` | sets `p<num>` |
 | `GET /api/mine` | | `200 [registration...]` for every valid `p<num>` cookie | | reads `p<num>` |
 | `POST /api/mine/cancel` | `num`, optional `code` | `200 {"ok":true,"v":<version>}` | `400 missing_num`; `403 missing_code, bad_code`; `409 cancel_closed`; `500 storage` | reads and deletes `p<num>` |
 | `GET /api/mine/receipt/<num>` | | `200` text file `potvrda-<num>.txt`, with the code | `403` / `404` plain text | reads `p<num>` |
-| `POST /api/lookup` | `jmbg, email` | `200 [registration...]` without `qr` | `400 bad_jmbg, bad_email` | |
-| `POST /api/account/register` | `username, password, name, jmbg, email` | `201 {"account":{"username","name"},"registrations":[...],"v":<version>}` | `400 bad_username, bad_password, bad_jmbg, bad_email`; `403 unknown_citizen, name_mismatch`; `409 username_taken, jmbg_taken`; `503 accounts_full`; `500 storage` | sets `s` |
+| `POST /api/lookup` | `jmbg, email` | `200 [registration...]` without `ref` and `qr` | `400 bad_jmbg, bad_email` | |
+| `POST /api/account/register` | `username, password, name, jmbg, email` | `201 {"account":{"username","name"},"registrations":[...],"v":<version>}` | `400 bad_username, bad_password, bad_jmbg, bad_email`; `403 not_verified`; `409 username_taken, jmbg_taken`; `503 accounts_full`; `500 storage` | sets `s` |
 | `POST /api/account/login` | `username, password` | `200 {"account":{...},"registrations":[...]}`, the body of `me` | `403 bad_login`; `500 storage` | sets `s` |
 | `POST /api/account/logout` | | `200 {"ok":true}`, always | | deletes `s` |
 | `GET /api/account/me` | | `200 {"account":{...},"registrations":[...]}` | `401 no_session` | reads `s` |
@@ -60,9 +60,12 @@ the lookup's do not.
 | `POST /api/account/reg/cancel` | `num` | `200 {"ok":true,"v":<version>}` | `401 no_session`; `400 missing_num`; `404 no_registration`; `409 cancel_closed`; `500 storage` | reads `s` |
 | `GET /api/account/receipt/<num>` | | `200` text file `potvrda-<num>.txt`, no code | `401 no_session`; `404 no_registration` | reads `s` |
 | `HEAD` of any path | | the `GET` answer's status and headers, no body | | |
+| any `POST` with `Sec-Fetch-Site` present and not `same-origin` | | | `403 cross_site`, before anything else | |
 
 A registration object: `{"num":101,"name":"Ana Petrović","race":"21","shirt":"M","vip":false,
-"fee":true,"ref":"B79DD7D0","status":"open"}`, plus `"qr"` when own. `status` is `open`, `locked`
+"fee":true,"ref":"B79DD7D0","status":"open"}`, plus `"qr"`, when own. The lookup's have neither
+`ref` nor `qr`: JMBG and e-mail are enough to ask, so the answer shows status only, not the
+payment reference the cash desk accepts. `status` is `open`, `locked`
 or `finished`. `"v"` is the version of the public state the change made, the number the line
 format carries ([STATE-PROTOCOL.md](STATE-PROTOCOL.md), "The visitor's own changes"): with it and
 the registration in the answer the page updates its own copy and asks nothing more. The routes are in `router::route` (`src/router.rs`) and `account_api::route`
@@ -166,8 +169,8 @@ Every code in `src/` (all are `Rejection(status, code)`), with the text the page
 | `bad_password` | 400 | shorter than 8 or longer than 128 bytes | Lozinka mora imati najmanje 8 znakova. |
 | `missing_num` | 400 | `num` missing or not a number | none: the generic "Nešto nije u redu. Pokušaj ponovo." |
 | `no_session` | 401 | no cookie `s`, or the session ended | Prijavi se ponovo. |
-| `unknown_citizen` | 403 | JMBG not in the citizens database | JMBG nije u bazi građana. |
-| `name_mismatch` | 403 | the name does not belong to the JMBG | Ime i prezime ne odgovaraju JMBG-u. |
+| `not_verified` | 403 | the JMBG is not in the citizens database, or the name does not belong to it (one answer for both, so that it does not tell whether a JMBG exists) | Ime, prezime i JMBG se ne slažu sa bazom građana. |
+| `cross_site` | 403 | a `POST` the browser marks as sent from another site (a fixed answer of `src/errors.rs`, not a `Rejection`) | none: the page's own requests are `same-origin` and never get it |
 | `missing_code` | 403 | cancel without a cookie and without a code | none: the generic text |
 | `bad_code` | 403 | no such number, or the code does not fit | Prijava nije pronađena ili kod nije ispravan. |
 | `bad_login` | 403 | unknown user or wrong password (same answer) | Pogrešno korisničko ime ili lozinka. |
