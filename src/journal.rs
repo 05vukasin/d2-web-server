@@ -23,9 +23,11 @@
 //!   the public state, but it is a change all the same and takes a sequence number like any other.
 //!
 //! `seq` is the version of the state a record produces; the first change ever made has seq 1. The
-//! header's `base_seq` is the version described by the "snapshot records": zero or more `R`
-//! records right after the header with `seq == base_seq`. After them every record has a seq one
-//! higher than the one before. A missing or repeated line therefore cannot go unnoticed.
+//! header's `base_seq` is the version described by the "snapshot records": zero or more `A` and
+//! `R` records right after the header with `seq == base_seq`. After them every record has a seq
+//! one higher than the one before. A missing or repeated line therefore cannot go unnoticed.
+//! Snapshot records exist only in a file written by `Journal::rewrite`: the live accounts and
+//! registrations of version `base_seq`, without the history that led to them.
 //!
 //! The server writes one record per write call and waits for the disk before the next one, so a
 //! crash can leave at most one unfinished record, and only at the very end (a "torn tail").
@@ -229,9 +231,10 @@ struct SeqCheck {
 }
 
 impl SeqCheck {
-    fn accept(&mut self, seq: u64, is_registration: bool) -> Result<(), &'static str> {
+    /// `may_be_snapshot`: the record is of a kind a rewrite writes (`R` or `A`).
+    fn accept(&mut self, seq: u64, may_be_snapshot: bool) -> Result<(), &'static str> {
         // Snapshot records exist only after a rewrite, so never with base_seq 0.
-        if self.in_snapshot && is_registration && self.base > 0 && seq == self.base {
+        if self.in_snapshot && may_be_snapshot && self.base > 0 && seq == self.base {
             return Ok(());
         }
         self.in_snapshot = false;
@@ -304,8 +307,9 @@ fn interpret(payload: &[u8], line_no: usize, out: &mut Scan, seqs: &mut SeqCheck
                 return Err("bad account");
             }
             let account = Account::from_journal(&f[2..]).ok_or("bad account")?;
-            // Snapshot records after the header are registrations only, so `false` here.
-            seqs.accept(seq, false)?;
+            // A rewrite keeps every account (nothing ever removes one), so an account may be a
+            // snapshot record too.
+            seqs.accept(seq, true)?;
             out.records.push(Record { seq, event: Event::AccountCreated(account) });
             Ok(())
         }
@@ -367,6 +371,8 @@ fn number(s: &str) -> Option<u64> {
 
 /// The journal's name inside the data directory.
 pub const FILE_NAME: &str = "registrations.log";
+/// The name a rewritten journal is written under before it is renamed over `FILE_NAME`.
+pub const NEW_FILE_NAME: &str = "registrations.log.new";
 
 /// The open journal: one file handle for reading at start and appending afterwards.
 pub struct Journal {
@@ -375,10 +381,8 @@ pub struct Journal {
     /// The data directory, kept open: a directory is synced through a handle to it, and this
     /// handle holds the exclusive lock that keeps a second server out of the folder. The kernel
     /// ties the lock to the open handle, so the field must live (never be reopened or dropped) as
-    /// long as the server runs. Nothing reads it after `open`, hence the `allow`.
-    #[allow(dead_code)]
+    /// long as the server runs. `rewrite` syncs it after renaming the new journal into place.
     dir: File,
-    #[allow(dead_code)] // read by the later durability tasks
     path: PathBuf,
     id: String,
     /// Sequence number of the last record (`base_seq` if there is none): the version of the state.
@@ -422,6 +426,10 @@ impl Journal {
             Err(std::fs::TryLockError::Error(e)) => return Err(e),
         }
         let path = dir.join(FILE_NAME);
+        // A leftover of a rewrite that a crash interrupted before its rename (step 2 of
+        // `rewrite`). The journal itself is complete, so the leftover is not needed; it is
+        // deleted at once because it may hold the JMBG and e-mail of people who have cancelled.
+        remove_if_present(&dir.join(NEW_FILE_NAME))?;
         // One handle for both reading and appending. Mode 0600 (applied only when the file is
         // created here): the journal holds JMBGs and e-mail addresses, other local users must
         // not read it.
@@ -557,9 +565,131 @@ impl Journal {
     }
 
     /// Records in the file, the header not counted.
-    #[allow(dead_code)] // read by the rewrite task, which compares it with the live registrations
     pub fn records(&self) -> usize {
         self.records
+    }
+
+    /// True after a write error that could not be undone: no further changes until a restart.
+    pub fn failed(&self) -> bool {
+        self.failed
+    }
+
+    /// Replaces the file by `header + events`: the same journal id, `base_seq` = the current
+    /// version, the given next start numbers, then every event with `seq == base_seq`. The
+    /// version does not change: the next `append` gets `seq() + 1`, as it would have without the
+    /// rewrite. `events` must rebuild the current state when replayed on top of `next`
+    /// (`State::to_events` in src/store.rs).
+    ///
+    /// The caller holds the state write lock (or the server is not listening yet), so no other
+    /// record can be appended in between. The work done under it: encoding `events.len()`
+    /// records in memory, then the seven system calls of `replace_file` and the close of the
+    /// old handle.
+    ///
+    /// On an error before the rename the old journal stays in use and nothing is lost. On an
+    /// error after the rename the journal is marked failed (see `replace_file`). Either way the
+    /// outcome is printed here, so callers only need to look at `failed()`.
+    pub fn rewrite(&mut self, events: &[Event], next: [u16; 3]) -> io::Result<()> {
+        if self.failed {
+            return Err(io::Error::other("the journal is closed after a write error"));
+        }
+        let mut content = encode_header(&Header { id: self.id.clone(), base_seq: self.seq, next });
+        for event in events {
+            match encode_event(self.seq, event) {
+                Ok(line) => content.extend_from_slice(&line),
+                Err(e) => {
+                    // Nothing was written yet. Cannot happen for events that were appended once.
+                    eprintln!("journal: rewriting failed ({}); continuing with the old file", e);
+                    return Err(e);
+                }
+            }
+        }
+        match self.replace_file(&content) {
+            Ok(file) => {
+                let removed = self.records - events.len().min(self.records);
+                // The old handle is closed here; its file has no name any more and is freed.
+                self.file = file;
+                self.len = content.len() as u64;
+                self.records = events.len();
+                println!("journal: rewritten, {} records removed, version {}", removed, self.seq);
+                Ok(())
+            }
+            Err(e) if self.failed => {
+                eprintln!(
+                    "journal: the rewritten journal may not be on disk ({}); no further changes are \
+                     accepted until the server is restarted",
+                    e
+                );
+                Err(e)
+            }
+            Err(e) => {
+                eprintln!("journal: rewriting failed ({}); continuing with the old file", e);
+                Err(e)
+            }
+        }
+    }
+
+    /// Puts `content` in place of the journal, atomically, and returns a handle to the new file
+    /// (read and append, like the one `open` makes). The steps and what a crash (kill -9 or a
+    /// power cut) at any point leaves at the next start:
+    ///
+    /// 1. delete a leftover `registrations.log.new`;
+    /// 2. create it (mode 0600, `create_new`), write `content` with one `write_all`, fsync it;
+    /// 3. rename it over `registrations.log`;
+    /// 4. fsync the directory, so the rename itself is on disk.
+    ///
+    /// | Crash                    | On disk at the next start              | Result                       |
+    /// |--------------------------|----------------------------------------|------------------------------|
+    /// | during 1 or 2            | old journal, maybe a partial `.new`    | old journal; `.new` deleted  |
+    /// | between 3 and 4, or in 4 | the name leads to the old or the new file | both: same state, same version |
+    /// | after 4                  | new journal                            | as intended                  |
+    ///
+    /// rename(2) replaces the name in one step: at no moment, and after no crash, does the name
+    /// lead to a mix of the two files or to nothing. The new file is synced before the rename,
+    /// so the name can never lead to a file whose content is not on disk yet.
+    ///
+    /// System calls, when the kernel takes the whole buffer at once: unlink, openat, write,
+    /// fsync, rename, fsync (directory): six; `rewrite` adds the close of the old handle.
+    ///
+    /// An error in 1 to 3 deletes `.new` (best effort) and leaves the journal untouched. An error
+    /// in 4 comes after the rename, which may then be lost in a power cut together with any
+    /// record appended to the new file: `self.failed` is set, as after a write that could not be
+    /// undone in `append`.
+    fn replace_file(&mut self, content: &[u8]) -> io::Result<File> {
+        let new_path = self.path.with_file_name(NEW_FILE_NAME);
+        let placed: io::Result<File> = (|| {
+            remove_if_present(&new_path)?;
+            // Not `File::create`: it would truncate whatever the name leads to, a symlink
+            // included. And O_APPEND cannot be combined with truncation anyway. Delete first,
+            // then O_CREAT | O_EXCL, which never opens an existing file.
+            let mut file =
+                OpenOptions::new().read(true).append(true).create_new(true).mode(0o600).open(&new_path)?;
+            file.write_all(content)?;
+            // Before the rename: renaming a file whose data is not on disk can leave an empty
+            // journal after a power cut.
+            file.sync_all()?;
+            std::fs::rename(&new_path, &self.path)?;
+            Ok(file)
+        })();
+        let file = match placed {
+            Ok(file) => file,
+            Err(e) => {
+                let _ = std::fs::remove_file(&new_path); // the old journal never changed
+                return Err(e);
+            }
+        };
+        if let Err(e) = self.dir.sync_all() {
+            self.failed = true;
+            return Err(e);
+        }
+        Ok(file)
+    }
+}
+
+/// Deletes a file; a file that is not there is not an error.
+fn remove_if_present(path: &Path) -> io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
     }
 }
 
@@ -929,6 +1059,83 @@ mod tests {
         let e = Event::Registered(reg(101, Race::Half, &"x".repeat(600), &"y".repeat(400), "a@example.rs"));
         let err = encode_event(1, &e).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    /// A data folder of its own under the system temporary directory, empty.
+    fn temp_folder(test: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("d2-journal-{}-{}", std::process::id(), test));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap(); // the temporary directory is writable
+        crypto::init().unwrap(); // a new journal's id is random; every Linux has /dev/urandom
+        dir
+    }
+
+    #[test]
+    fn rewrite_keeps_version_and_next_numbers() {
+        let dir = temp_folder("rewrite");
+        let live = reg(102, Race::Half, "Bojan", "Ilić", "b@example.rs");
+        let id = {
+            let mut j = Journal::open(&dir).unwrap().journal;
+            j.append(&Event::Registered(reg(101, Race::Half, "Ana", "Petrović", "a@example.rs"))).unwrap();
+            j.append(&Event::Registered(live.clone())).unwrap();
+            j.append(&Event::AccountCreated(account(1))).unwrap();
+            j.append(&Event::Cancelled { num: 101, at: 1_800_000_600 }).unwrap();
+            let events = [Event::AccountCreated(account(1)), Event::Registered(live.clone())];
+            j.rewrite(&events, [103, 201, 301]).unwrap();
+            assert_eq!((j.seq(), j.records()), (4, 2));
+            assert!(!dir.join(NEW_FILE_NAME).exists());
+            j.id().to_string()
+        };
+        let opened = Journal::open(&dir).unwrap();
+        assert_eq!(opened.header, Header { id, base_seq: 4, next: [103, 201, 301] });
+        let seqs: Vec<u64> = opened.records.iter().map(|r| r.seq).collect();
+        assert_eq!(seqs, [4, 4]);
+        match (&opened.records[0].event, &opened.records[1].event) {
+            (Event::AccountCreated(a), Event::Registered(r)) => {
+                assert_eq!(a.journal_fields(), account(1).journal_fields());
+                assert_eq!(r.journal_fields(), live.journal_fields());
+            }
+            other => panic!("expected an account and a registration, got {:?}", other),
+        }
+        let mut j = opened.journal;
+        assert_eq!(j.seq(), 4);
+        assert_eq!(j.append(&Event::Cancelled { num: 102, at: 1_800_000_700 }).unwrap(), 5);
+        // A second rewrite of a file that already starts with snapshot records.
+        j.rewrite(&[Event::AccountCreated(account(1))], [103, 201, 301]).unwrap();
+        drop(j);
+        let opened = Journal::open(&dir).unwrap();
+        assert_eq!((opened.header.base_seq, opened.journal.seq(), opened.records.len()), (5, 5, 1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leftover_new_file_is_removed_at_open() {
+        let dir = temp_folder("leftover");
+        let journal = {
+            let mut j = Journal::open(&dir).unwrap().journal;
+            j.append(&Event::Registered(reg(101, Race::Half, "Ana", "Petrović", "a@example.rs"))).unwrap();
+            drop(j);
+            std::fs::read(dir.join(FILE_NAME)).unwrap()
+        };
+        // What a crash in the middle of step 2 leaves: half a new journal next to the old one.
+        std::fs::write(dir.join(NEW_FILE_NAME), &journal[..30]).unwrap();
+        let opened = Journal::open(&dir).unwrap();
+        assert!(!dir.join(NEW_FILE_NAME).exists());
+        assert_eq!((opened.records.len(), opened.journal.seq()), (1, 1));
+        assert_eq!(std::fs::read(dir.join(FILE_NAME)).unwrap(), journal);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A snapshot may hold accounts and registrations; anything else with seq == base_seq is
+    /// out of order.
+    #[test]
+    fn only_accounts_and_registrations_are_snapshot_records() {
+        let mut bytes = encode_header(&header(3));
+        bytes.extend(line(3, Event::AccountCreated(account(1))));
+        bytes.extend(line(3, Event::Registered(reg(101, Race::Half, "Ana", "Petrović", "a@example.rs"))));
+        assert_eq!(scan(&bytes).verdict, Verdict::Clean);
+        bytes.extend(line(3, Event::Cancelled { num: 101, at: 1_800_000_600 }));
+        assert_eq!(scan(&bytes).verdict, Verdict::Foreign { line: 4, reason: "sequence number out of order" });
     }
 
     #[test]

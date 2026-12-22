@@ -169,5 +169,11 @@ trace of a crash in the middle of a write that no client was told about, is cut 
 kept in `data/registrations.log.cut`. Damage anywhere else, or a journal in the old format without
 checksums, makes the server refuse to start with exit status 3 instead of guessing, and the file is
 left untouched for a person to restore or repair.
+At every start, and while running as soon as 256 records are no longer needed (cancellations,
+edits and the registrations they replaced), the journal is rewritten to its live content: a header
+that keeps the version and the next start number of every race, then the accounts and the live
+registrations. The new file is written as `data/registrations.log.new`, synced and renamed over the
+journal, so after a crash at any point the journal is the old one or the new one, never a mix; a
+cancelled person's JMBG and e-mail address leave the file at the next rewrite.
 
 Third-party code: see [THIRD_PARTY.md](THIRD_PARTY.md).
