@@ -10,6 +10,6 @@
 # key           limit     measured                 rule
 exe.file        630784  # measured 614656 B        x 1.02, rounded up to a multiple of 4096; +40440 B with accounts and sessions (#19)
 exe.loaded      626688  # measured 611273 B        x 1.02, rounded up to a multiple of 4096; grew with #19 like exe.file
-map.exe         620     # measured 516 to 612 kB   the executable's mappings (612 kB when all of it is resident) + 8 kB, see FOOTPRINT.md
+map.exe         640     # measured 516 to 620 kB   how much of the executable is resident; at most the whole file, so it follows the limit of exe.file (616 kB) + 24 kB
 proc.rss_anon   560     # measured 448 kB          x 1.25, rounded up to a multiple of 4 kB
 proc.threads    17      # measured 17              exactly: the main thread and 16 workers
