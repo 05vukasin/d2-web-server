@@ -3,22 +3,29 @@
 
   ./scripts/dev.sh footprint            builds, then runs `report .bin/server`
   ./scripts/dev.sh footprint symbols    builds an unstripped copy, then runs `symbols` on it
+  ./scripts/dev.sh footprint conn [N]   builds, then runs `conn .bin/server N` (default 10,000)
 
   python3 scripts/footprint.py report  BINARY
   python3 scripts/footprint.py symbols BINARY
+  python3 scripts/footprint.py conn    BINARY [N]
 
 `report` prints one `key value unit` line per number, in three blocks (executable, process at
 start, process after a fixed amount of work). The keys are fixed: other scripts parse them.
+`conn` measures the memory one open connection costs, in the kernel and in the server.
 See docs/FOOTPRINT.md for what each key means. It needs nothing but the Python standard library.
 """
 import http.client
 import os
+import resource
+import socket
+import statistics
 import shutil
 import struct
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -263,6 +270,206 @@ def report(shown):
         shutil.rmtree(data, ignore_errors=True)
 
 
+# ---------------------------------------------------------------- memory per connection
+
+PAGE = os.sysconf("SC_PAGE_SIZE")
+# Message sizes for `conn.kernel.queued.<size>` (docs/FOOTPRINT.md says where each comes from):
+# a 304 answer, a browser request, the state, the page compressed, the page as it is today.
+QUEUED_SIZES = (74, 500, 2800, 13751, 35277)
+# Closing with SO_LINGER {on, 0 s} sends a reset instead of the usual goodbye, so no socket
+# lingers in TIME_WAIT. Otherwise every round would leave N client ports blocked for a minute,
+# and four rounds of 10,000 would run out of the 28,000 local ports.
+RESET_ON_CLOSE = struct.pack("ii", 1, 0)
+
+
+def sysctl(name):
+    return Path("/proc/sys/net/ipv4/" + name).read_text().split()
+
+
+def meminfo():
+    """Slab and SUnreclaim from /proc/meminfo, in bytes."""
+    kb = kb_fields("/proc/meminfo")
+    return kb["Slab"] * 1024, kb["SUnreclaim"] * 1024
+
+
+def sockstat_tcp():
+    """The `TCP:` line of /proc/net/sockstat as a dict: inuse, orphan, tw, alloc, mem (pages)."""
+    for row in Path("/proc/net/sockstat").read_text().splitlines():
+        if row.startswith("TCP:"):
+            f = row.split()[1:]
+            return {f[i]: int(f[i + 1]) for i in range(0, len(f), 2)}
+    sys.exit("/proc/net/sockstat has no TCP line")
+
+
+def close_all(socks):
+    for s in socks:
+        try:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, RESET_ON_CLOSE)
+        except OSError:
+            pass                            # already reset by the other end
+        s.close()
+    socks.clear()
+
+
+def wait_for_sockets(target, seconds=10.0):
+    """Waits until the kernel's count of TCP sockets in use is back near `target`."""
+    deadline = time.monotonic() + seconds
+    while sockstat_tcp()["inuse"] > target + 20 and time.monotonic() < deadline:
+        time.sleep(0.05)
+
+
+def open_pairs(n, socks):
+    """Opens n loopback connections to a listener of our own and accepts each one, so that this
+    process holds both ends. Returns (clients, accepted); every socket is also put into `socks`
+    (the listener first) so the caller can close everything, also on failure."""
+    listener = socket.socket()
+    socks.append(listener)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(128)
+    addr = listener.getsockname()
+    clients, accepted = [], []
+    for _ in range(n):
+        # One connect, one accept: the backlog never fills, so no handshake is ever retried.
+        c = socket.create_connection(addr)
+        socks.append(c)
+        clients.append(c)
+        a, _ = listener.accept()
+        socks.append(a)
+        accepted.append(a)
+    listener.close()                        # the accepted sockets do not need it
+    return clients, accepted
+
+
+def kernel_idle(n, rounds=3):
+    """Growth of Slab per established, idle connection, both ends together."""
+    slab, unreclaim = [], []
+    for _ in range(rounds):
+        socks = []
+        try:
+            start_inuse = sockstat_tcp()["inuse"]
+            before = meminfo()
+            open_pairs(n, socks)
+            after = meminfo()
+            slab.append((after[0] - before[0]) / n)
+            unreclaim.append((after[1] - before[1]) / n)
+        finally:
+            close_all(socks)
+        wait_for_sockets(start_inuse)
+    return slab, unreclaim
+
+
+def drain(sock, size):
+    """Reads exactly `size` bytes that are already waiting."""
+    left = size
+    while left:
+        chunk = sock.recv(min(left, 65536))
+        if not chunk:
+            break
+        left -= len(chunk)
+
+
+def kernel_queued(n):
+    """TCP buffer memory per connection while one message of each size waits unread.
+    Returns {size: bytes per connection}."""
+    out = {}
+    socks = []
+    try:
+        clients, accepted = open_pairs(n, socks)
+        for c in clients:
+            # A queued message must never block us: the receive window is far larger than the
+            # largest message, but if it is not, fail after a few seconds instead of hanging.
+            c.settimeout(5)
+        for size in QUEUED_SIZES:
+            message = b"x" * size
+            time.sleep(0.2)                 # let the previous drain settle
+            before = sockstat_tcp()["mem"]
+            for c in clients:
+                c.sendall(message)
+            time.sleep(0.2)                 # every byte acknowledged, so only the receiver holds it
+            after = sockstat_tcp()["mem"]
+            out[size] = (after - before) * PAGE / n
+            for a in accepted:
+                drain(a, size)
+    finally:
+        start_inuse = sockstat_tcp()["inuse"] - len(socks)
+        close_all(socks)
+        wait_for_sockets(start_inuse)
+    return out
+
+
+def rss_anon_kb(pid):
+    return kb_fields(f"/proc/{pid}/status")["RssAnon"]
+
+
+def server_idle(binary, n):
+    """Growth of the server's RssAnon per connection held open and silent.
+    Returns (bytes per connection still open, number still open)."""
+    data = Path(tempfile.mkdtemp(prefix="marathon-footprint-"))
+    srv = None
+    socks = []
+    try:
+        shutil.copy(ROOT / "data" / "citizens.csv", data / "citizens.csv")
+        srv = Server(binary, data)
+        srv.start()
+        time.sleep(0.2)
+        before = rss_anon_kb(srv.proc.pid)
+        for _ in range(n):
+            socks.append(socket.create_connection(("127.0.0.1", srv.port)))
+        time.sleep(1)
+        still_open = 0
+        for s in socks:
+            s.setblocking(False)
+            try:
+                if s.recv(1) == b"":
+                    continue                # the server closed it
+            except BlockingIOError:
+                pass                        # nothing to read and not closed: still open
+            except OSError:
+                continue                    # reset by the server
+            still_open += 1
+        after = rss_anon_kb(srv.proc.pid)
+        per_conn = (after - before) * 1024 / still_open if still_open else 0
+        return per_conn, still_open
+    finally:
+        close_all(socks)
+        if srv is not None and srv.proc is not None:
+            srv.proc.kill()
+            srv.proc.wait(timeout=5)
+        shutil.rmtree(data, ignore_errors=True)
+
+
+def conn(shown, n):
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    # Raising the soft limit up to the hard one needs no privilege and changes only this process
+    # and the server it starts. The hard limit itself is left alone.
+    if soft != hard:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
+    nofile = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+    if nofile != resource.RLIM_INFINITY and nofile < 2 * n + 100:
+        lowered = (nofile - 100) // 2
+        print(f"note: the open file limit is {nofile}, so N is lowered from {n} to {lowered}")
+        n = lowered
+    print(f"memory per connection, N = {n}, Linux {os.uname().release}")
+    line("kernel.tcp_rmem", " ".join(sysctl("tcp_rmem")), "B", "min, start, max of one receive buffer")
+    line("kernel.tcp_wmem", " ".join(sysctl("tcp_wmem")), "B", "min, start, max of one send buffer")
+    line("kernel.tcp_mem", " ".join(sysctl("tcp_mem")), "pg", "all TCP buffers: low, pressure, max")
+    line("limit.nofile", nofile, "", f"open files per process (hard limit {hard})")
+
+    slab, unreclaim = kernel_idle(n)
+    line("conn.kernel.idle", round(statistics.median(slab)), "B",
+         "Slab growth per connection, both ends; rounds " + ", ".join(str(round(v)) for v in slab))
+    line("conn.kernel.idle.unreclaim", round(statistics.median(unreclaim)), "B",
+         "SUnreclaim growth, same rounds " + ", ".join(str(round(v)) for v in unreclaim))
+
+    for size, per_conn in kernel_queued(n).items():
+        line(f"conn.kernel.queued.{size}", round(per_conn), "B",
+             f"sockstat mem growth per connection, {size} B waiting unread")
+
+    per_conn, still_open = server_idle(Path(shown).resolve(), n)
+    line("conn.server.idle", round(per_conn), "B",
+         f"RssAnon growth per silent connection, still open {still_open} of {n}")
+
+
 # ---------------------------------------------------------------- symbols
 
 # Checked in this order: the first group whose pattern occurs in the demangled name wins.
@@ -322,11 +529,16 @@ def symbols(binary):
 
 
 def main():
-    if len(sys.argv) != 3 or sys.argv[1] not in ("report", "symbols"):
-        sys.exit("usage: footprint.py report|symbols BINARY")
-    if not Path(sys.argv[2]).exists():
-        sys.exit(f"{sys.argv[2]} does not exist. Run ./scripts/dev.sh footprint, which builds it.")
-    (report if sys.argv[1] == "report" else symbols)(sys.argv[2])
+    args = sys.argv[1:]
+    if not (len(args) == 2 and args[0] in ("report", "symbols")
+            or len(args) in (2, 3) and args[0] == "conn"):
+        sys.exit("usage: footprint.py report|symbols BINARY, or footprint.py conn BINARY [N]")
+    if not Path(args[1]).exists():
+        sys.exit(f"{args[1]} does not exist. Run ./scripts/dev.sh footprint, which builds it.")
+    if args[0] == "conn":
+        conn(args[1], int(args[2]) if len(args) == 3 else 10000)
+    else:
+        (report if args[0] == "report" else symbols)(args[1])
 
 
 if __name__ == "__main__":

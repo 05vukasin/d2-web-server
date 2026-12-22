@@ -19,6 +19,7 @@
 #   ./scripts/dev.sh footprint        build, then break down the executable and resident memory
 #   ./scripts/dev.sh footprint symbols   code and data per part of the program (docs/FOOTPRINT.md)
 #   ./scripts/dev.sh footprint matrix    build eight release profiles, print bytes and seconds of each
+#   ./scripts/dev.sh footprint conn [N]  memory per open connection, kernel and server (N = 10000)
 #   ./.bin/server --page              print the front end as served (joined by build.rs) and exit
 #   .bin/loadgen is the load generator (docs/LOADGEN.md)
 set -euo pipefail
@@ -105,8 +106,10 @@ case "${1:-}" in
           done <<< "$rows"
         '
         ;;
-      *) echo "usage: ./scripts/dev.sh footprint [report|symbols|matrix]"; exit 1 ;;
+      # Holds tens of megabytes of kernel memory for a few seconds, so it runs under the lock too.
+      conn) build; locked python3 scripts/footprint.py conn .bin/server "${3:-10000}" ;;
+      *) echo "usage: ./scripts/dev.sh footprint [report|symbols|matrix|conn [N]]"; exit 1 ;;
     esac
     ;;
-  *) sed -n '2,23p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 1 ;;
+  *) sed -n '2,24p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac

@@ -10,6 +10,7 @@ command, so that every claim about memory in this project is a number anyone can
 ./scripts/dev.sh footprint           # build, then report on .bin/server
 ./scripts/dev.sh footprint symbols   # build an unstripped copy, then group its symbols
 ./scripts/dev.sh footprint matrix    # build eight release profiles, print bytes and seconds of each
+./scripts/dev.sh footprint conn [N]  # memory per open connection (N = 10,000 by default)
 ```
 
 `footprint` (also `footprint report`) runs `scripts/footprint.py report .bin/server` under the
@@ -264,3 +265,221 @@ From the planning of this topic (#51). Numbers marked as estimates are not measu
 | ASCII-only lower-casing | 13 KB of Unicode tables | The name comparison must handle Č, Ć, Š, Ž and Đ. |
 | Packed or no relocations | 22 to 25 KB | Costs address randomisation or raises the glibc requirement to 2.36. |
 | A custom allocator, `no_std`, own start-up code | tens of KB | Cannot be explained at the defence and loses `std::net`. |
+
+## Memory per connection and capacity
+
+The server process needs 3 to 4 MB, under 1% of a 1 GB machine. How many visitors fit is
+therefore decided by what one open connection costs, in our process and in the kernel, by the
+kernel's cap on all TCP buffers together, and by the open file limit. This section measures each
+of them without root access and turns them into a capacity.
+
+### The usual shortcut is wrong
+
+Multiplying connections by the socket buffer sizes overstates the cost by more than ten times.
+`tcp_rmem` (`4096 131072 33554432`) and `tcp_wmem` (`4096 16384 4194304`) are a minimum, a
+starting value for automatic tuning and a maximum: limits, not allocations. A connection that holds
+500 waiting bytes is charged about one page, not 131 KB (measured below).
+
+### How it is measured
+
+`./scripts/dev.sh footprint conn [N]` builds, then runs `scripts/footprint.py conn .bin/server N`
+under the build lock, because for a few seconds it holds tens to hundreds of megabytes of kernel
+memory. N is 10,000 unless given. It first raises its own soft limit on open files up to the hard
+limit (no privilege needed, nothing outside this process and the server it starts changes) and
+lowers N if the limit is still below `2N + 100`, saying so. Every socket and the server are closed
+in `finally` blocks. Sockets are closed with `SO_LINGER` set to zero, which sends a reset instead
+of the usual goodbye, so that no socket waits in `TIME_WAIT`: otherwise four rounds of 10,000
+would exhaust the 28,232 local ports (`ip_local_port_range` is `32768 60999`).
+
+| Key | Meaning |
+|---|---|
+| `kernel.tcp_rmem`, `kernel.tcp_wmem` | `/proc/sys/net/ipv4/tcp_rmem` and `tcp_wmem`: minimum, start and maximum of one buffer, bytes |
+| `kernel.tcp_mem` | `/proc/sys/net/ipv4/tcp_mem`: low, pressure and maximum of all TCP buffers together, pages of 4,096 B |
+| `limit.nofile` | soft limit on open files of the measuring process (and the server it starts) |
+| `conn.kernel.idle` | the script listens on loopback, connects N clients and accepts each, so it holds both ends of N connections. Growth of `Slab` in `/proc/meminfo` divided by N. Three rounds; the median is printed, followed by all three |
+| `conn.kernel.idle.unreclaim` | the same rounds, growth of `SUnreclaim` (the part of `Slab` the kernel cannot give back under pressure) |
+| `conn.kernel.queued.<size>` | with N connections open, one message of `<size>` bytes is sent on each client and not read. Growth of `mem` on the `TCP:` line of `/proc/net/sockstat`, times 4,096, divided by N. Then drained, and the next size |
+| `conn.server.idle` | `.bin/server` started as in the report; growth of its `RssAnon` per connection after N silent connections and one second, divided by the number still open, which the line also prints (`still open k of N`) |
+
+The sizes are the answers and requests of this project: 74 B is a `304` answer, 500 B a browser
+request, 2,800 B the state, 13,751 B the page compressed, 35,277 B the page as served today.
+
+Loopback is not a network card. On loopback the receiver acknowledges at once, so the sender's
+copy is released almost immediately and `conn.kernel.queued` is the receiving side's charge. A
+real network card also accounts each packet somewhat differently (one buffer per segment of
+about 1,448 B rather than one per 64 KB). The queued numbers are therefore good to a few kilobytes,
+not to the byte.
+
+### Measured (Linux 6.18.52, the development laptop with 15 GB)
+
+Two consecutive runs with N = 10,000 (the acceptance criterion asks for both):
+
+```
+memory per connection, N = 10000, Linux 6.18.52-1-cachyos-lts
+kernel.tcp_rmem            4096 131072 33554432 B   min, start, max of one receive buffer
+kernel.tcp_wmem            4096 16384 4194304 B   min, start, max of one send buffer
+kernel.tcp_mem             180753 241006 361506 pg  all TCP buffers: low, pressure, max
+limit.nofile                 1048576     open files per process (hard limit 1048576)
+conn.kernel.idle                6810 B   Slab growth per connection, both ends; rounds 7297, 6810, 6761
+conn.kernel.idle.unreclaim      5405 B   SUnreclaim growth, same rounds 5750, 5405, 5362
+conn.kernel.queued.74           4194 B   sockstat mem growth per connection, 74 B waiting unread
+conn.kernel.queued.500          3670 B   sockstat mem growth per connection, 500 B waiting unread
+conn.kernel.queued.2800         3985 B   sockstat mem growth per connection, 2800 B waiting unread
+conn.kernel.queued.13751       16360 B   sockstat mem growth per connection, 13751 B waiting unread
+conn.kernel.queued.35277       36776 B   sockstat mem growth per connection, 35277 B waiting unread
+conn.server.idle                  23 B   RssAnon growth per silent connection, still open 10000 of 10000
+```
+
+```
+conn.kernel.idle                6957 B   Slab growth per connection, both ends; rounds 6993, 6452, 6957
+conn.kernel.idle.unreclaim      5420 B   SUnreclaim growth, same rounds 5420, 5030, 5466
+conn.kernel.queued.74           3775 B   sockstat mem growth per connection, 74 B waiting unread
+conn.kernel.queued.500          4089 B   sockstat mem growth per connection, 500 B waiting unread
+conn.kernel.queued.2800         4089 B   sockstat mem growth per connection, 2800 B waiting unread
+conn.kernel.queued.13751       16253 B   sockstat mem growth per connection, 13751 B waiting unread
+conn.kernel.queued.35277       36874 B   sockstat mem growth per connection, 35277 B waiting unread
+conn.server.idle                  23 B   RssAnon growth per silent connection, still open 10000 of 10000
+```
+
+The two `conn.kernel.idle` medians differ by 2%. The python part takes about 90 seconds with
+N = 10,000 and about 20 seconds with N = 2,000. With N = 2,000 the idle number is unreliable
+(one run gave 2,273 B): `Slab` grows in whole slab pages, and a small N mostly fills pages left
+half empty by the round before. Use N = 10,000 for numbers that go into documents.
+
+What the numbers say:
+
+- **An idle connection costs about 3.4 KB of kernel memory per end** (6,957 B for both ends,
+  measured; half of it, computed). That is the socket, its inode, the file and the directory entry.
+  Almost all of it (5.4 of 7.0 KB) is unreclaimable.
+- **Waiting bytes are charged in whole pages.** Anything up to 2,800 B costs about one page,
+  4 KB; 13,751 B costs four pages, 16 KB; 35,277 B costs nine pages, 37 KB. Small values below
+  4,096 (3,670 B) come from the kernel's per-CPU batching of this counter, which is why N is large.
+- **A silent connection costs our server 23 B** (measured) while it waits in the queue of the
+  thread pool: one `TcpStream` in the channel. The 16 connections a worker is serving cost far
+  more, but only while it serves them (the table below).
+
+### What one connection costs in our process today (computed from `src/http.rs`)
+
+| Piece | Bytes |
+|---|---|
+| `BufReader` buffer | 8,192 |
+| Request line, path, about 14 headers as owned strings | about 2,300 |
+| Response assembled in one `Vec`: a `304`, the state, the page | 256, about 2,900, about 35,400 |
+| Total | 10.8 KB to 45.9 KB |
+
+This memory exists only while one of the 16 workers serves the connection; a connection waiting
+in the queue costs 23 B (measured above). It matches the report above: after serving pages, each
+worker's allocator arena stayed at 52 kB. For the scenarios U = 4,096 B is assumed, the
+per-connection budget of `event-loop`.
+
+### The formula
+
+```
+per_connection = K + U + R + S
+
+K  kernel structures of one established connection (socket, inode, file)       measured here
+U  our memory for it (read buffer, connection record)                          today: computed above
+R  kernel buffer for request bytes that arrived and were not read yet          measured here
+S  kernel buffer for response bytes written and not acknowledged yet           measured here
+
+connections_by_memory  = (RAM - operating system - server process) / per_connection
+connections_by_buffers = tcp_mem[1] * 4096 / (R + S)       where the kernel starts to squeeze buffers
+connections_by_files   = open file limit - about 20
+
+capacity = the smallest of the three
+```
+
+A connection carries one request and is closed, so the number open at once is the arrival rate
+times the lifetime of one connection, roughly three network round trips:
+
+```
+open_at_once = requests_per_second * lifetime        so   requests_per_second = capacity / lifetime
+```
+
+### Inputs for the reference machine (1 GB)
+
+| Input | Value | Kind |
+|---|---|---|
+| K | 3,479 B: half of `conn.kernel.idle` 6,957 B, because the server holds one end | measured, halved |
+| U | 4,096 B | assumption (`event-loop`) |
+| R(500) | 4,089 B (`conn.kernel.queued.500`) | measured |
+| S(74) | 3,775 B (`conn.kernel.queued.74`) | measured on the receiving side; the unacknowledged copy on the sender is charged the same way, estimate |
+| S(35,277) | 36,874 B | as above |
+| S(13,751) | 16,253 B | as above |
+| Available memory | 750 MB = 750,000,000 B (RAM minus operating system minus server process) | estimate |
+| `tcp_mem[1]` | 15,616 pages = 63,963,136 B (61 MiB). On the laptop it is 6.2% of RAM; the same share of 1 GB | estimate; `deployment` reads the real value |
+| Open file limit | 1,024 for a service by default, so 1,004 connections | default; `deployment` decides |
+| Lifetime of a connection | 0.2 s | assumption |
+
+### Three scenarios
+
+**1. A silent connection waiting for its timeout: K + U**
+
+```
+per_connection         = 3,479 + 4,096                    = 7,575 B
+connections_by_memory  = 750,000,000 / 7,575              = 99,009
+connections_by_buffers = no bytes waiting                  = no limit
+connections_by_files   = 1,024 - 20                       = 1,004
+capacity               = 1,004 (files); 99,009 with the file limit raised
+requests per second    = 1,004 / 0.2 = 5,020;  99,009 / 0.2 = 495,045
+```
+
+A silent connection is not a request, and it lives until the timeout (3 s today), not 0.2 s:
+1,004 / 3 = 334 new silent connections per second already fill the file limit.
+
+**2. An "anything new?" exchange in progress: K + U + R(500) + S(74)**
+
+```
+per_connection         = 3,479 + 4,096 + 4,089 + 3,775    = 15,439 B
+connections_by_memory  = 750,000,000 / 15,439             = 48,578
+connections_by_buffers = 63,963,136 / (4,089 + 3,775)     = 8,134
+connections_by_files   = 1,004
+capacity               = 1,004 (files); 8,134 (buffers) with the file limit raised
+requests per second    = 1,004 / 0.2 = 5,020;  8,134 / 0.2 = 40,670
+```
+
+**3. A first visit in progress: K + U + R(500) + S(page)**
+
+The page as it is today, 35,277 B:
+
+```
+per_connection         = 3,479 + 4,096 + 4,089 + 36,874   = 48,538 B
+connections_by_memory  = 750,000,000 / 48,538             = 15,452
+connections_by_buffers = 63,963,136 / (4,089 + 36,874)    = 1,561
+connections_by_files   = 1,004
+capacity               = 1,004 (files); 1,561 (buffers) with the file limit raised
+requests per second    = 1,004 / 0.2 = 5,020;  1,561 / 0.2 = 7,805
+```
+
+A compressed page, 13,751 B:
+
+```
+per_connection         = 3,479 + 4,096 + 4,089 + 16,253   = 27,917 B
+connections_by_memory  = 750,000,000 / 27,917             = 26,865
+connections_by_buffers = 63,963,136 / (4,089 + 16,253)    = 3,144
+connections_by_files   = 1,004
+capacity               = 1,004 (files); 3,144 (buffers) with the file limit raised
+requests per second    = 1,004 / 0.2 = 5,020;  3,144 / 0.2 = 15,720
+```
+
+These are bytes turned into an upper bound, not a throughput measurement: CPU time per request is
+not in the formula. Memory (`connections_by_memory`) is never the smallest of the three.
+
+### Relation to `counters` (#115)
+
+`./scripts/dev.sh counters` prints `anon_bytes_per_open_conn` and `anon_bytes_per_half_request`
+from 1,000 connections, as one row of a table that CI compares against a budget. It is the same
+kind of number as `conn.server.idle` here (growth of the server's anonymous memory per open
+connection), taken with fewer connections so that it fits a quick check. This command is the
+deeper measurement behind the capacity formula: it adds the kernel's side (K, R, S), the limits,
+and the count of connections still open. Neither calls the other, and neither shares code with the other.
+
+### Findings for other topics
+
+- **The open file limit is the first cap.** At the default 1,024 it allows 1,004 connections, below
+  every other limit in every scenario (`deployment`).
+- **A client that sends data we never read pins kernel memory.** It can hold up to `tcp_rmem[1]`,
+  131,072 B, per connection, 38 times K (`abuse-protection`, `event-loop`).
+- **Compressing the page shrinks S for a first visit by 56%** (36,874 B to 16,253 B, measured),
+  which doubles `connections_by_buffers` for first visits, from 1,561 to 3,144 (`http-core`).
+- After `event-loop` lands, run this again: U then becomes a measured number.
