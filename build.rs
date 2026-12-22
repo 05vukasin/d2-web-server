@@ -8,9 +8,15 @@
 //! The page has a slot for the current state (`<script id="s0" type="text/plain"></script>`,
 //! docs/PAGE.md). Everything after the slot's opening tag, the TAIL, is compressed once with the
 //! system `gzip` tool and kept as a raw deflate stream (`page_tail.deflate`). The server puts the
-//! state in front of it as an uncompressed block each time the state changes, so it never runs a
-//! compressor itself.
+//! state in front of it as one small fixed Huffman block each time the state changes, so it never
+//! compresses the whole page again. Without the `gzip` tool the tail is compressed by the same
+//! small encoder the server uses for the state (src/assets/deflate.rs).
 use std::{env, fs, path::Path, process::Command};
+
+// The encoder of the server, included as a module of the build script. That file uses nothing
+// from the crate, only `std`, so it compiles here as it is.
+#[path = "src/assets/deflate.rs"]
+mod deflate;
 
 /// Which comment syntax a file uses.
 #[derive(Clone, Copy, PartialEq)]
@@ -68,13 +74,16 @@ fn main() {
     let tail_path = Path::new(&out).join("page_tail.html");
     fs::write(&tail_path, &page[at..]).expect("write page_tail.html");
 
-    // An empty page_tail.deflate means "no compressed variant": the server then serves only the
-    // plain page. That way the build never fails just because gzip is missing.
-    let deflate = compress(&tail_path, page.len() - at).unwrap_or_else(|| {
-        println!("cargo:warning=gzip not found: the page will be served uncompressed");
-        Vec::new()
+    // Without gzip (or with PAGE_GZIP=off) the tail is one fixed Huffman block marked final,
+    // ending on a byte boundary like gzip's own output: larger than `gzip -9`, but every build has
+    // a gzip variant and the build never fails just because gzip is missing.
+    let tail_deflate = compress(&tail_path, page.len() - at).unwrap_or_else(|| {
+        println!("cargo:warning=gzip not found or PAGE_GZIP=off: the page tail is compressed by src/assets/deflate.rs");
+        let mut bytes = Vec::new();
+        deflate::fixed_block(page[at..].as_bytes(), true, &mut bytes);
+        bytes
     });
-    fs::write(Path::new(&out).join("page_tail.deflate"), deflate).expect("write page_tail.deflate");
+    fs::write(Path::new(&out).join("page_tail.deflate"), tail_deflate).expect("write page_tail.deflate");
 }
 
 /// The opening tag of the state slot. The same text is `SLOT_OPEN` in src/assets.rs.

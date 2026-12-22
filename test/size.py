@@ -88,7 +88,7 @@ def measure(binary, full):
         shutil.rmtree(data, ignore_errors=True)
     # RFC 9112 section 5: the space after the colon is optional, and the server sends none (#99).
     if b"\r\ncontent-encoding:gzip\r\n" not in gz[0].lower().replace(b": ", b":"):
-        raise RuntimeError("the page was not sent gzip-compressed; is the gzip tool missing at build time?")
+        raise RuntimeError("the page was not sent gzip-compressed")
     if gzip.decompress(gz[1]) != plain[1]:
         raise RuntimeError("the gzip page does not decode to the plain page")
     return gz, plain, state

@@ -4,6 +4,7 @@
 //! (docs/PAGE.md): `GET /` is rebuilt each time the state changes, from three parts made at
 //! build time, and never per request.
 
+mod deflate;
 mod gzip;
 
 use std::sync::OnceLock;
@@ -16,8 +17,9 @@ use crate::prepared::{Entry, Set, Wire};
 /// every place it is used.
 pub static INDEX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/page.html"));
 /// Everything after the slot's opening tag, compressed once by `build.rs` with `gzip -9 -n`, as
-/// a raw deflate stream (no gzip header or trailer). Empty when gzip was missing at build time
-/// (or `PAGE_GZIP=off`): then only the plain page is served.
+/// a raw deflate stream (no gzip header or trailer). When gzip was missing at build time (or
+/// `PAGE_GZIP=off`), build.rs made it with `deflate::fixed_block` instead: larger, but every
+/// build has a gzip variant.
 static TAIL_DEFLATE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/page_tail.deflate"));
 
 /// The opening tag of the state slot. The same text is `SLOT_OPEN` in build.rs, which makes sure
@@ -25,8 +27,8 @@ static TAIL_DEFLATE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/page_tail
 const SLOT_OPEN: &[u8] = b"<script id=\"s0\" type=\"text/plain\">";
 
 /// The longest state that is embedded; a longer one leaves the slot empty. Far above the full
-/// state of today (about 2 KB): HEAD and the state then always fit in one stored block of at most
-/// 65,535 B.
+/// state of today (about 2 KB). It also keeps HEAD and the state within one stored block of at
+/// most 65,535 B, the form `gzip::member` falls back to when compressing would not pay.
 const MAX_EMBEDDED: usize = 60_000;
 
 /// `GET /`: the page with `state` (the body of `GET /s`) in its slot. Called by `prepare`
@@ -66,10 +68,12 @@ fn embeddable(state: &[u8]) -> bool {
 /// head of the page up to the slot, D the deflated tail; docs/PAGE.md has today's values):
 /// - plain: H + S + (P - H) bytes copied into a new buffer, then hashed twice: SHA-256 for the
 ///   entity tag and CRC-32 for the gzip trailer;
-/// - gzip: H + S copied into a stored block, D copied after it, 18 B of header and trailer;
+/// - gzip: H + S compressed into one fixed Huffman block (`deflate::fixed_block`: every position
+///   hashed once, at most 8 earlier positions compared at each step), D copied after it, 18 B of
+///   header and trailer;
 /// - `Wire::build` copies each body once more, behind its headers.
 ///
-/// No compressor runs: the tail was compressed by build.rs.
+/// Only the H + S bytes that change are compressed: the tail was compressed by build.rs.
 fn page_with(state: &[u8]) -> Entry {
     let state = if embeddable(state) { state } else { b"" };
     let (head, tail) = halves();
@@ -77,15 +81,11 @@ fn page_with(state: &[u8]) -> Entry {
     plain.extend_from_slice(head);
     plain.extend_from_slice(state);
     plain.extend_from_slice(tail);
-    let gz = if TAIL_DEFLATE.is_empty() {
-        Vec::new()
-    } else {
-        gzip::member(&plain[..head.len() + state.len()], TAIL_DEFLATE, &plain)
-    };
+    let gz = gzip::member(&plain[..head.len() + state.len()], TAIL_DEFLATE, &plain);
     page_entry(&plain, &gz)
 }
 
-/// The three responses for the page: plain, gzip (only when `gz` is not empty) and "304".
+/// The three responses for the page: plain, gzip and "304".
 ///
 /// - `Vary: Accept-Encoding` on all three tells every cache that the answer depends on that header.
 /// - The entity tag is weak and shared by both variants: they are the same document in different
@@ -103,12 +103,10 @@ fn page_entry(plain: &[u8], gz: &[u8]) -> Entry {
     let vary = ("Vary", "Accept-Encoding");
     let cache = ("Cache-Control", "max-age=0, s-maxage=1");
     let html = ("Content-Type", "text/html; charset=utf-8");
-    let mut entry = Entry::new(Wire::build(200, &[html, vary, ("ETag", etag), cache], plain));
-    if !gz.is_empty() {
-        let gzip = ("Content-Encoding", "gzip");
-        entry = entry.with_gzip(Wire::build(200, &[html, gzip, vary, ("ETag", etag), cache], gz));
-    }
-    entry.with_validator(etag, Wire::build(304, &[vary, ("ETag", etag), cache], b""))
+    let gzip = ("Content-Encoding", "gzip");
+    Entry::new(Wire::build(200, &[html, vary, ("ETag", etag), cache], plain))
+        .with_gzip(Wire::build(200, &[html, gzip, vary, ("ETag", etag), cache], gz))
+        .with_validator(etag, Wire::build(304, &[vary, ("ETag", etag), cache], b""))
 }
 
 #[cfg(test)]
@@ -141,15 +139,6 @@ mod tests {
         assert_eq!(body(&entry, Some(b"identity")), b"<p>plain</p>");
     }
 
-    #[test]
-    fn falls_back_without_gzip() {
-        // What the server builds when gzip was missing at build time: an empty compressed page.
-        let entry = page_entry(b"<p>plain</p>", b"");
-        let w = entry.pick(None, Some(b"gzip"));
-        assert_eq!(&w.bytes()[w.head_len()..], b"<p>plain</p>");
-        assert!(!w.bytes().windows(16).any(|x| x == b"Content-Encoding"));
-    }
-
     fn etag_of(entry: &Entry) -> Vec<u8> {
         let w = entry.pick(None, None);
         let head = &w.bytes()[..w.head_len()];
@@ -179,14 +168,11 @@ mod tests {
         assert_eq!(body(&page_with(b""), None), INDEX);
     }
 
-    /// The gzip body, piece by piece: header, HEAD + state as one stored block, the tail as
-    /// build.rs compressed it, CRC-32 and length of the whole plain page. (The end-to-end test
-    /// decodes it with three independent decoders.)
+    /// The gzip body, piece by piece: header, HEAD + state as one fixed Huffman block (with its
+    /// empty stored block), the tail as build.rs compressed it, CRC-32 and length of the whole
+    /// plain page. (test/e2e.py and test/deflate_check.py decode it with independent decoders.)
     #[test]
-    fn gzip_page_is_stored_head_then_compressed_tail() {
-        if TAIL_DEFLATE.is_empty() {
-            return; // built without gzip: there is no gzip variant to check
-        }
+    fn gzip_page_is_fixed_head_then_compressed_tail() {
         // Every byte the line format can carry and the slot accepts: printable ASCII except `<`,
         // and letters of two and three bytes in UTF-8.
         let mut state = b"110\n".to_vec();
@@ -198,14 +184,129 @@ mod tests {
         let gz = body(&entry, Some(b"gzip"));
         let dynamic = halves().0.len() + state.len();
         let mut expected = gzip::HEADER.to_vec();
-        expected.push(0x00);
-        expected.extend_from_slice(&(dynamic as u16).to_le_bytes());
-        expected.extend_from_slice(&(!(dynamic as u16)).to_le_bytes());
-        expected.extend_from_slice(&plain[..dynamic]);
+        deflate::fixed_block(&plain[..dynamic], false, &mut expected);
+        // The page's head repeats enough that the fixed block is shorter than the stored one.
+        assert!(expected.len() - gzip::HEADER.len() < dynamic + 5);
         expected.extend_from_slice(TAIL_DEFLATE);
         expected.extend_from_slice(&crate::crc32::checksum(&plain).to_le_bytes());
         expected.extend_from_slice(&(plain.len() as u32).to_le_bytes());
         assert_eq!(gz, expected);
+    }
+
+    /// A small seeded generator (xorshift64), so a failing case can be made again.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    /// A state in the line format (docs/STATE-PROTOCOL.md): header, config line, then runners.
+    /// Names come from a small list (so they repeat, as real names do), or are made of random
+    /// characters of every kind the format carries (printable ASCII but `<`, letters of two,
+    /// three and four bytes in UTF-8), sometimes hundreds of characters long.
+    fn generated_state(rng: &mut Rng) -> Vec<u8> {
+        const NAMES: [&str; 8] =
+            ["Ana Petrović", "Marko Jovanović", "Đorđe Perić", "Milica Đorđević", "Uroš Kovačević", "Ana", "Žarko Šćekić", "Jo"];
+        const LETTERS: [&str; 14] = ["ć", "č", "š", "đ", "ž", "Ć", "Č", "Š", "Đ", "Ž", "€", "ж", "😀", " "];
+        let mut s = format!("11{}\n", rng.next() % 100_000).into_bytes();
+        for race in 0..3 {
+            if race > 0 {
+                s.push(b' ');
+            }
+            s.extend_from_slice(format!("{},{},120,5", rng.below(200), 1_807_945_200 + rng.below(100_000)).as_bytes());
+        }
+        s.push(b'\n');
+        for _ in 0..rng.below(130) {
+            let mut name = String::new();
+            if rng.below(3) > 0 {
+                name.push_str(NAMES[rng.below(NAMES.len())]);
+            } else {
+                let len = if rng.below(10) == 0 { 100 + rng.below(400) } else { 1 + rng.below(40) };
+                for _ in 0..len {
+                    if rng.below(4) == 0 {
+                        name.push_str(LETTERS[rng.below(LETTERS.len())]);
+                    } else {
+                        let c = (0x20 + rng.below(0x5f)) as u8;
+                        name.push(if c == b'<' { '>' } else { c as char });
+                    }
+                }
+            }
+            crate::wire::put(&mut s, rng.below(1000) as u16, rng.below(8) as u8, &name);
+        }
+        s
+    }
+
+    /// Thousands of inputs, each written as a gzip member with `gzip::member` (or, for the
+    /// build.rs fallback, a final fixed block), then decoded by test/deflate_check.py with
+    /// Python's zlib and gzip modules and the system's `gzip -t` and `zcat`, and compared byte
+    /// for byte. None of them shares code with the encoder. Needs python3 and gzip, like
+    /// `./scripts/dev.sh check` itself.
+    #[test]
+    fn generated_members_decode_in_independent_decoders() {
+        let dir = std::env::temp_dir().join(format!("d2-deflate-check-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap(); // a test may panic; the temporary folder is writable
+        let (head, tail) = halves();
+        let mut cases: Vec<(Vec<u8>, bool)> = Vec::new(); // (HEAD + STATE or any bytes, with the real tail?)
+        let with_head = |state: &[u8]| [head, state].concat();
+        // The corners: empty state, every character the slot accepts, nothing that repeats
+        // (every byte value once; random bytes), long runs (matches of every length up to
+        // 258, overlapping their output), and inputs longer than the 32 KB window and than one
+        // stored block of 65,535 B (the fallback splits it).
+        cases.push((with_head(b""), true));
+        let mut every = b"110\n".to_vec();
+        every.extend((0x20u8..0x7f).filter(|&b| b != b'<'));
+        every.extend_from_slice("ćčšđžĆČŠĐŽ€😀\n".as_bytes());
+        cases.push((with_head(&every), true));
+        cases.push(((0..=255u8).collect(), false));
+        cases.push(((0..=255u8).rev().chain(0..=255u8).collect(), false));
+        let mut rng = Rng(0x72_d2_de_f1a7e);
+        cases.push(((0..5000).map(|_| rng.next() as u8).collect(), false));
+        for len in [1, 2, 3, 4, 257, 258, 259, 260, 516, 1000] {
+            cases.push((vec![b'a'; len], false));
+            cases.push((b"xy".repeat(len), false));
+        }
+        cases.push((vec![b'z'; 70_000], false));
+        let text: Vec<u8> = (0..50_000).map(|i| b"abcdefghij"[(i * 7 + i / 977) % 10]).collect();
+        cases.push((text, false));
+        let far: Vec<u8> = (0..40_000).map(|_| rng.next() as u8).collect();
+        cases.push(([&far[..], &far[..300]].concat(), false)); // a repeat 40,000 back: out of reach
+        cases.push(([&far[..20_000], &far[..300]].concat(), false)); // 20,000 back: in reach
+        // The generated states: every tenth with the real tail of the page.
+        for k in 0..3000 {
+            let state = generated_state(&mut rng);
+            cases.push((with_head(&state), k % 10 == 0));
+        }
+        let c_tail: &[u8] = &[0x73, 0x06, 0x00]; // "C", see gzip::tests::toy_member_fixed
+        for (k, (dynamic, real_tail)) in cases.iter().enumerate() {
+            let (tail_plain, tail_deflate) = if *real_tail { (tail, TAIL_DEFLATE) } else { (&b"C"[..], c_tail) };
+            let plain = [&dynamic[..], tail_plain].concat();
+            let gz = gzip::member(dynamic, tail_deflate, &plain);
+            std::fs::write(dir.join(format!("{}.gz", k)), &gz).unwrap();
+            std::fs::write(dir.join(format!("{}.plain", k)), &plain).unwrap();
+        }
+        // The fallback of build.rs: the page's tail alone, as one final fixed block.
+        let mut gz = gzip::HEADER.to_vec();
+        deflate::fixed_block(tail, true, &mut gz);
+        gz.extend_from_slice(&crate::crc32::checksum(tail).to_le_bytes());
+        gz.extend_from_slice(&(tail.len() as u32).to_le_bytes());
+        let k = cases.len();
+        std::fs::write(dir.join(format!("{}.gz", k)), &gz).unwrap();
+        std::fs::write(dir.join(format!("{}.plain", k)), tail).unwrap();
+
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/test/deflate_check.py");
+        let run = std::process::Command::new("python3").arg(script).arg(&dir).output().expect("python3");
+        let report = String::from_utf8_lossy(&run.stdout).to_string() + &String::from_utf8_lossy(&run.stderr);
+        assert!(run.status.success(), "{}", report);
+        assert!(report.contains(&format!("{} members", k + 1)), "{}", report);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
