@@ -3,6 +3,7 @@
 
   python3 scripts/profile.py SERVER FLOOR LOADGEN [--prof SERVER_PROF] [--reps N] [--smoke]
   python3 scripts/profile.py selftest
+  flock ~/.cache/d2-web-server/heavy.lock python3 scripts/profile.py syscall [--reps N]
 
 Run it through `./scripts/dev.sh profile [--reps N] [--smoke]`, which builds everything and holds
 the machine-wide lock for the whole run: the load runs here are short, but they are load, and two
@@ -21,6 +22,13 @@ For the real server and for `floor` (src/bin/floor.rs, accept, read, write, clos
 The server runs on one core (SERVER_CPU), its SMT sibling is left out, and the load generator runs
 on the other cores. Every number is a cost per request, not a throughput claim; the `rps` column
 says only how hard the load was. Nothing here changes a system setting.
+
+`syscall` is a separate, short measurement for the io_uring question (docs/EVENT_LOOP.md, "Would
+io_uring make this faster?"): the cost of one crossing into the kernel and back for a system call
+that does no work, `getppid` and `getpgid` in a loop (`perf bench syscall`), on the server's core,
+with the spread over N repetitions and the CPU's speculative-execution mitigations, which set most
+of that cost. It builds nothing and needs only `perf`; take the machine-wide lock yourself, as the
+line above does, so no build or load runs on the laptop meanwhile.
 """
 import os
 import re
@@ -417,11 +425,48 @@ def selftest():
     print("profile ok")
 
 
+# One no-work system call, in a loop of LOOPS calls, per repetition. 2,000,000 calls take about
+# one second here. `perf bench syscall basic` calls getppid(2), `getpgid` calls getpgid(0): both
+# only read a field of the calling process, so what is timed is the crossing itself (the entry,
+# the mitigations on the way in and out, the return), not any work behind it.
+SYSCALL_LOOPS = 2_000_000
+
+
+def syscall_cost(reps):
+    """Prints nanoseconds per no-work system call on SERVER_CPU, median (lowest to highest)."""
+    if shutil.which("perf") is None:
+        sys.exit("syscall: perf is not installed")
+    print(f"syscall {time.strftime('%Y-%m-%d %H:%M')} kernel {os.uname().release} core {SERVER_CPU} "
+          f"load average {os.getloadavg()[0]:.2f}")
+    vuln = Path("/sys/devices/system/cpu/vulnerabilities")
+    if vuln.is_dir():
+        print("mitigations (only the ones that are not 'Not affected'):")
+        for f in sorted(vuln.iterdir()):
+            text = f.read_text().strip()
+            if text != "Not affected":
+                print(f"  {f.name}: {text}")
+    for bench in ("basic", "getpgid"):
+        ns = []
+        for _ in range(reps):
+            out = subprocess.run(["taskset", "-c", str(SERVER_CPU), "perf", "bench", "syscall", bench,
+                                  "--loop", str(SYSCALL_LOOPS)], capture_output=True, text=True).stdout
+            m = re.search(r"([0-9.]+) usecs/op", out)
+            if m is None:
+                sys.exit(f"syscall: unexpected output of perf bench syscall {bench}:\n{out}")
+            ns.append(float(m.group(1)) * 1000)
+        call = "getppid" if bench == "basic" else "getpgid"
+        print(f"  {call:8} ns per call, {reps} x {SYSCALL_LOOPS:,}: {statistics.median(ns):.0f} "
+              f"({min(ns):.0f} to {max(ns):.0f})")
+
+
 def main():
     global SERVER, LOADGEN, LOADGEN_CPUS, LOADS
     words = sys.argv[1:]
     if words == ["selftest"]:
         return selftest()
+    if words[:1] == ["syscall"]:
+        reps = int(words[words.index("--reps") + 1]) if "--reps" in words else 5
+        return syscall_cost(reps)
     reps, prof = 3, None
     if "--smoke" in words:
         words.remove("--smoke")
