@@ -1,14 +1,9 @@
 # Third-party code
 
-Everything in this repository was written for this project, with one exception.
+None. Everything in this repository was written for this project.
 
-## static/qr.js
+The QR encoder in `src/qr.rs` follows the public specification ISO/IEC 18004; no code was taken
+from a library. The test vectors in `test/qr_vectors.txt` are the output of qrencode 4.1.1 and of
+qrcode-generator 1.4.4 (the library this project used before), kept as data to test against.
 
-QR Code Generator for JavaScript, version 1.4.4, by Kazuhiko Arase.
-Source: https://github.com/kazuhikoarase/qrcode-generator
-Licensed under the MIT license: https://opensource.org/licenses/MIT
-
-The word "QR Code" is a registered trademark of DENSO WAVE INCORPORATED.
-
-The file is served only when a visitor first opens their QR code. Replacing it with an encoder
-written for this project is on the roadmap.
+"QR Code" is a registered trademark of DENSO WAVE INCORPORATED.

@@ -295,7 +295,7 @@ measured from the server, not from `static/index.html`, which is now only the sk
 ./scripts/dev.sh build
 ./.bin/server --page | python3 scripts/bounds.py -
 - raw=35125 h0=5.657 h0_bound=24838 gzip9=13740 brotli11=12389 zstd19=13392 xz9e=13172
-python3 scripts/bounds.py static/qr.js
+python3 scripts/bounds.py static/qr.js    # the file was deleted by #78; kept as history
 static/qr.js raw=20387 h0=5.459 h0_bound=13913 gzip9=7359 brotli11=6433 zstd19=7045 xz9e=6868
 ```
 

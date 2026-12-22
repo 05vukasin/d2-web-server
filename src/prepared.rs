@@ -353,7 +353,7 @@ impl Published {
 ///
 /// A worker that serves nothing keeps its old set alive until its next request. So at most
 /// (workers + 1) sets exist at once; one set is about 40 KB today (the page 35 KB, the state up
-/// to 2.8 KB; qr.js and the page are shared between sets, so most sets are much smaller).
+/// to 2.8 KB; the page is shared between sets, so most sets are much smaller).
 pub struct Reader {
     seen: u64,
     set: Arc<Set>,
@@ -556,7 +556,7 @@ Content-Type: text/plain\r\nCache-Control: no-cache\r\nContent-Length: 5\r\n\r\n
         set.add("/api/state", text_entry("state"));
         set.add("/", text_entry("page"));
         set.add("/a?b=1", text_entry("exact"));
-        set.add("/qr.js", text_entry("qr"));
+        set.add("/b.js", text_entry("b"));
         assert_eq!(body_of(set.find(b"/")), Some(b"page".to_vec()));
         assert_eq!(body_of(set.find(b"/api/state")), Some(b"state".to_vec()));
         assert_eq!(body_of(set.find(b"/api/state?t=123")), Some(b"state".to_vec()));

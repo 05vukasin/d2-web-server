@@ -12,13 +12,14 @@ document) or **estimate**.
 |---|---|---|
 | Encoder, worked example, vectors | `src/qr.rs`, `test/qr_vectors.txt` (#75) | in the code |
 | Checks and the mask measurement | `test/qr_lab.py` (#79) | in the code |
-| The API sends the matrix as `"qr"` with every own registration | #76 | not merged yet |
-| The page draws the matrix; no script loader | #77 | not merged yet |
-| `static/qr.js`, the `/qr.js` route and the third-party notice removed | #78 | not merged yet |
+| The API sends the matrix as `"qr"` with every own registration | #76 | in the code |
+| The page draws the matrix; no script loader | #77 | in the code |
+| `static/qr.js`, the `/qr.js` route and the third-party notice removed | #78 | in the code |
 
-Until #77 is merged the page still loads `static/qr.js` (qrcode-generator 1.4.4,
-20,387 B, gzip 7,359 B, **measured**: `stat -c %s static/qr.js`, `gzip -9 -n < static/qr.js | wc -c`)
-and encodes `MARATON2027;BR=101;TRKA=21;REF=ABCD1234`, 39 bytes, a 29x29 symbol (version 3,
+Before #77 the page loaded `static/qr.js` (qrcode-generator 1.4.4,
+20,387 B, gzip 7,359 B, **measured** before #78 deleted the file: `stat -c %s static/qr.js`,
+`gzip -9 -n < static/qr.js | wc -c`) and encoded `MARATON2027;BR=101;TRKA=21;REF=ABCD1234`,
+39 bytes, a 29x29 symbol (version 3,
 **measured**: `qrencode -8 -l M -m 0 -t ASCII -o - '<text>' | wc -l` prints 29).
 
 ## What is inside and why
@@ -152,7 +153,7 @@ Decision: the encoder uses mask 7 always and has no penalty code (about 50 lines
 
 ## How the page draws it
 
-Design (#76, #77; not merged yet): the API adds `"qr":"<126 hex digits>"` to every own
+Design (#76, #77): the API adds `"qr":"<126 hex digits>"` to every own
 registration (`POST /api/register`, `GET /api/mine`, `POST /api/lookup`, never `/api/state`),
 computed on every call and stored nowhere. The popup "MOJ QR" turns the 21 rows into 441 cells,
 merges each horizontal run into one SVG path segment and draws it with a 4-module quiet zone

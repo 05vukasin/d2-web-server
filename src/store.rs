@@ -27,7 +27,7 @@ pub struct App {
     /// JMBG -> (first name, last name). Read-only, so it needs no lock.
     citizens: Citizens,
     state: RwLock<State>,
-    /// The finished responses for the hot routes (`/`, `/api/state`, `/qr.js`). Rebuilt only
+    /// The finished responses for the hot routes (`/`, `/api/state`). Rebuilt only
     /// when the state changes; every worker reads it without writing to shared memory.
     pub published: Published,
     /// Every caller of `log` already holds the state write lock, so this mutex is never

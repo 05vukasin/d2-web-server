@@ -78,7 +78,8 @@ starts or ends with white space.
 | `edge.js` | banner "crumbling diagonal edge" | `edge` |
 | `boot.js` | `let lastW=0;` | `lastW`, the ResizeObserver on body, the four start-up calls, the 15 second timer, opening `#moje` |
 
-`ticket.js` is named so on purpose: `static/qr.js` is the third-party QR library, served on its own.
+`ticket.js` is named so on purpose: `static/qr.js` was the third-party QR library, served on its own
+until #78 deleted it.
 
 ## Scope rules
 
