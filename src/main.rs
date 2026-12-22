@@ -24,6 +24,12 @@ use store::App;
 const WORKERS: usize = 16;
 
 fn main() -> std::io::Result<()> {
+    // `--page` prints the joined front end and exits, so its size and hash can be checked
+    // without opening the data folder or a socket.
+    if std::env::args().nth(1).as_deref() == Some("--page") {
+        use std::io::Write;
+        return std::io::stdout().write_all(assets::INDEX);
+    }
     // Both can be changed without recompiling: ADDR=0.0.0.0:8080 DATA=/srv/marathon ./d2-web-server
     let addr = std::env::var("ADDR").unwrap_or_else(|_| "127.0.0.1:7878".to_string());
     let data = std::env::var("DATA").unwrap_or_else(|_| "data".to_string());

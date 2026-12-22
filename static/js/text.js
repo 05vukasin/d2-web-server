@@ -1,0 +1,11 @@
+/* "2027-04-17T09:00" -> "SUB 17.04.2027 · 09:00"; the weekday follows from the calendar date alone */
+const DAYS=['NED','PON','UTO','SRE','ČET','PET','SUB'];
+const when=l=>{const [y,m,d]=l.slice(0,10).split('-');return `${DAYS[new Date(Date.UTC(y,m-1,d)).getUTCDay()]} ${d}.${m}.${y} · ${l.slice(11)}`};
+/* the API answers with codes; this is their text for the visitor */
+const ERR={bad_race:'Izaberi trku.',bad_shirt:'Izaberi veličinu majice.',bad_jmbg:'JMBG nije ispravan.',bad_email:'E-mail adresa nije ispravna.',
+  unknown_citizen:'JMBG nije u bazi građana.',name_mismatch:'Ime i prezime ne odgovaraju JMBG-u.',closed:'Prijave za ovu trku su zatvorene.',
+  full:'Nema više slobodnih mesta.',day_taken:'Već imaš prijavu za taj dan.',storage:'Greška pri čuvanju. Pokušaj ponovo.',
+  bad_code:'Prijava nije pronađena ili kod nije ispravan.',cancel_closed:'Otkazivanje je moguće najkasnije 48 h pre starta.'};
+const errText=code=>ERR[code]||'Nešto nije u redu. Pokušaj ponovo.';
+const norm=s=>s.toLowerCase().replace(/đ/g,'dj').normalize('NFD').replace(/[\u0300-\u036f]/g,'');
+const esc=s=>s.replace(/[&<>"']/g,c=>`&#${c.charCodeAt(0)};`);

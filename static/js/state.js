@@ -1,0 +1,24 @@
+/* ---------- participants ---------- */
+let people=[];
+/* After the first load a client sends just one small request: "anything new?".
+   Thanks to the ETag the server answers 304 with no body. Own registrations are fetched
+   only if this device has some (or we do not know yet), and only when the state changed. */
+let lastState='';
+const hasMine={
+  get(){try{return localStorage.getItem('mine')!=='0'}catch{return true}},
+  set(v){try{localStorage.setItem('mine',v?'1':'0')}catch{}}
+};
+async function load(){
+  try{
+    const st=await fetch('/api/state').then(r=>r.text());
+    if(st===lastState)return;
+    const own=hasMine.get()?await fetch('/api/mine').then(r=>r.json()):[];
+    hasMine.set(own.length>0);
+    const s=JSON.parse(st),m=new Map(own.map(x=>[x.num,x]));
+    s.races.forEach((t,i)=>Object.assign(races[i],{taken:t.taken,cap:t.capacity,day:when(t.local),start:new Date(t.start*1000)}));
+    people=s.list.map(([num,n,r])=>{const x=m.get(num);return x?{num,n,r,mine:true,fee:x.fee,size:x.shirt,ref:x.ref}:{num,n,r}});
+    lastState=st;
+    drawTop();show();setGo();if(dlg.open&&!form.hidden)drawPick();
+  }catch{info.textContent='NEMA VEZE SA SERVEROM'}
+}
+const post=(url,data)=>fetch(url,{method:'POST',body:new URLSearchParams(data)});

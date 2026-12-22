@@ -58,7 +58,7 @@ python3 test/fill.py empty    # cancel what the script registered
 | `src/model.rs` | races, shirts, a registration |
 | `src/receipt.rs` | the text receipt (Serbian) |
 | `src/jmbg.rs`, `src/date.rs`, `src/crypto.rs` | control digit, calendar and Belgrade time, SHA-256 and random tokens |
-| `static/index.html` | the whole front end: one document, no framework, no web fonts |
+| `static/` | the front end: a skeleton (`index.html`) plus modules in `css/` and `js/`, joined at build time by `build.rs` into one document, no framework, no web fonts (see `docs/FRONTEND.md`) |
 | `test/e2e.py` | end-to-end test of the API against the real binary |
 | `test/fill.py`, `test/gen_citizens.py` | fill the races; generate the 8-million-citizen test database |
 | `scripts/dev.sh` | the only way to build and test (one build at a time, shared target directory) |

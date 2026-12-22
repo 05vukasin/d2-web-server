@@ -1,0 +1,45 @@
+/* ---------- popup ---------- */
+dialog{border:0;padding:0;background:transparent;color:var(--ink);width:min(92vw,420px);max-width:none;overflow:visible}
+dialog[open]{animation:pop .3s steps(4)}
+dialog::backdrop{background:rgb(5 7 15/.6)}
+.shape{position:absolute;pointer-events:none;z-index:0}
+.view{position:relative;z-index:1;padding:30px 24px 24px;max-height:90svh;overflow:auto}
+.x{all:unset;cursor:pointer;position:absolute;top:10px;right:10px;width:44px;height:44px;display:grid;place-items:center;z-index:2;color:var(--ink)}
+.x svg{width:20px;height:20px;transition:transform .15s steps(2)}
+.x:hover svg{transform:rotate(90deg)}
+.pick{display:flex;justify-content:center;gap:10px;margin:4px 0 14px}
+.pick .tok{width:76px;animation-duration:2.4s}
+.sizes{display:flex;justify-content:center;gap:4px;margin-bottom:6px}
+.px{--f:var(--card);--o:var(--ink);--d:var(--cyan);position:relative;background:var(--f);margin:calc(2*var(--p));
+  box-shadow:0 calc(-1*var(--p)) 0 0 var(--f),0 var(--p) 0 0 var(--f),calc(-1*var(--p)) 0 0 0 var(--f),var(--p) 0 0 0 var(--f),
+  0 calc(-2*var(--p)) 0 0 var(--o),0 calc(2*var(--p)) 0 0 var(--o),calc(-2*var(--p)) 0 0 0 var(--o),calc(2*var(--p)) 0 0 0 var(--o),
+  calc(-1*var(--p)) calc(-1*var(--p)) 0 0 var(--o),var(--p) calc(-1*var(--p)) 0 0 var(--o),calc(-1*var(--p)) var(--p) 0 0 var(--o),var(--p) var(--p) 0 0 var(--o)}
+.px::before,.px::after{content:"";position:absolute;width:var(--p);height:var(--p);pointer-events:none;color:var(--d);
+  animation:twk 3.2s steps(1) infinite;transition:transform .16s steps(2)}
+.px::before{left:0;top:0;box-shadow:-16px 8px,-12px 20px,12px -16px,28px -12px,-20px -4px}
+.px::after{right:0;bottom:0;animation-delay:-1.6s;box-shadow:16px -8px,12px -24px,-12px 16px,-32px 12px,20px 4px}
+.chip{border:0;text-decoration:none;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;font:700 14px/1 var(--mono);color:var(--ink);min-width:44px;min-height:36px;padding:0 10px;transition:transform .12s steps(2)}
+.chip:nth-child(2)::before{box-shadow:-12px 12px,-20px 4px,16px -12px,4px -20px}
+.chip:nth-child(3)::after{box-shadow:12px -16px,20px -4px,-16px 12px,24px -12px}
+.chip:hover::before{transform:translate(-4px,-4px)}.chip:hover::after{transform:translate(4px,4px)}
+.chip:active{transform:translateY(var(--p))}
+.chip[aria-pressed=true]{--f:var(--yel);--d:var(--pink);color:#121826}
+.chip:focus-visible{outline:var(--p) solid var(--pink);outline-offset:10px}
+.field{display:block;font-size:11px;letter-spacing:.12em;color:var(--soft);margin:14px 0 0}
+.field input{all:unset;display:block;width:100%;font:16px/1.4 var(--mono);letter-spacing:0;color:var(--ink);padding:6px 0 9px;
+  background:linear-gradient(90deg,var(--soft) 50%,transparent 0) 0 100%/8px 3px repeat-x}
+.field input:focus{background-image:linear-gradient(90deg,var(--pink) 50%,transparent 0);animation:march .5s steps(2) infinite}
+.field.bad{color:var(--pink)}
+.field.bad input{background-image:linear-gradient(90deg,var(--pink) 50%,transparent 0)}
+.err{color:var(--pink);font-size:12px;min-height:1.5em;margin:10px 0 4px;text-align:center}
+.center{display:flex;justify-content:center}
+#done{text-align:center}
+#done svg{width:min(70%,240px);margin:6px auto 14px}
+#done p{margin:4px 0}
+#done .code{display:inline-block;margin:10px 0 2px;padding:6px 10px;background:var(--shade);color:var(--yel);letter-spacing:.12em}
+#done .small,#qrv .small{color:var(--soft);font-size:12px;margin-top:12px}
+#qrv{text-align:center}
+#qrv p{margin:4px 0}
+#qrv .sizes{margin-bottom:10px}
+.qr{width:min(72%,240px);margin:4px auto 12px;animation:pop .3s steps(4)}
+

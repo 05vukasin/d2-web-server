@@ -5,7 +5,8 @@ use std::sync::OnceLock;
 use crate::crypto;
 use crate::http::{self, Body, Request, Response};
 
-const INDEX: &[u8] = include_bytes!("../static/index.html");
+/// The front end, joined from the files in `static/` by `build.rs` before compilation.
+pub const INDEX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/page.html"));
 const QR_JS: &[u8] = include_bytes!("../static/qr.js");
 
 fn index_etag() -> &'static str {

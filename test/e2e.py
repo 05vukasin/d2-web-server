@@ -106,6 +106,7 @@ def run(srv):
     print("static files")
     status, h, body = srv.request("GET", "/")
     check("GET / is the HTML page", status == 200 and b"<!doctype html>" in body[:200].lower(), status)
+    check("the page has no include line left", b"<!--include" not in body)
     check("the page has an ETag", "etag" in h, h)
     status, _, _ = srv.request("GET", "/", headers={"If-None-Match": h.get("etag", "")})
     check("GET / with its ETag answers 304", status == 304, status)

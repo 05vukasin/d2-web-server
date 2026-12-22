@@ -1,0 +1,35 @@
+/* JMBG: DDMMGGGRRBBBK, K = 11 - weighted sum mod 11 (10 and 11 become 0) */
+function jmbg(v){
+  if(!/^\d{13}$/.test(v))return null;
+  const d=[...v].map(Number),w=[7,6,5,4,3,2,7,6,5,4,3,2];
+  let k=11-w.reduce((s,x,i)=>s+x*d[i],0)%11;if(k>9)k=0;
+  if(k!==d[12])return null;
+  const dd=+v.slice(0,2),mm=+v.slice(2,4),yyy=+v.slice(4,7),y=yyy>=900?1000+yyy:2000+yyy,b=new Date(y,mm-1,dd);
+  return b.getMonth()===mm-1&&b.getDate()===dd?b:null;
+}
+const age=(b,on)=>on.getFullYear()-b.getFullYear()-((on.getMonth()<b.getMonth()||(on.getMonth()===b.getMonth()&&on.getDate()<b.getDate()))?1:0);
+const mark=(id,bad)=>$(id).classList.toggle('bad',bad);
+const shake=()=>submit.animate([{transform:'translateX(-6px)'},{transform:'translateX(6px)'},{transform:'none'}],{duration:240,easing:'steps(3)'});
+form.addEventListener('submit',async e=>{
+  e.preventDefault();
+  const name=$('f-name').value.trim(),j=$('f-jmbg').value.trim(),mail=$('f-mail').value.trim(),born=jmbg(j);
+  mark('l-name',name.split(/\s+/).length<2);mark('l-jmbg',!born);mark('l-mail',!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(mail));
+  const msg=race<0?'Izaberi trku.':!size?'Izaberi majicu.':form.querySelector('.bad')?'Proveri obeležena polja.':'';
+  err.textContent=msg;if(msg){shake();return}
+  let res,d;
+  try{res=await post('/api/register',{name,jmbg:j,email:mail,race:races[race].km,shirt:size});d=await res.json()}
+  catch{err.textContent='Nema veze sa serverom.';shake();return}
+  if(!res.ok){err.textContent=errText(d.error);shake();return}
+  const p=d.registration,r=races[race];fresh=p.num;hasMine.set(true);
+  const digits=textCells(String(p.num),0,0);
+  done.innerHTML=`<svg viewBox="0 0 ${String(p.num).length*6} 8" shape-rendering="crispEdges" role="img" aria-label="Startni broj ${p.num}">
+    <g fill="var(--shade)" transform="translate(1 1)">${digits.map(c=>rect(c)).join('')}</g><g fill="${r.c}">${digits.map(c=>rect(c)).join('')}</g></svg>
+    <p>${esc(p.name).toUpperCase()}</p><p>${r.km} KM · ${r.day} · MAJICA ${p.shirt}</p>
+    <p>${p.fee?'STARTNINA SE PLAĆA':'BEZ STARTNINE'}</p>
+    <div class="center"><a class="chip px" id="txt" download="potvrda-${p.num}.txt" href="data:text/plain;charset=utf-8,${encodeURIComponent(d.receipt)}">POTVRDA .TXT</a></div>
+    <p class="small">Ovaj uređaj pamti prijavu: možeš je otkazati iz liste do 48 h pre starta. Kod za otkazivanje sa drugog uređaja je u potvrdi. QR za kasu je na dugmetu MOJ QR.</p>`;
+  views('done');burst(dlg,r.c);
+  form.reset();size='';sizes.querySelectorAll('.chip').forEach(c=>c.setAttribute('aria-pressed','false'));
+  sel=race;q.value='';await load();frame();
+});
+
