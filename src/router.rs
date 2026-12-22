@@ -3,31 +3,16 @@
 //! The API speaks in codes (`"error":"full"`, `"status":"open"`); the front end turns
 //! them into Serbian text for the visitor.
 
-use crate::http::{Body, Reply, Response};
+use crate::http::{Body, Response};
 use crate::model::{Race, Registration, Shirt};
-use crate::prepared::Set;
 use crate::request::{Method, Request};
 use crate::store::{json_escape, valid_email, App, NewRegistration, Rejection};
 use crate::{account_api, date, jmbg, qr, receipt};
 
-/// A GET for a target in the current set of prepared responses (`/`, `/api/state`)
-/// is answered with bytes built in advance: `pick` chooses the 304 or the full response.
-/// Everything else is built for this one request by `dynamic`.
-pub fn route<'a>(req: &Request, app: &App, set: &'a Set) -> Reply<'a> {
-    if req.method == Method::Get {
-        // `find` tries the whole target, then the part before `?`.
-        if let Some(entry) = set.find(req.target) {
-            return Reply::Prepared(entry.pick(
-                req.if_none_match,
-                // Read, but without effect until a compressed variant is published.
-                req.accept_encoding,
-            ));
-        }
-    }
-    Reply::Dynamic(dynamic(req, app))
-}
-
-fn dynamic(req: &Request, app: &App) -> Response {
+/// Answers one request that is not a prepared answer, built for this request alone. The
+/// prepared targets (`/`, `/api/state`, `/s`) are answered before this, by
+/// `http::answer_prepared`; a HEAD arrives here as a GET (`http::answer_dynamic`).
+pub fn route(req: &Request, app: &App) -> Response {
     match (req.method, req.path) {
         // Everything about user accounts lives in its own module.
         (_, path) if path.starts_with("/api/account/") => account_api::route(req, app, path),

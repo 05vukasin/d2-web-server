@@ -53,9 +53,9 @@ pub fn snapshot() -> (u64, u64) {
 mod tests {
     use super::snapshot;
     use crate::http;
+    use crate::prepared::Reader;
+    use crate::request::{self, Parsed};
     use crate::store::App;
-    use std::io::{Read, Write};
-    use std::net::{TcpListener, TcpStream};
     use std::path::PathBuf;
     use std::sync::Arc;
 
@@ -64,6 +64,7 @@ mod tests {
     /// Raising one needs a sentence in the pull request saying what was bought with it.
     const BUDGET_STATE_304: u64 = 0;
     const BUDGET_STATE_200: u64 = 0;
+    const BUDGET_STATE_HEAD: u64 = 0;
     const BUDGET_PAGE_200: u64 = 0;
     const BUDGET_PAGE_304: u64 = 0;
     const BUDGET_REGISTER_REJECTED: u64 = 42;
@@ -86,42 +87,47 @@ mod tests {
         out.into_bytes()
     }
 
-    /// Serves one request on this thread and returns the response bytes together with the
-    /// allocations and bytes this thread asked for while serving it.
+    /// Answers one request on this thread, the way a worker does once the bytes are in its
+    /// buffer, and returns the response bytes together with the allocations and bytes this
+    /// thread asked for while answering.
     ///
-    /// The window covers only the call that serves the connection: the client thread, the
-    /// accept and everything before and after are outside it. This is the one place that calls
-    /// the server; when the way a connection is served changes, only this function changes.
-    fn serve_once(app: &Arc<App>, request: Vec<u8>) -> (Vec<u8>, u64, u64) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap(); // a free port on loopback
-        let addr = listener.local_addr().unwrap();
-        let client = std::thread::spawn(move || {
-            let mut stream = TcpStream::connect(addr).unwrap();
-            stream.write_all(&request).unwrap();
-            let mut response = Vec::new();
-            stream.read_to_end(&mut response).unwrap();
-            response
-        });
-        let (stream, peer) = listener.accept().unwrap();
-        // A worker thread makes its `Worker` once, before its first connection.
-        let mut worker = http::Worker::new(Arc::clone(app));
+    /// No socket: the window covers `request::parse` and `http::answer_prepared`, or
+    /// `http::answer_dynamic` when there is no prepared answer, and nothing else. Reading and
+    /// writing a socket does not allocate; what it costs is counted in system calls, not here.
+    /// The worker's own state (its pointer to the prepared set, its output buffer) is made
+    /// before the window, as a worker makes it once before its first connection.
+    fn answer_once(app: &App, bytes: &[u8]) -> (Vec<u8>, u64, u64) {
+        let mut reader = Reader::new(&app.published);
+        let mut out = Vec::with_capacity(4 * 1024); // the worker's output buffer, made once
+        let set = reader.current(&app.published);
 
         // Nothing between these two snapshots may allocate except the server itself.
         let before = snapshot();
-        let served = worker.serve(stream, peer);
+        let hot = match request::parse(bytes) {
+            Parsed::Complete(req) => match http::answer_prepared(&req, set) {
+                Some(hot) => Some(hot),
+                None => {
+                    http::answer_dynamic(&req, app, set, &mut out);
+                    None
+                }
+            },
+            other => panic!("the test request does not parse: {:?}", other),
+        };
         let after = snapshot();
 
-        served.unwrap();
-        let response = client.join().unwrap();
+        let response = match hot {
+            Some(hot) => hot.bytes().to_vec(),
+            None => out,
+        };
         (response, after.0 - before.0, after.1 - before.1)
     }
 
-    /// Serves the same request twice and returns the second measurement: the first use of some
+    /// Answers the same request twice and returns the second measurement: the first use of some
     /// standard-library facilities allocates once per process or per thread, and that must not
     /// make the count depend on which test ran first.
-    fn measure(app: &Arc<App>, request: &[u8]) -> (Vec<u8>, u64, u64) {
-        serve_once(app, request.to_vec());
-        serve_once(app, request.to_vec())
+    fn measure(app: &App, request: &[u8]) -> (Vec<u8>, u64, u64) {
+        answer_once(app, request);
+        answer_once(app, request)
     }
 
     /// An empty data folder of its own for each test; `Citizens::open` accepts one without files.
@@ -157,7 +163,7 @@ mod tests {
     #[test]
     fn alloc_state_304() {
         let (app, dir) = open_app("state-304");
-        let (first, _, _) = serve_once(&app, request("GET /api/state HTTP/1.1", &[], ""));
+        let (first, _, _) = answer_once(&app, &request("GET /api/state HTTP/1.1", &[], ""));
         let if_none_match = format!("If-None-Match: {}", etag(&first));
         let req = request("GET /api/state HTTP/1.1", &[&if_none_match], "");
         let (response, allocs, bytes) = measure(&app, &req);
@@ -175,6 +181,18 @@ mod tests {
     }
 
     #[test]
+    fn alloc_state_head() {
+        let (app, dir) = open_app("state-head");
+        let (get, _, _) = answer_once(&app, &request("GET /api/state HTTP/1.1", &[], ""));
+        let req = request("HEAD /api/state HTTP/1.1", &[], "");
+        let (response, allocs, bytes) = measure(&app, &req);
+        report("state-head", &response, allocs, bytes, 200, BUDGET_STATE_HEAD);
+        // The head of the GET answer, byte for byte, and nothing after it.
+        assert!(response.ends_with(b"\r\n\r\n") && get.starts_with(&response), "HEAD is the head of GET");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn alloc_page_200() {
         let (app, dir) = open_app("page-200");
         let req = request("GET / HTTP/1.1", &[], "");
@@ -186,7 +204,7 @@ mod tests {
     #[test]
     fn alloc_page_304() {
         let (app, dir) = open_app("page-304");
-        let (first, _, _) = serve_once(&app, request("GET / HTTP/1.1", &[], ""));
+        let (first, _, _) = answer_once(&app, &request("GET / HTTP/1.1", &[], ""));
         let if_none_match = format!("If-None-Match: {}", etag(&first));
         let req = request("GET / HTTP/1.1", &[&if_none_match], "");
         let (response, allocs, bytes) = measure(&app, &req);
