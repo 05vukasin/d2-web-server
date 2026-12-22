@@ -48,10 +48,10 @@ prints one line per request. The requests carry the `browser` header profile of 
 
 | Test | Request | Status | Allocations | Bytes |
 |---|---|---|---|---|
-| `alloc_state_304` | `GET /api/state` with the current ETag | 304 | 34 | 10509 |
-| `alloc_state_200` | `GET /api/state` | 200 | 33 | 10753 |
-| `alloc_page_200` | `GET /` | 200 | 33 | 45607 |
-| `alloc_page_304` | `GET /` with the current ETag | 304 | 34 | 10505 |
+| `alloc_state_304` | `GET /api/state` with the current ETag | 304 | 30 | 10057 |
+| `alloc_state_200` | `GET /api/state` | 200 | 28 | 10026 |
+| `alloc_page_200` | `GET /` | 200 | 29 | 10040 |
+| `alloc_page_304` | `GET /` with the current ETag | 304 | 31 | 10071 |
 | `alloc_register_rejected` | `POST /api/register` with a wrong JMBG control digit | 400 | 76 | 10666 |
 
 ### Budgets

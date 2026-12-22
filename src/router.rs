@@ -3,24 +3,36 @@
 //! The API speaks in codes (`"error":"full"`, `"status":"open"`); the front end turns
 //! them into Serbian text for the visitor.
 
-use crate::http::{self, Body, Request, Response};
+use crate::http::{Body, Reply, Request, Response};
 use crate::model::{Race, Registration, Shirt};
+use crate::prepared::Set;
 use crate::store::{json_escape, valid_email, App, NewRegistration, Rejection};
-use crate::{assets, date, jmbg, qr, receipt};
+use crate::{date, jmbg, qr, receipt};
 
-pub fn route(req: &Request, app: &App) -> Response {
-    match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/") => assets::page(req),
-        ("GET", "/qr.js") => assets::qr_js(),
-        ("GET", "/api/state") => {
-            let (json, etag) = app.snapshot();
-            http::revalidated(req, &etag, "application/json; charset=utf-8", Body::Shared(json))
+/// A GET for a target in the current set of prepared responses (`/`, `/api/state`, `/qr.js`)
+/// is answered with bytes built in advance: `pick` chooses the 304 or the full response.
+/// Everything else is built for this one request by `dynamic`.
+pub fn route<'a>(req: &Request, app: &App, set: &'a Set) -> Reply<'a> {
+    if req.method == "GET" {
+        if let Some(entry) = set.find(req.path.as_bytes()) {
+            return Reply::Prepared(entry.pick(
+                req.header("If-None-Match").map(str::as_bytes),
+                // Read, but without effect until a compressed variant is published.
+                req.header("Accept-Encoding").map(str::as_bytes),
+            ));
         }
+    }
+    Reply::Dynamic(dynamic(req, app))
+}
+
+fn dynamic(req: &Request, app: &App) -> Response {
+    match (req.method.as_str(), req.path.as_str()) {
         ("POST", "/api/register") => register(req, app),
         ("POST", "/api/lookup") => lookup(req, app),
         ("GET", "/api/mine") => mine(req, app),
         ("POST", "/api/mine/cancel") => cancel(req, app),
         ("GET", path) if path.starts_with("/api/mine/receipt/") => receipt_file(req, app, path),
+        // `/` and `/api/state` stay in the list: a POST to them must still answer 405.
         (_, "/" | "/api/state" | "/api/register" | "/api/lookup" | "/api/mine" | "/api/mine/cancel") => {
             Response::text(405, "method not allowed\n")
         }

@@ -66,6 +66,7 @@ python3 test/fill.py empty    # cancel what the script registered
 | `src/pool.rs` | fixed thread pool |
 | `src/conns.rs` | connection table: slots with generations, deadline queue |
 | `src/http.rs` | HTTP/1.1 over TCP: request parsing with limits, responses |
+| `src/prepared.rs` | prepared responses: built once per state, published as one set, read by every worker without locking |
 | `src/router.rs` | routes and the JSON API |
 | `src/assets.rs` | the front end, compiled into the binary |
 | `src/store.rs` | in-memory state, journal, the rules that need a lock |
