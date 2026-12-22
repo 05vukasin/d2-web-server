@@ -490,4 +490,144 @@ mod tests {
         let n = (rounds * sample.len()) as u128;
         println!("{} lookups, {} ns each", n, t.elapsed().as_nanos() / n);
     }
+
+    // The zero-byte variant (issue #85): the generator in `test/gen_citizens.py`, restated in
+    // Rust, so that the file can be checked against its specification for every JMBG of a day,
+    // misses included. Test code only: the server never answers from the seed, because real
+    // citizens are not the output of a function.
+
+    /// Output number `n` (counting from 1) of SplitMix64 seeded with `seed`. The state of
+    /// SplitMix64 is a counter that grows by a constant, so output `n` is computed directly.
+    /// All arithmetic wraps modulo 2^64, as the algorithm requires.
+    fn splitmix(seed: u64, n: u64) -> u64 {
+        let mut z = seed.wrapping_add(n.wrapping_mul(0x9E3779B97F4A7C15));
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+        z ^ (z >> 31)
+    }
+
+    /// What the generator made for this JMBG: (index of the first name in the male list when
+    /// the serial number is below 500, else in the female list; index of the last name), or
+    /// `None` if nobody has this number. Uses nothing but the JMBG and constants.
+    fn derive(jmbg: &str) -> Option<(usize, usize)> {
+        let (year, _, _) = jmbg::birth_date(jmbg)?; // also guarantees 13 ASCII digits
+        if !(1962..=2008).contains(&year) {
+            return None;
+        }
+        // p = DDMMYYYRRBBB as a number; person p uses outputs 4p+1, 4p+2 and 4p+3.
+        let p = jmbg.as_bytes()[..12].iter().fold(0u64, |p, &c| p * 10 + (c - b'0') as u64);
+        let region = p / 1000 % 100;
+        let serial = p % 1000;
+        // How many people exist per 1,000 serial numbers of a region and day.
+        let rate = match region {
+            71 => 64,
+            80 => 32,
+            73 => 24,
+            72 | 74..=79 | 81..=89 | 91..=96 => 16,
+            _ => return None,
+        };
+        // The top 32 bits of each output: u < 2^32, so u * u and u * 1000 fit in a u64.
+        let u0 = splitmix(2027, 4 * p + 1) >> 32;
+        if (u0 * 1000) >> 32 >= rate {
+            return None;
+        }
+        let u1 = splitmix(2027, 4 * p + 2) >> 32;
+        let n_first = if serial < 500 { 105 } else { 104 };
+        let first = (((u1 * u1) >> 32) * n_first) >> 32;
+        let u2 = splitmix(2027, 4 * p + 3) >> 32;
+        let last = (((u2 * u2) >> 32) * 144) >> 32;
+        Some((first as usize, last as usize))
+    }
+
+    /// The 13-digit JMBG for its first 12 digits.
+    fn with_control(base: &str) -> String {
+        let digits: Vec<u32> = base.bytes().map(|c| (c - b'0') as u32).collect();
+        format!("{}{}", base, jmbg::control_digit(&digits))
+    }
+
+    #[test]
+    fn splitmix_matches_the_reference() {
+        // The published SplitMix64 test values for seed 0.
+        assert_eq!(splitmix(0, 1), 0xe220a8397b1dcdaf);
+        assert_eq!(splitmix(0, 2), 0x6e789e6aa1b965f4);
+        assert_eq!(splitmix(0, 3), 0x06c45d188009454f);
+        assert_eq!(splitmix(2027, 4 * 10199071010 + 1), 0x1015179338fb7456);
+    }
+
+    #[test]
+    fn derive_matches_the_generator() {
+        assert_eq!(derive("0101990710008"), None);
+        assert_eq!(derive("0101990710105"), Some((2, 17))); // Stefan Mitrović
+        assert_eq!(derive("0101990710407"), Some((99, 111))); // Živojin Bošković
+        assert_eq!(derive("0101990720003"), Some((19, 7))); // Goran Stanković
+        assert_eq!(derive("0101990720011"), None);
+        assert_eq!(derive("0101990720763"), Some((53, 99))); // Mateja Tadić
+        assert_eq!(derive("0101990960136"), Some((14, 40))); // Vuk Trajković
+        assert_eq!(derive("0101990960217"), Some((26, 39))); // Srđan Rakić
+        assert_eq!(derive("0101990715557"), None); // Ana Petrović is only in citizens.csv
+        assert_eq!(derive("0101990700100"), None); // region 70 has no people
+        let early = with_control("010195071000"); // born in 1950, before the file starts
+        assert!(jmbg::birth_date(&early).is_some());
+        assert_eq!(derive(&early), None);
+    }
+
+    /// The file against the seed, on the real file:
+    /// ./scripts/dev.sh test file_matches_the_seed -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn file_matches_the_seed() {
+        let c = Citizens::open(Path::new("data")).unwrap();
+        // Straight to the big file: citizens.csv adds people the generator never made.
+        let big = c.big.as_ref().expect("data/citizens.bin is missing");
+        assert_eq!((big.n_male, big.n_female, big.n_last), (105, 104, 144));
+
+        // 100 days spread over the file, every region code from 70 to 97, every serial number.
+        // Kept as bytes rather than Strings: 2.8 million Strings would take far more memory.
+        let mut numbers: Vec<[u8; 13]> = Vec::new();
+        for i in 0..100 {
+            let (y, m, d) = date::civil_from_days(big.base_day + 173 * i);
+            for region in 70..=97 {
+                for serial in 0..1000 {
+                    let j = with_control(&format!("{:02}{:02}{:03}{}{:03}", d, m, y % 1000, region, serial));
+                    numbers.push(j.as_bytes().try_into().unwrap()); // always 13 ASCII digits
+                }
+            }
+        }
+        // Every element was built from ASCII digits, so it is valid UTF-8.
+        let text = |j: &[u8; 13]| std::str::from_utf8(j).unwrap().to_string();
+
+        let (mut found, mut disagree) = (0, 0);
+        for j in &numbers {
+            let j = text(j);
+            let from_seed = derive(&j).map(|(first, last)| {
+                let first = if j.as_bytes()[9] < b'5' { first } else { big.n_male + first };
+                (big.name(first).to_string(), big.name(big.n_male + big.n_female + last).to_string())
+            });
+            let from_file = big.lookup(&j);
+            if from_file.is_some() {
+                found += 1;
+            }
+            if from_file != from_seed {
+                disagree += 1;
+                if disagree <= 5 {
+                    println!("{}: file {:?}, seed {:?}", j, from_file, from_seed);
+                }
+            }
+        }
+        println!("{} lookups, {} people found, {} disagreements", numbers.len(), found, disagree);
+        assert_eq!(disagree, 0);
+
+        // The two ways, timed separately over the same numbers.
+        let n = numbers.len() as u128;
+        let t = std::time::Instant::now();
+        for j in &numbers {
+            std::hint::black_box(big.lookup(std::str::from_utf8(j).unwrap()));
+        }
+        println!("file: {} lookups, {} ns each", n, t.elapsed().as_nanos() / n);
+        let t = std::time::Instant::now();
+        for j in &numbers {
+            std::hint::black_box(derive(std::str::from_utf8(j).unwrap()));
+        }
+        println!("seed: {} lookups, {} ns each", n, t.elapsed().as_nanos() / n);
+    }
 }
