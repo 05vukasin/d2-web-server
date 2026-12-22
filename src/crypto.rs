@@ -193,6 +193,28 @@ pub fn sha256_hex(data: &[u8]) -> String {
     hex(&sha256(data))
 }
 
+/// Base64 with the standard alphabet and `=` padding (RFC 4648, section 4): every 3 bytes become
+/// 4 characters of 6 bits each; a last group of 1 or 2 bytes is padded with zero bits and
+/// written as 2 or 3 characters plus `==` or `=`. The content security policy names the page's
+/// script by its SHA-256 in this form (src/csp.rs).
+pub fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for group in bytes.chunks(3) {
+        // The group as one 24-bit number, missing bytes as zero.
+        let n = (group[0] as u32) << 16 | (*group.get(1).unwrap_or(&0) as u32) << 8 | *group.get(2).unwrap_or(&0) as u32;
+        // 1 byte gives 2 characters, 2 give 3, 3 give 4; the rest is padding.
+        for k in 0..4 {
+            if k <= group.len() {
+                out.push(ALPHABET[(n >> (18 - 6 * k) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -257,6 +279,20 @@ mod tests {
         // Two equal draws of 128 random bits would mean the bytes are not random.
         assert_ne!(a, b);
         assert_eq!(random_hex(4).unwrap().len(), 8);
+    }
+
+    /// RFC 4648, section 10.
+    #[test]
+    fn base64_known_vectors() {
+        for (input, expected) in
+            [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("foob", "Zm9vYg=="), ("fooba", "Zm9vYmE="), ("foobar", "Zm9vYmFy")]
+        {
+            assert_eq!(base64(input.as_bytes()), expected);
+        }
+        // Every 6-bit value once, so the last two characters of the alphabet are checked too.
+        assert_eq!(base64(&[0xfb, 0xff, 0xbf]), "+/+/");
+        // The SHA-256 of "abc" as a policy names a script.
+        assert_eq!(base64(&sha256(b"abc")), "ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=");
     }
 
     #[test]

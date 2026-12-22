@@ -259,6 +259,8 @@ fn receipt_file(req: &Request, app: &App, path: &str) -> Response {
     match num.and_then(|num| app.owned_one(&account, num)) {
         None => fail(Rejection(404, "no_registration")),
         Some(reg) => Response::new(200, "text/plain; charset=utf-8", Body::Owned(receipt::text(&reg, None).into_bytes()))
-            .with_header("Content-Disposition", format!("attachment; filename=\"potvrda-{}.txt\"", reg.num)),
+            .with_header("Content-Disposition", format!("attachment; filename=\"potvrda-{}.txt\"", reg.num))
+            // Text a visitor typed: never sniffed as another type (docs/CSP.md).
+            .with_header("X-Content-Type-Options", "nosniff".to_string()),
     }
 }

@@ -9,12 +9,15 @@ and checks the whole API over HTTP.
 Every check prints one line. The exit code is 0 only if all of them pass.
 It needs nothing but the Python standard library (zbarimg, if installed, adds one more check).
 """
+import base64
 import calendar
 import csv
 import gzip
+import hashlib
 import http.client
 import json
 import os
+import re
 import resource
 import select
 import shutil
@@ -466,6 +469,22 @@ def run(srv):
           (status, h304))
     status, _, _ = srv.request("GET", "/", headers={"If-None-Match": plain_headers.get("etag", "").removeprefix("W/")})
     check("If-None-Match without W/ still answers 304", status == 304, status)
+    # The content security policy (#64, docs/CSP.md): the one inline script by its SHA-256.
+    policy = plain_headers.get("content-security-policy", "")
+    scripts = re.findall(rb"<script>(.*?)</script>", plain, re.S)
+    digest = base64.b64encode(hashlib.sha256(scripts[0]).digest()).decode() if scripts else "?"
+    check("the page allows only its own script",
+          len(scripts) == 1 and f"script-src 'sha256-{digest}';" in policy and policy.count("'sha256-") == 1
+          and "default-src 'none';" in policy and "unsafe-eval" not in policy and "'self'" not in policy.split("script-src")[1].split(";")[0],
+          (policy, digest))
+    check("the page may not be framed", "frame-ancestors 'none'" in policy, policy)
+    check("both page variants carry the same policy",
+          policy and gz_headers.get("content-security-policy") == policy, gz_headers)
+    etag_state = srv.request("GET", "/api/state")[1].get("etag", "")
+    hot = [h304, srv.request("GET", "/api/state")[1], srv.request("GET", "/api/state", headers={"If-None-Match": etag_state})[1],
+           srv.request("GET", "/s")[1]]
+    check("security headers cost nothing on the hot path (304 of /, both answers of /api/state, /s)",
+          not any("content-security-policy" in x or "x-content-type-options" in x for x in hot), hot)
     check("the page draws the QR code itself and loads no second script",
           b"qr.js" not in body and b"createElement('script')" not in body)
     gone, unknown = srv.request("GET", "/qr.js"), srv.request("GET", "/nope")
@@ -667,6 +686,7 @@ def run(srv):
     check("a forged cookie gives nothing", srv.json("GET", "/api/mine", headers={"Cookie": "p101=" + "0" * 32})[2] == [])
     status, h, body = srv.request("GET", "/api/mine/receipt/101", headers={"Cookie": both})
     check("receipt downloads as a text file", status == 200 and "attachment" in h.get("content-disposition", "") and b"Kod za otkazivanje" in body, (status, h))
+    check("the receipt is not sniffed", h.get("x-content-type-options") == "nosniff", h)
     check("receipt is refused without the cookie", srv.request("GET", "/api/mine/receipt/101")[0] == 403)
     status, hh, hbody = raw_head(srv.port, "/api/mine", f"Cookie: {both}\r\n")
     get_mine = srv.request("GET", "/api/mine", headers={"Cookie": both})[2]
@@ -1885,7 +1905,8 @@ def section_vip_edit_cancel(srv, people):
     check("receipt: downloads for the owner, 404 for others, 401 without a session",
           status == 200 and f'filename="potvrda-{n2}.txt"' in h.get("content-disposition", "")
           and f"Startni broj:        {n2}\n".encode() in body and b"Kod za otkazivanje" not in body
-          and h.get("cache-control") == "no-store" and others == [404, 404] and nobody == 401,
+          and h.get("cache-control") == "no-store" and h.get("x-content-type-options") == "nosniff"
+          and others == [404, 404] and nobody == 401,
           (status, h, others, nobody))
 
     # A registration made without an account keeps its code and cookie working as before; once

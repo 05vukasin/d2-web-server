@@ -10,6 +10,10 @@
    the TAIL part, so an hour passes in a moment, and nothing else changes. With `#sim,half`
    Math.random returns 0.5 as well, so the jitter is always 1.0 and the counts are exact.
 
+   It also records every content security policy violation the browser reports (the
+   `securitypolicyviolation` event, caught on window in the capture phase, so whatever element or
+   document it is fired at): each report carries those since the last one, and any one fails.
+
    TAIL part: after every step it reports what the page shows and the log to /__sync; the proxy
    checks them, changes the server, and answers with the next actions (`do`). */
 (() => {
@@ -20,7 +24,9 @@
   // pending (id -> {ms, at}); fired: virtual timer callbacks run; by: the planned ms of the
   // virtual timer whose callback is running (null for a question asked by anything else).
   const s = window.__s = {real, sim, now: 0, asks: [], plans: [], pend: new Map(), timers: new Map(),
-    seq: 0, busy: 0, fired: 0, by: null, poll: null, hidden: false};
+    seq: 0, busy: 0, fired: 0, by: null, poll: null, hidden: false, csp: [], faults: []};
+  addEventListener('securitypolicyviolation', e => s.csp.push(`${e.effectiveDirective} refused ${e.blockedURI || '?'}` +
+    ` (${(e.sample || '').slice(0, 60)}) at ${e.sourceFile || '?'}:${e.lineNumber}`), true);
   const now = () => sim ? s.now : Math.round(performance.now());
   Object.defineProperty(document, 'hidden', {get: () => s.hidden, configurable: true});
   Object.defineProperty(document, 'visibilityState', {get: () => s.hidden ? 'hidden' : 'visible', configurable: true});
@@ -84,6 +90,14 @@
     go: document.getElementById('go').getAttribute('aria-label'),
     acct: all('#m-a p[data-num]').map(p => +p.dataset.num),
   });
+  // Which view of the popup is shown ("" when it is closed), and what the views of test/front.py
+  // (`views`) look at in it.
+  const view = () => { const d = el('dlg'); return d.open ? all('#dlg .view').filter(v => !v.hidden).map(v => v.id).join(',') : ''; };
+  const details = () => ({
+    qr: !!document.querySelector('#qrv svg.qr'), txt: el('txt') && el('txt').getAttribute('href'),
+    found: all('#found .tk').length, who: (document.querySelector('#m-a .who') || {}).textContent || '',
+    done: el('done').textContent, err: el('err').textContent, theme: document.documentElement.dataset.theme || '',
+  });
   // Waits until the page has read every answer it asked for (and what it does after one).
   const quiet = async () => { do await wait(5); while (s.busy); };
   // Moves the simulated clock by ms, running the due timers in order. With `asks`, stops as soon
@@ -117,7 +131,16 @@
     if (vip) el('packs').lastChild.click();
     el('form').dispatchEvent(new Event('submit', {cancelable: true}));
   };
+  const tap = sel => { const b = document.querySelector(sel); if (!b) throw new Error('nothing matches ' + sel); b.click(); return b; };
   const act = {
+    // Real clicks on the page's own elements, by selector: once, twice (the two-press cancels),
+    // or the child of `sel` whose text is `text`; a field's value; a forced theme (the data-theme
+    // seam of static/js/scene.js and base.css).
+    tap: sel => { tap(sel); },
+    tap2: sel => { tap(sel).click(); },
+    tapText: (sel, text) => { const c = [...document.querySelector(sel).children].find(c => c.textContent === text); c.click(); },
+    fill: (id, v) => field(id, v),
+    theme: t => { document.documentElement.dataset.theme = t; },
     poll: () => s.poll && s.poll(),
     sleep: ms => wait(ms),
     // The page's own cancel: two presses on the row's button (list.js arms it on the first).
@@ -174,11 +197,15 @@
   for (let step = 0; ; step++) {
     if (s.busy) await quiet();
     const pend = [...s.pend.values()].map(x => x.ms);
-    const report = {step, seen: seen(), own: own(), now: s.now, asks: s.asks.splice(0), plans: s.plans.splice(0), pend, fired: s.fired};
+    // A violation event is a task queued after the violation: give it a moment to arrive.
+    await wait(50);
+    const report = {step, seen: seen(), own: own(), now: s.now, asks: s.asks.splice(0), plans: s.plans.splice(0), pend, fired: s.fired,
+      view: view(), v: details(), csp: s.csp.splice(0), faults: s.faults.splice(0)};
     const r = await fetch('/__sync', {method: 'POST', body: JSON.stringify(report)}).then(r => r.json());
     if (r.done) break;
     for (const [name, ...args] of r.do) {
-      await act[name](...args);
+      // An action that cannot run (a button that is not there) is reported, not left to stall.
+      try { await act[name](...args); } catch (e) { s.faults.push(`${name} ${JSON.stringify(args)}: ${e.message}`); }
       if (s.busy) await quiet();
     }
   }

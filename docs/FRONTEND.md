@@ -117,14 +117,14 @@ bytes count exactly as a client receives them. It also checks that the gzip body
 plain body. Output today:
 
 ```
-binary                                                       712016
-GET /           gzip   empty  headers  197  body  17776  total  17973   budget  18997  ok
-GET /           plain  empty  headers  174  body  47849  total  48023   budget  49900  ok
-GET /           gzip   full   headers  197  body  18705  total  18902   budget  18997  ok
-GET /           plain  full   headers  174  body  49664  total  49838   budget  49900  ok
+binary                                                       731016
+GET /           gzip   empty  headers  407  body  18982  total  19389   budget  20407  ok
+GET /           plain  empty  headers  384  body  50868  total  51252   budget  53100  ok
+GET /           gzip   full   headers  407  body  19911  total  20318   budget  20407  ok
+GET /           plain  full   headers  384  body  52683  total  53067   budget  53100  ok
 GET /s                 full   headers   81  body   1879  total   1960
-first visit, full state: 1 requests, 19820 bytes
-first flight (10 x 1448 = 14480): page exceeded by 5340
+first visit, full state: 1 requests, 20318 bytes
+first flight (10 x 1448 = 14480): page exceeded by 5838
 ```
 
 The line that matters is 14,480 B: ten segments of 1,448 B (RFC 6928's initial congestion window;

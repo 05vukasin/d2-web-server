@@ -9,7 +9,7 @@ mod gzip;
 
 use std::sync::OnceLock;
 
-use crate::{crypto, wire};
+use crate::{crypto, csp, wire};
 use crate::prepared::{Entry, Set, Wire};
 
 /// The front end, joined from the files in `static/` by `build.rs` before compilation, with an
@@ -103,6 +103,9 @@ fn page_with(state: &[u8], cache: &str) -> Entry {
 ///   state is final it is `wire::CACHE_FINAL`, a day for every cache.
 /// - The 304 repeats ETag, Vary and Cache-Control so a cache can refresh its stored copy
 ///   (RFC 9110 section 15.4.5).
+/// - `Content-Security-Policy` (src/csp.rs, docs/CSP.md) goes with the two 200s only. The 304 does
+///   not repeat it: the browser keeps the header fields of its stored copy that a 304 does not
+///   carry (RFC 9111 section 4.3.4), so the page it shows still has its policy.
 fn page_entry(plain: &[u8], gz: &[u8], cache: &str) -> Entry {
     let tag = format!("W/\"{}\"", &crypto::sha256_hex(plain)[..8]);
     let etag: &str = &tag;
@@ -110,8 +113,9 @@ fn page_entry(plain: &[u8], gz: &[u8], cache: &str) -> Entry {
     let cache = ("Cache-Control", cache);
     let html = ("Content-Type", "text/html; charset=utf-8");
     let gzip = ("Content-Encoding", "gzip");
-    Entry::new(Wire::build(200, &[html, vary, ("ETag", etag), cache], plain))
-        .with_gzip(Wire::build(200, &[html, gzip, vary, ("ETag", etag), cache], gz))
+    let csp = ("Content-Security-Policy", csp::page());
+    Entry::new(Wire::build(200, &[html, vary, ("ETag", etag), cache, csp], plain))
+        .with_gzip(Wire::build(200, &[html, gzip, vary, ("ETag", etag), cache, csp], gz))
         .with_validator(etag, Wire::build(304, &[vary, ("ETag", etag), cache], b""))
 }
 
@@ -344,16 +348,19 @@ mod tests {
         let plain = entry.pick(None, None);
         let expected = format!(
             "HTTP/1.1 200 \r\nConnection:close\r\nContent-Type:text/html; charset=utf-8\r\n\
-Vary:Accept-Encoding\r\nETag:{}\r\nCache-Control:max-age=0, s-maxage=1\r\nContent-Length:1\r\n\r\nx",
-            tag
+Vary:Accept-Encoding\r\nETag:{}\r\nCache-Control:max-age=0, s-maxage=1\r\nContent-Security-Policy:{}\r\n\
+Content-Length:1\r\n\r\nx",
+            tag,
+            csp::page()
         );
         assert_eq!(plain.bytes(), expected.as_bytes());
         let gzip = entry.pick(None, Some(b"gzip"));
         let expected = format!(
             "HTTP/1.1 200 \r\nConnection:close\r\nContent-Type:text/html; charset=utf-8\r\n\
 Content-Encoding:gzip\r\nVary:Accept-Encoding\r\nETag:{}\r\nCache-Control:max-age=0, s-maxage=1\r\n\
-Content-Length:2\r\n\r\ngz",
-            tag
+Content-Security-Policy:{}\r\nContent-Length:2\r\n\r\ngz",
+            tag,
+            csp::page()
         );
         assert_eq!(gzip.bytes(), expected.as_bytes());
         // Both a weak and a strong spelling of the tag get the 304, whatever the client accepts.

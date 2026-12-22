@@ -4,7 +4,8 @@
   ./scripts/dev.sh front cost [--check] [--json FILE]   numbers per viewport (docs/CLIENT_COST.md)
   ./scripts/dev.sh front shots DIR                      deterministic screenshots, one PNG per case
   ./scripts/dev.sh front diff DIR_A DIR_B [--max N]     compare two sets of screenshots pixel by pixel
-  ./scripts/dev.sh front sync                           the page's copy of the state, and when it asks
+  ./scripts/dev.sh front sync                           the page's copy of the state, when it asks, and
+                                                        every view under the content security policy
 
 How it sees inside the page without a debugging protocol: the real server runs on a free port with
 a temporary data folder, and a small proxy stands in front of it, the way a caching proxy would.
@@ -12,9 +13,18 @@ The proxy forwards everything unchanged, except that it adds the two parts of te
 to the HTML of `GET /`. The probe counts things and POSTs the result to /__probe, where the proxy
 keeps it. Every Chromium start holds the machine-wide lock, so only one browser runs at a time.
 It needs nothing but the Python standard library.
+
+The page keeps its content security policy behind the proxy (docs/CSP.md): the proxy forwards the
+server's `Content-Security-Policy` and adds to `script-src` the hashes of exactly the two scripts it
+injected, so everything else the page does runs under the policy the server sent. In `sync`, the
+injected script records every `securitypolicyviolation` the browser reports, and any one of them
+fails the step it happened in. `FRONT_CSP_DROP=TEXT` removes TEXT from the forwarded policy, to see
+the harness fail on a policy that is too strict (docs/CSP.md, "How it is checked").
 """
+import base64
 import csv
 import gzip
+import hashlib
 import http.client
 import http.server
 import json
@@ -161,6 +171,9 @@ class Proxy:
         # wait), or {"after": s} after the server answered it: a question the visitor's own
         # action overtakes.
         self.mark, self.hold = 0, None
+        # policies: the Content-Security-Policy of every GET / 200 as the server sent it ("" when
+        # it sent none); `sync` fails if the page ever came without one.
+        self.policies = []
         self.got = threading.Event()
         proxy = self
 
@@ -221,7 +234,7 @@ class Proxy:
         if hold and hold.get("after"):
             time.sleep(hold["after"])
         keep = ("Content-Type", "Set-Cookie", "ETag", "Cache-Control", "Content-Disposition")
-        headers = [(k, v) for k, v in r.getheaders() if k.title() in [x.title() for x in keep]]  # drops CSP too
+        headers = [(k, v) for k, v in r.getheaders() if k.title() in [x.title() for x in keep]]
         if r.status == 200 and path == "/":
             q = urllib.parse.parse_qs(query)
             own = q.get("own") == ["1"] or q.get("scene", [""])[0] in ("own", "qr")
@@ -236,6 +249,14 @@ class Proxy:
                 # hasMine); this one holds a cookie it got from the proxy, so it gets the flag too.
                 head = "try{localStorage.setItem('mine','1')}catch{}\n" + head
             data = data[:i] + b"<script>" + head.encode() + b"</script>" + data[i:] + b"<script>" + tail.encode() + b"</script>"
+            # The server's policy, plus the hashes of the two injected scripts and nothing else.
+            policy = r.getheader("Content-Security-Policy") or ""
+            self.policies.append(policy)
+            if policy:
+                policy = policy.replace(os.environ.get("FRONT_CSP_DROP") or "\0", "")
+                extra = "".join(f" 'sha256-{base64.b64encode(hashlib.sha256(x.encode()).digest()).decode()}'" for x in (head, tail))
+                policy = re.sub(r"script-src([^;]*)", lambda m: "script-src" + m.group(1) + extra, policy, count=1)
+                headers.append(("Content-Security-Policy", policy))
             if q.get("old") == ["1"] or q.get("scene") == ["old"]:
                 # Imitates a browser that does not know light-dark(): an unknown function makes
                 # every declaration that uses it invalid, and the @supports test false.
@@ -258,10 +279,17 @@ class Proxy:
 
 # ---------- Chromium, always under the machine-wide lock ----------
 
-def chromium_cost(proxy, url, size, limit=45):
+def chromium_cost(proxy, url, size, limit=45, downloads=None):
     """Loads one page and waits up to 45 s for the probe's report. No --virtual-time-budget:
-    it would falsify the clocks. The debugging port only keeps headless Chromium alive."""
+    it would falsify the clocks. The debugging port only keeps headless Chromium alive.
+    `downloads`: a folder where the browser saves downloads without asking (set in the throw-away
+    profile's preferences, so nothing lands in the user's own Downloads folder)."""
     tmp = tempfile.mkdtemp(prefix="marathon-front-")
+    if downloads:
+        (Path(tmp) / "Default").mkdir()
+        (Path(tmp) / "Default" / "Preferences").write_text(json.dumps({
+            "download": {"default_directory": str(downloads), "prompt_for_download": False, "directory_upgrade": True},
+            "profile": {"default_content_setting_values": {"automatic_downloads": 1}}}))
     proxy.got.clear()
     before = len(proxy.reports)
     p = subprocess.Popen(["flock", LOCK, "timeout", "--foreground", "90", "chromium", "--headless=new", "--disable-gpu",
@@ -787,7 +815,7 @@ def sync(proxy, srv):
         def on_sync(report):
             k = report["step"]
             name, _, _, check = steps[k]
-            error = check(report)
+            error = check(report) or violations(report)
             if error:
                 bad.append(name)
             asked = "; ".join(f'{a["url"]} {a.get("status")}' for a in report["asks"][:6]) or "no question"
@@ -827,7 +855,154 @@ def sync(proxy, srv):
         bad.append("the page requested /api/state")
         print("  FAIL the page requested /api/state")
     server_final(srv.binary, people, runner)
-    return bad
+    return bad + unprotected(proxy)
+
+
+def violations(report):
+    """Every content security policy violation the browser reported since the last step
+    (test/front_sync.js records the `securitypolicyviolation` events): any one is a failure."""
+    if report.get("faults"):
+        return "actions that could not run: " + "; ".join(report["faults"])
+    found = report.get("csp")
+    if found is None:
+        return "the report has no list of policy violations (is test/front_sync.js injected?)"
+    return "content security policy violations: " + "; ".join(found) if found else None
+
+
+def unprotected(proxy):
+    """A page that came without a policy cannot show that the policy lets it work."""
+    if not proxy.policies or not all(proxy.policies):
+        print("  FAIL GET / came without a Content-Security-Policy")
+        return ["GET / came without a Content-Security-Policy"]
+    return []
+
+
+# ---------- views: every view of the page under the content security policy ----------
+
+def views(proxy, srv):
+    """C: one page, 390x844, on a server of its own, walked through every view a visitor can
+    reach, with real clicks on the page's own buttons (a submit button press is a real form
+    submission, which form-action 'none' would block if the page did not handle it): the QR view,
+    a registration and its receipt download, the lookup, logging in, the account's icon actions
+    (QR, receipt, edit, cancel), cancelling from the list, an error in the form, all of it in
+    the light theme and the main views again in the night theme. Every step fails on a policy
+    violation (`violations`), and on the view it should show not being there. Returns the failures."""
+    with open(ROOT / "data" / "citizens.csv", encoding="utf-8") as f:
+        people = list(csv.DictReader(f))
+    guest, owner = people[50], people[47]
+    gname, gjmbg, gmail = f'{guest["first_name"]} {guest["last_name"]}', guest["jmbg"], "views50@example.rs"
+    status, _, _ = srv.request("POST", "/api/account/register", {
+        "username": "views_47", "password": "password 47", "jmbg": owner["jmbg"],
+        "name": f'{owner["first_name"]} {owner["last_name"]}', "email": "views47@example.rs"})
+    if status not in (200, 201):
+        return [f"opening the account for the views answered {status}"]
+    dl = Path(tempfile.mkdtemp(prefix="marathon-front-dl-"))
+
+    def shows(view, **more):
+        """The popup is open on `view` (an id of a .view, or "" for closed), and every key of `more`
+        has that value in the report (a callable: is true for it)."""
+        def check(r):
+            if r["view"] != view:
+                return f'the popup shows {r["view"]!r}, expected {view!r}'
+            for k, want in more.items():
+                got = r["v"].get(k)
+                if not (want(got) if callable(want) else got == want):
+                    return f'{k} is {got!r}'
+            return None
+        return check
+
+    def downloaded(prefix, *must):
+        def check(r):
+            files = sorted(dl.glob(prefix + "*.txt"))
+            if not files:
+                return f"no {prefix}*.txt in the download folder ({sorted(x.name for x in dl.iterdir())})"
+            text = files[-1].read_text(encoding="utf-8")
+            missing = [m for m in must if m not in text]
+            if missing:
+                return f"{files[-1].name} lacks {missing}"
+            for x in files:
+                x.unlink()
+            return None
+        return check
+
+    def requested(path_start, status=200):
+        def check(r):
+            hits = [st for _, p, st, _ in proxy.log if p.startswith(path_start)]
+            return None if status in hits else f"no {path_start} answered {status} (got {hits})"
+        return check
+
+    def both(*checks):
+        return lambda r: next((e for e in (c(r) for c in checks) if e), None)
+
+    wait = ["sleep", 400]
+    form = lambda race, shirt: [["tap", f'#pick .tok[data-i="{race}"]'], ["tapText", "#sizes", shirt]]
+    guest_fields = [["fill", "f-name", gname], ["fill", "f-jmbg", gjmbg], ["fill", "f-mail", gmail]]
+    steps = [
+        ("C1 first load with the state in the page, light theme", None, [],
+         lambda r: None if r["seen"]["rows"] else "the list is empty: did the page's script run?"),
+        ("C2 the QR view of this device's registration", None, [["tap", "#go"], wait], shows("qrv", qr=True)),
+        ("C3 NOVA PRIJAVA: a guest registers through the form (a real press of POTVRDI)", None,
+         [["tap", "#again"], *form(1, "M"), *guest_fields, ["tap", "#submit"], ["sleep", 800]],
+         shows("done", txt=lambda h: (h or "").startswith("data:text/plain"))),
+        ("C4 the receipt of the done view downloads (a data: link)", None, [["tap", "#txt"], ["sleep", 1500]],
+         downloaded("potvrda-", "Startni broj", gjmbg)),
+        ("C5 MOJE PRIJAVE: a lookup by JMBG and e-mail", None,
+         [["close"], ["tap", "#me"], ["fill", "m-jmbg", gjmbg], ["fill", "m-mail", gmail],
+          ["tap", '#my button[type="submit"]'], ["sleep", 800]], shows("my", found=lambda n: n and n >= 1)),
+        ("C6 logging in through ULAZ", None,
+         [["tap", '#my [data-a="l"]'], ["fill", "a-u", "views_47"], ["fill", "a-p", "password 47"], ["tap", "#a-go"],
+          ["sleep", 800]], shows("my", who=lambda t: t and "VIEWS_47" in t.upper())),
+        ("C7 a VIP registration through the account", None,
+         [["close"], ["tap", "#go"], ["tap", "#again"], *form(0, "M"), ["tap", "#packs > :last-child"],
+          ["tap", "#submit"], ["sleep", 800]], shows("done")),
+        ("C8 the account's QR icon", None,
+         [["close"], ["tap", "#me"], ["tap", '#m-a [data-a="q"]'], wait], shows("qrv", qr=True)),
+        ("C9 the account's receipt icon downloads the file from the server", None,
+         [["close"], ["tap", "#me"], ["tap", "#m-a a.cx[download]"], ["sleep", 1500]],
+         both(downloaded("potvrda-", "Startni broj", "VIP"), requested("/api/account/receipt/"))),
+        ("C10 the account's pencil: an edit to another race", None,
+         [["tap", '#m-a [data-a="e"]'], *form(1, "L"), ["tap", "#submit"], ["sleep", 800]],
+         shows("done", done=lambda t: t and "IZMENJENO" in t)),
+        ("C11 the account's cancel icon, pressed twice", None,
+         [["close"], ["tap", "#me"], ["tap2", '#m-a [data-a="c"]'], ["sleep", 800]],
+         both(shows("my"), requested("/api/account/reg/cancel"))),
+        ("C12 night theme: the QR view", None, [["close"], ["theme", "dark"], ["tap", "#go"], wait],
+         shows("qrv", qr=True, theme="dark")),
+        ("C13 night theme: MOJE PRIJAVE and logging out", None,
+         [["close"], ["tap", "#me"], wait, ["tap", '#m-a [data-a="o"]'], ["sleep", 800]],
+         both(shows("my", who=lambda t: not t), requested("/api/account/logout"))),
+        ("C14 night theme: POTVRDI on an empty form shows an error and shakes", None,
+         [["close"], ["tap", "#go"], ["tap", "#again"], ["tap", "#submit"], wait],
+         shows("form", err=lambda t: bool(t))),
+        ("C15 night theme: cancelling this device's registration from the list, two presses", None,
+         [["close"], ["tap2", "#people li.mine .cx"], ["sleep", 800]],
+         both(shows(""), requested("/api/mine/cancel"))),
+        ("C16 light theme again", None, [["theme", "light"], wait], shows("", theme="light")),
+    ]
+    bad = []
+
+    def on_sync(report):
+        k = report["step"]
+        name, _, _, check = steps[k]
+        error = violations(report) or check(report)
+        if error:
+            bad.append(name)
+        print(f'  {"FAIL" if error else "ok  "} {name}')
+        if error:
+            print("       " + error)
+        if k + 1 == len(steps):
+            proxy.reports.append({"done": True})
+            proxy.got.set()
+            return {"done": True}
+        return {"do": steps[k + 1][2]}
+
+    print("C: every view under the content security policy")
+    proxy.inject, proxy.on_sync = (SYNC_HEAD, SYNC_TAIL), on_sync
+    try:
+        chromium_cost(proxy, f"http://127.0.0.1:{proxy.port}/?own=1", "390x844", limit=150, downloads=dl)
+    finally:
+        shutil.rmtree(dl, ignore_errors=True)
+    return bad + unprotected(proxy)
 
 
 def server_final(binary, people, runner):
@@ -1066,7 +1241,7 @@ def main():
         with_server(binary, lambda proxy, srv: shots(proxy, Path(args[0])))
         return
     if mode == "sync":
-        bad = with_server(binary, sync)
+        bad = with_server(binary, sync) + with_server(binary, views)
         print("sync: " + ("ok" if not bad else f"{len(bad)} step(s) differ"))
         sys.exit(1 if bad else 0)
     json_file = option(args, "--json", None)

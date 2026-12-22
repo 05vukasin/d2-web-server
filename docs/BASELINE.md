@@ -32,6 +32,7 @@ The rest of the resident memory is file-backed: the executable and the C library
 | `GET /` after #69, plain (no `Accept-Encoding: gzip`) | 35,456 B | 182 B | the page has grown since #68; the same body as before #69, only the headers changed (`Vary`, weak 8-digit `ETag`, `Cache-Control: max-age=0, s-maxage=1`): 35,638 B in total, was 35,608 B |
 | `GET /` after #69, gzip (`Accept-Encoding: gzip`) | 13,486 B | 206 B | compressed once by `build.rs` with `gzip -9 -n` (gzip 1.15): 13,692 B in total, fits the 14,480 B a new TCP connection may send in its first round trip |
 | `GET /` after #69, unchanged (`304`) | 0 B | 129 B | repeats `Vary`, `ETag` and `Cache-Control` (RFC 9110 section 15.4.5); was 74 B |
+| `GET /` after #64, both 200s | | +210 B | the `Content-Security-Policy` (docs/CSP.md): 407 B of headers on the gzip page (was 197), 384 B on the plain one (was 174); the 304 stays 113 B |
 | `GET /qr.js` | 20,387 B | | fetched only when a QR code is first opened; gzip 7,365 B, brotli 6,434 B |
 | `GET /api/state`, all 90 places taken | 2,646 B | 158 B | gzip -9 of the body gives 910 B |
 | `GET /api/state` unchanged (`304`) | 0 B | 74 B | the whole message is 74 bytes |
