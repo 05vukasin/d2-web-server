@@ -62,7 +62,7 @@ use crate::prepared::Reader;
 use crate::request::{self, Parsed};
 use crate::store::App;
 use crate::limit::{self, Class};
-use crate::{client, errors, http, router, sys};
+use crate::{client, date, errors, http, router, sys};
 
 /// The whole request must arrive within this many seconds of accept; partial data does not
 /// extend it. While an answer is being written, each write the client accepts gives this much
@@ -82,6 +82,10 @@ const TOKEN_SIGNAL: u64 = u64::MAX - 2;
 /// finish. Short on purpose: a restart keeps the site away for at least this long when a client
 /// holds a request open, and systemd's own patience (`TimeoutStopSec=10`) is far above it.
 pub const GRACE_SECS: u64 = 2;
+/// The longest loop 0 sleeps while it waits for the final moment (`App::close_if_due`): an hour,
+/// so the wait always fits the i32 of `epoll_wait`, and an idle server wakes once an hour
+/// until the last race has closed, then never again for it.
+const FINAL_WAIT_SECS: i64 = 3600;
 /// The output buffer keeps its memory between requests up to this much, and starts with the
 /// smaller amount: one larger answer (a long list) gives its memory back afterwards instead of
 /// pinning it for good, and every answer except the longest lists fits in the start.
@@ -320,28 +324,41 @@ impl Loop {
         while let Some(conn) = self.conns.pop_expired(self.now) {
             drop(conn);
         }
+        // The state becomes final when the clock passes the moment the last race closes, with no
+        // request needed (docs/STATE-PROTOCOL.md, "The final state"). Loop 0 alone watches for it
+        // (its timer, `timeout_ms`), and `close_if_due` republishes once even if it were called
+        // from more threads. Once final, this is one atomic read and no clock reading.
+        if self.index == 0 && !self.app.is_final() {
+            self.app.close_if_due(date::now());
+        }
         self.release_places();
         self.report();
         Ok(())
     }
 
-    /// How long `epoll_wait` may sleep: until the earliest deadline or the end of the grace
-    /// period, whichever comes first, or for ever (-1) when there is neither, so an idle server
-    /// does not wake up at all. (A connection in Handling has no deadline, so during a shutdown
-    /// only the end of the grace period bounds the wait.)
+    /// How long `epoll_wait` may sleep: until the earliest deadline, the end of the grace period
+    /// or (loop 0 only, until the state is final) the final moment, whichever comes first, or for
+    /// ever (-1) when there is none, so an idle server does not wake up at all. (A connection in
+    /// Handling has no deadline, so during a shutdown only the end of the grace period bounds the
+    /// wait.)
     fn timeout_ms(&self) -> i32 {
         let deadline = self.conns.next_deadline().map(|seconds| Duration::from_secs(seconds as u64));
         // The end of the grace period matters only while there is a connection to cut off. Loop
         // 0, waiting for the other loops after its own part is over, then sleeps until woken.
         let stop_at = if self.conns.len() > 0 { self.stop_at } else { None };
-        let due = match (deadline, stop_at) {
-            (Some(deadline), Some(stop_at)) => deadline.min(stop_at),
-            (Some(deadline), None) => deadline,
-            (None, Some(stop_at)) => stop_at,
-            (None, None) => return -1,
+        // The final moment, in whole seconds of the server's clock (`date::now`), at most
+        // FINAL_WAIT_SECS ahead. The clock counts whole seconds, so the loop wakes up to a second
+        // after the moment; until then the rules have already closed and the pages keep asking,
+        // which is the safe side.
+        let final_due = if self.index == 0 && !self.app.is_final() {
+            let secs = (self.app.final_at() - date::now()).clamp(0, FINAL_WAIT_SECS);
+            Some(self.start.elapsed() + Duration::from_secs(secs as u64))
+        } else {
+            None
         };
+        let Some(due) = [deadline, stop_at, final_due].into_iter().flatten().min() else { return -1 };
         let left = due.saturating_sub(self.start.elapsed());
-        // At most DEADLINE_SECS + 1 seconds, so it fits an i32. The extra millisecond makes up for
+        // At most FINAL_WAIT_SECS seconds, so it fits an i32. The extra millisecond makes up for
         // `as_millis` rounding down: waking a moment early would only mean sleeping again.
         left.as_millis() as i32 + 1
     }

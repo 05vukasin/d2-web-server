@@ -48,9 +48,10 @@ The position of a race in the config line is its race code: 0 = 21 km, 1 = 10 km
 | Value | Name | Meaning |
 |---|---|---|
 | 1 | RESET | forget your copy: a config line follows and the records are the whole list |
-| 2 | FINAL | the state will not change any more; stop asking (used from #42) |
+| 2 | FINAL | the state will not change any more; stop asking. Set on every answer from the moment the last race closes ("The final state" below) |
 
-`GET /s` always sends RESET, so its header is `11<version>`.
+`GET /s` always sends RESET, so its header is `11<version>`, and `13<version>` once the state is
+final.
 
 ### Codes
 
@@ -77,7 +78,8 @@ edit to another number moves the registration to the end (`State::apply_edit`). 
 decoder builds from changes is always the order of the server's list, with no record type for
 edits. An edit of the shirt only keeps the number and changes nothing public: no record.
 
-"Nothing new" has no body at all (a 204, below).
+"Nothing new" has no body at all (a 204, below), until the state is final: then it is the header
+`12<version>` alone.
 
 ## Rules that keep the format safe and extensible
 
@@ -159,7 +161,7 @@ current version.
 
 | Request | Answer |
 |---|---|
-| N = V | `204`, no body: nothing new |
+| N = V | `204`, no body: nothing new. Once final: `200`, body `12<V>` (FINAL, keep your copy) |
 | N < V, at most 32 changes back, and the changes shorter than the full state | `200`, body: header `10<V>` (no flags: keep your copy) and the records of changes N+1 to V in order |
 | anything else: N > V, N more than 32 back, changes not shorter, a value above `u32::MAX`, leading zeros | the same bytes as `GET /s`: the full state (RESET) |
 | `/s/`, `/s/abc`, `/s/-1`, eleven or more digits, anything after the digits | `404`, like any unknown path |
@@ -229,6 +231,98 @@ full state with the longest records (90 places, names of 22 bytes, the last 32 c
 registrations) the 33 prepared answers are 17,205 B of response bytes, their targets and slots in
 the sorted list of the set 5,445 B, and the 32 recent records 1,632 B: 24,282 B in all. They are
 rebuilt with every change, a few hundred times in the life of the site.
+
+## The final state
+
+Registration for each race closes 48 hours before its start. From the moment the last race has
+closed nothing public on the site can change any more, so the server says so once, every cache
+may keep the answers for a day, and the pages stop asking for good.
+
+### When the state is final
+
+Every rule of `src/store.rs` that changes the public list asks the same question of the race,
+`Race::is_open(now)`, which is `now < Race::closes()`, `start - 48 h`:
+
+| Rule | Refused with | Asks `is_open` of |
+|---|---|---|
+| registering (`register`, `register_for_account`) | `closed` | the race |
+| cancelling with the code (`cancel`) or through the account (`cancel_for_account`) | `cancel_closed` | the registration's race |
+| editing (`edit`) | `edit_closed`; `closed` for the target race | the registration's race, and the target race when it changes |
+
+So all three close for a race at one moment, and a race that has closed never changes again: no
+registration, no cancellation, no edit into it or out of it. The state is final at
+`model::final_at()`, the latest `Race::closes()`: the marathon's, **2027-04-16 08:00 in Belgrade,
+06:00 UTC, Unix 1807855200**. One second before it the marathon still takes all three
+(`final_at_is_when_the_last_rule_closes` in `src/store.rs`); at it no race takes any.
+
+"All places taken" is not final: a cancellation frees a place until 48 hours before the start.
+The page only slows down then (`CAP`, "When the page asks").
+
+A new account (and logging in) changes nothing public and stays possible; it still makes a
+version, and every answer of that version is final too.
+
+### Who notices the moment
+
+The state becomes final because the clock passes a line, not because a request arrives. Loop 0
+of the event loop sleeps at most until that moment (docs/EVENT_LOOP.md, "Deadlines") and then
+calls `App::close_if_due(now)`, which takes the state write lock, reads the flag `finished` again,
+and republishes the prepared set of the same version with FINAL: once, whatever the number of
+loops. `answer_prepared` reads no clock and calls nothing in the store; it serves whatever set is
+published.
+
+Two traps are closed under the same lock:
+
+- **A change checked before the moment and written after it.** The rules read the clock before
+  they take the lock. `commit` therefore refuses every public change (with the code of its own
+  rule) when the clock has reached `final_at` or the final set is already out, so nothing can
+  change after a FINAL was sent.
+- **A clock that steps back.** Once `finished` is set it is never cleared: a later change (a new
+  account) is published final again, and public changes stay refused.
+
+The loop's clock counts whole seconds, so the FINAL goes out up to a second after the moment. In
+that second the rules are already closed and the pages still ask: the safe side.
+
+### What the answers are
+
+| Answer | before the moment | once final |
+|---|---|---|
+| `GET /s` | `11<V>` ..., `max-age=5` | `13<V>` ..., `max-age=86400` (the head 4 B longer) |
+| `GET /s/<V>` (nothing new) | `204`, no body, `max-age=5`: 60 B | `200`, body `12<V>\n`, `max-age=86400`: 87 B at a two-digit version (head 82, body 5) |
+| `GET /s/<N>`, N < V | `10<V>` and the changes, `max-age=5` | `12<V>` and the changes, `max-age=86400` |
+| `GET /s/<N>`, anything else | the full state of `GET /s` | the same, final |
+| `GET /` | the page with `11<V>` inside, `max-age=0, s-maxage=1` | the page with `13<V>` inside, `max-age=86400`; its `304` is 105 B instead of 113 B |
+
+`/s/<V>` is no longer a 204 because a page must learn FINAL from the server, not from its own
+clock: a phone with a wrong clock can then neither stop too early nor ask for ever. The page side
+already exists (`fin` in `static/js/state.js`): FINAL in any answer (or in the page itself) ends all
+asking. A day of caching is safe for every one of these answers because none of them can become
+wrong; an answer cached from before the moment is at most 5 s old and its next question brings
+the FINAL.
+
+### What it costs once everything is closed
+
+| | before the moment | once final |
+|---|---|---|
+| an open tab, per hour | 12 questions (15 in its first hour), 517 B each on the wire | one question, the one answered FINAL, then **0** |
+| a new visitor | `GET /` from the origin, or from a cache for at most 1 s | `GET /` from any cache for a day, then **0** questions: the page holds FINAL |
+| a returning visitor (browser copy) | revalidation every visit: 304 (113 B) or the new page | no request at all for a day, then one 304 of 105 B |
+
+### The checks
+
+- `prepare_marks_the_final_state` (`src/store.rs`): the flags, bodies, cache lifetimes and the
+  87 B of "nothing new" once final; `final_at_is_when_the_last_rule_closes`: the boundary of the
+  rules; `the_final_moment_is_published_once`: `close_if_due` one minute and one second before
+  (nothing), at the moment (published, same version), after (nothing more), then every public
+  change refused with its own code and a new account accepted.
+- `test/e2e.py`, "one minute before the final moment", "the final moment" and "one minute after":
+  a server started with `FAKE_NOW=2027-04-16T07:59` takes a registration, an edit and a
+  cancellation and answers without FINAL; it runs while the other sections do and turns final by
+  itself when its clock passes 08:00 (FAKE_NOW has whole minutes, so this takes up to 60 s of
+  real time, hidden behind the other sections); then every answer above is checked on it and on a
+  server started at 08:01, and every change is refused.
+- `./scripts/dev.sh front sync`, part C: a page loaded from that 07:59 server; when the server's
+  own clock has passed the moment the page's next question is answered `12<V>` by the server, and
+  after it there is not one question or timer in an hour of touches, returns and events.
 
 ## Why lines and not binary
 

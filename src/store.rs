@@ -5,12 +5,13 @@ use std::collections::VecDeque;
 use std::fs;
 use std::io;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, RwLock};
 
 use crate::accounts::{self, Account};
 use crate::citizens::Citizens;
 use crate::journal::{self, Event, Header, Journal, Opened, Verdict};
-use crate::model::{Race, Registration, Shirt, VIP_PLACES};
+use crate::model::{self, Race, Registration, Shirt, VIP_PLACES};
 use crate::prepared::{Entry, Published, Set, Wire};
 use crate::sessions::Sessions;
 use crate::{assets, crypto, date, jmbg, limit, wire};
@@ -61,6 +62,13 @@ pub struct App {
     /// core busy. It is never held together with the state lock, so registrations and the
     /// public state never wait for a hash.
     hash_gate: Mutex<()>,
+    /// `model::final_at`, the moment the last race closes: from then on nothing public can
+    /// change (docs/STATE-PROTOCOL.md, "The final state").
+    final_at: i64,
+    /// Set once the published set is the final one (`Set::is_final`), by `close_if_due` or by
+    /// `commit`, always under the state write lock, and never cleared. While it is set `commit`
+    /// refuses every public change, so no answer can contradict a FINAL already sent.
+    finished: AtomicBool,
 }
 
 pub struct NewRegistration<'a> {
@@ -120,7 +128,10 @@ impl App {
             state.accounts.len()
         );
 
-        let published = Published::new(prepare(&state, journal.seq()));
+        let final_at = model::final_at();
+        let set = prepare(&state, journal.seq(), date::now() >= final_at);
+        let finished = AtomicBool::new(set.is_final);
+        let published = Published::new(set);
         Ok(App {
             citizens,
             state: RwLock::new(state),
@@ -128,7 +139,44 @@ impl App {
             journal: Mutex::new(journal),
             sessions: Sessions::new(),
             hash_gate: Mutex::new(()),
+            final_at,
+            finished,
         })
+    }
+
+    /// True once the final state is published. One atomic read.
+    pub fn is_final(&self) -> bool {
+        self.finished.load(Ordering::SeqCst)
+    }
+
+    /// `model::final_at`, for the timer of the event loop that watches for it.
+    pub fn final_at(&self) -> i64 {
+        self.final_at
+    }
+
+    /// The state becomes final because the clock passes `final_at`, not because a request
+    /// arrives, so loop 0 calls this from its timer (`Loop::turn`, src/event_loop.rs). The first
+    /// call at or after `final_at` republishes the prepared set of the same version, now with the
+    /// FINAL flag and a day of caching; every other call returns at once. Returns whether it
+    /// published.
+    ///
+    /// Exactly once, however many threads call it: the flag is read again under the state write
+    /// lock, the lock every change holds, so a change and this republishing never overlap, and a
+    /// change that waited for the lock finds the flag set and is refused (`commit`).
+    pub fn close_if_due(&self, now: i64) -> bool {
+        if self.is_final() || now < self.final_at {
+            return false;
+        }
+        // A poisoned lock stops the server anyway (`helpers::stop_if_poisoned`); the loop must
+        // not panic here.
+        let Ok(state) = self.state.write() else { return false };
+        if self.is_final() {
+            return false;
+        }
+        let version = self.journal.lock().unwrap().seq(); // `append` and `rewrite` never panic: never poisoned
+        self.published.publish(prepare(&state, version, true));
+        self.finished.store(true, Ordering::SeqCst);
+        true
     }
 
     /// True when a thread panicked while holding one of our locks. The data behind a poisoned
@@ -165,13 +213,34 @@ impl App {
     /// Returns the version this change made: the journal's sequence number, the number the
     /// line format carries (`docs/STATE-PROTOCOL.md`). The answer to the visitor's own action
     /// reports it as `"v"`, so that the page can apply the change to its copy itself.
+    ///
+    /// From `final_at` on (and once the final state is published, `finished`, whatever the clock
+    /// says later), a change of the public state is refused here, under the lock, with the code
+    /// its own rule gives after the close. The rules read the clock before they take the lock,
+    /// so without this a registration checked a moment before `final_at` could land a moment
+    /// after the FINAL went out, and the pages that stopped asking would never see it. A new
+    /// account changes nothing public and is still accepted.
     fn commit(&self, state: &mut State, event: &Event) -> Result<u64, Rejection> {
+        let is_final = self.is_final() || date::now() >= self.final_at;
+        if is_final {
+            match event {
+                Event::Registered(_) => return Err(Rejection(409, "closed")),
+                Event::Cancelled { .. } => return Err(Rejection(409, "cancel_closed")),
+                Event::Edited { .. } => return Err(Rejection(409, "edit_closed")),
+                Event::AccountCreated(_) => {}
+            }
+        }
         if !limit::allow_change() {
             return Err(Rejection(429, "rate_limited"));
         }
         let version = self.log(event).map_err(|_| Rejection(500, "storage"))?;
         state.apply(event);
-        self.published.publish(prepare(state, version));
+        // Final stays final: a clock that steps back after the FINAL went out does not undo it.
+        let set = prepare(state, version, is_final);
+        if set.is_final {
+            self.finished.store(true, Ordering::SeqCst);
+        }
+        self.published.publish(set);
         self.compact_if_needed(state);
         Ok(version)
     }
@@ -719,12 +788,12 @@ impl State {
         (json, etag)
     }
 
-    /// The public state in the line format: header (RESET, `version`), config, then one line per
-    /// registration in the order of the list, as in `public_json`. No JMBG, no e-mail: only the
-    /// start number, a code for race and VIP, and the name.
-    fn public_lines(&self, version: u64) -> Vec<u8> {
+    /// The public state in the line format: header (RESET, FINAL when `is_final`, `version`),
+    /// config, then one line per registration in the order of the list, as in `public_json`. No
+    /// JMBG, no e-mail: only the start number, a code for race and VIP, and the name.
+    fn public_lines(&self, version: u64, is_final: bool) -> Vec<u8> {
         let mut out = Vec::new();
-        wire::header(&mut out, wire::RESET, version);
+        wire::header(&mut out, wire::RESET | if is_final { wire::FINAL } else { 0 }, version);
         wire::config(&mut out, date::shift());
         for r in &self.regs {
             wire::put(&mut out, r.num, wire::code(r.race, r.vip), &r.full_name());
@@ -829,13 +898,21 @@ pub fn salvage(dir: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// Every prepared response that belongs to this state. Called once at start and after every
-/// change that reached the journal. `version` is the journal's sequence number after that change
+/// Every prepared response that belongs to this state. Called once at start, after every
+/// change that reached the journal and once at the moment the state becomes final
+/// (`App::close_if_due`). `version` is the journal's sequence number after that change
 /// (`Journal::seq`), the one version number of the state; the set carries it. Another topic that
 /// wants a response built once per state adds its one line here.
-fn prepare(state: &State, version: u64) -> Set {
+///
+/// `is_final`: the clock has passed `model::final_at` (every race closed for registering,
+/// editing and cancelling; the caller compares). Then every `/s` answer carries the FINAL flag
+/// and `/s`, `/s/<N>` and the page may be cached for a day (docs/STATE-PROTOCOL.md, "The final
+/// state").
+fn prepare(state: &State, version: u64, is_final: bool) -> Set {
     let mut set = Set::new();
     set.version = version;
+    set.is_final = is_final;
+    let flags = if is_final { wire::FINAL } else { 0 };
 
     let (json, etag) = state.public_json();
     let ok = Wire::build(
@@ -849,20 +926,29 @@ fn prepare(state: &State, version: u64) -> Set {
     // `GET /s`: the same public state in the line format (docs/STATE-PROTOCOL.md), always as a
     // full state (RESET). No Content-Type: the page reads it as text, and the body starts with
     // `1`, so no browser sniffs it as HTML. No ETag: the version is in the URL of the questions.
-    let cache = [("Cache-Control", wire::CACHE_CONTROL)];
-    let full = state.public_lines(version);
+    let cache = [("Cache-Control", if is_final { wire::CACHE_FINAL } else { wire::CACHE_CONTROL })];
+    let full = state.public_lines(version, is_final);
     set.add("/s", Entry::new(Wire::build(200, &cache, &full)));
     // `GET /`: the page with this same full state inside it (#71, docs/PAGE.md), so a first
     // visit needs no second request.
-    assets::add_prepared(&mut set, &full);
+    assets::add_prepared(&mut set, &full, is_final);
 
     // `GET /s/<N>`, "what changed since version N?". One prepared answer per N that has a short
     // one: N = version is "nothing new", a 204 with no body; N = version - d is the changes of
     // the last d records, as long as they are shorter than the full state. Every other N (older,
     // from the future, with leading zeros) is not here and gets the full state
     // (`router::state_since`).
-    set.add(&format!("/s/{}", version), Entry::new(Wire::build(204, &cache, b"")));
-    for (i, body) in wire::changes(version, &state.recent, full.len()).iter().enumerate() {
+    //
+    // Once final, "nothing new" is no longer empty: it is the header with FINAL alone (`12<V>`,
+    // a 200 of a few bytes), so that a page learns FINAL from the server's clock, not its own.
+    if is_final {
+        let mut header = Vec::new();
+        wire::header(&mut header, wire::FINAL, version);
+        set.add(&format!("/s/{}", version), Entry::new(Wire::build(200, &cache, &header)));
+    } else {
+        set.add(&format!("/s/{}", version), Entry::new(Wire::build(204, &cache, b"")));
+    }
+    for (i, body) in wire::changes(version, flags, &state.recent, full.len()).iter().enumerate() {
         // `changes` gives at most one body per record in `recent`, and every record has its own
         // version from 1 up to `version`, so this never goes below 0; `checked_sub` makes sure.
         let Some(since) = version.checked_sub(1 + i as u64) else { break };
@@ -914,10 +1000,17 @@ mod tests {
     /// copy of every file this process has open, the lock on a folder we have just closed among
     /// them, so for an instant that folder still looks taken and `App::open` refuses. The server
     /// itself never starts a process, so only tests have to wait this out.
+    ///
+    /// The tests change the state through `commit` whatever today's date is, so the app they get
+    /// never becomes final (`final_at` far in the future); the final state has its own test.
     fn open(path: &str) -> App {
         for _ in 0..400 {
             match App::open(path) {
-                Ok(app) => return app,
+                Ok(mut app) => {
+                    app.final_at = i64::MAX;
+                    app.finished = AtomicBool::new(false);
+                    return app;
+                }
                 Err(e) if e.to_string().contains("already using") => {
                     std::thread::sleep(std::time::Duration::from_millis(5))
                 }
@@ -1009,7 +1102,7 @@ mod tests {
             if let Some(num) = num {
                 state.apply(&Event::Registered(reg(num, Race::Half)));
             }
-            let set = prepare(&state, version);
+            let set = prepare(&state, version, false);
             let (_, full) = answer(&set, "/s").unwrap();
             let (status, page) = answer(&set, "/").unwrap();
             let slot = b"<script id=\"s0\" type=\"text/plain\">";
@@ -1037,7 +1130,7 @@ mod tests {
         for event in &events {
             state.apply(event);
             version += 1;
-            let set = prepare(&state, version);
+            let set = prepare(&state, version, false);
             let (_, full) = answer(&set, "/s").unwrap();
             assert_eq!(answer(&set, &format!("/s/{}", version)), Some((204, Vec::new())));
             assert_eq!(answer(&set, &format!("/s/{}", version + 1)), None);
@@ -1057,7 +1150,7 @@ mod tests {
             assert!(answered <= LOG, "{} answers", answered);
         }
         // The last change is the edit: a remove and a put, and the entry is at the end of the list.
-        let set = prepare(&state, version);
+        let set = prepare(&state, version, false);
         let expected = format!("10{}\n-131\n2011 \n", version);
         assert_eq!(answer(&set, &format!("/s/{}", version - 1)), Some((200, expected.into_bytes())));
         assert_eq!(state.regs.last().map(|r| r.num), Some(201));
@@ -1077,7 +1170,7 @@ mod tests {
                 version += 1;
             }
         }
-        let set = prepare(&state, version);
+        let set = prepare(&state, version, false);
         // Each published target costs its response bytes, the target, one slot of the sorted list
         // and the two counters in front of the bytes of an `Arc`.
         let slot = std::mem::size_of::<(Vec<u8>, Entry)>() + 2 * std::mem::size_of::<usize>();
@@ -1101,6 +1194,106 @@ mod tests {
         );
         assert!(answer(&set, &format!("/s/{}", version - LOG as u64)).is_some(), "all 32 lists are published");
         assert!(responses + entries + recent < 24 * 1024);
+    }
+
+    /// The head of the prepared answer to `target`, up to the empty line.
+    fn head(set: &Set, target: &str) -> String {
+        let wire = set.find(target.as_bytes()).unwrap().pick(None, None);
+        String::from_utf8_lossy(&wire.bytes()[..wire.head_len()]).into_owned()
+    }
+
+    /// Before the final moment `/s` is a RESET for 5 s and "nothing new" the empty 204; from it on
+    /// every `/s` answer carries FINAL and a day of caching, `/s/<V>` is the 5-byte header alone,
+    /// and the page is cached for a day too.
+    #[test]
+    fn prepare_marks_the_final_state() {
+        let mut state = empty_state();
+        for event in [Event::Registered(reg(101, Race::Half)), Event::Registered(reg(301, Race::Full))] {
+            state.apply(&event);
+        }
+        let open = prepare(&state, 90, false);
+        assert!(!open.is_final);
+        assert!(answer(&open, "/s").unwrap().1.starts_with(b"1190\n"));
+        assert_eq!(answer(&open, "/s/90"), Some((204, Vec::new())));
+        assert_eq!(answer(&open, "/s/89"), Some((200, b"1090\n3012 \n".to_vec())));
+        for target in ["/s", "/s/90", "/s/89"] {
+            assert!(head(&open, target).contains("\r\nCache-Control:max-age=5\r\n"), "{}", target);
+        }
+        assert!(head(&open, "/").contains("\r\nCache-Control:max-age=0, s-maxage=1\r\n"));
+
+        let fin = prepare(&state, 90, true);
+        assert!(fin.is_final);
+        let (status, full) = answer(&fin, "/s").unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(&full[..5], b"1390\n", "RESET and FINAL");
+        assert_eq!(&full[5..], &answer(&open, "/s").unwrap().1[5..], "the same state");
+        assert_eq!(answer(&fin, "/s/90"), Some((200, b"1290\n".to_vec())));
+        assert_eq!(answer(&fin, "/s/89"), Some((200, b"1290\n3012 \n".to_vec())));
+        for target in ["/s", "/s/90", "/s/89", "/"] {
+            assert!(head(&fin, target).contains("\r\nCache-Control:max-age=86400\r\n"), "{}", target);
+        }
+        // The page carries the final state, so a page loaded from then on never asks at all.
+        let (_, page) = answer(&fin, "/").unwrap();
+        assert!(page.windows(full.len()).any(|w| w == &full[..]));
+        // The bytes of "nothing new" once final: 87 B, the head 82 and the body 5.
+        let nothing = fin.find(b"/s/90").unwrap().pick(None, None);
+        assert_eq!((nothing.head_len(), nothing.bytes().len()), (82, 87));
+    }
+
+    /// `final_at` is exactly when every rule that changes a registration has closed: one second
+    /// before it the marathon still takes registrations, edits and cancellations (they all ask
+    /// `is_open`), at it no race does.
+    #[test]
+    fn final_at_is_when_the_last_rule_closes() {
+        let at = model::final_at();
+        assert_eq!(at, Race::Full.closes());
+        assert!(Race::ALL.iter().all(|r| !r.is_open(at)));
+        assert!(Race::ALL.iter().any(|r| r.is_open(at - 1)));
+        assert!(Race::Full.is_open(at - 60) && !Race::Half.is_open(at - 60) && !Race::Ten.is_open(at - 60));
+    }
+
+    /// The timer's republishing (`close_if_due`), on a running app whose final moment is put an
+    /// hour from now: before the moment nothing happens, at it the same version is published once
+    /// more with FINAL, any later call does nothing, and from then on every public change is
+    /// refused with its own code while a new account is still accepted and the state stays final.
+    #[test]
+    fn the_final_moment_is_published_once() {
+        let dir = std::env::temp_dir().join(format!("d2-store-{}-final", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        crypto::init().unwrap(); // a new journal's id is random; every Linux has /dev/urandom
+        let mut app = open(dir.to_str().unwrap()); // temp_dir is valid UTF-8 here
+        let at = date::now() + 3600;
+        app.final_at = at;
+        let current = |app: &App| {
+            let mut reader = crate::prepared::Reader::new(&app.published);
+            let set = reader.current(&app.published);
+            (set.version, set.is_final, answer(set, "/s").unwrap().1[..2].to_vec())
+        };
+        {
+            let mut state = app.state.write().unwrap();
+            app.commit(&mut state, &Event::Registered(reg(301, Race::Full))).unwrap();
+        }
+        assert_eq!(current(&app), (1, false, b"11".to_vec()));
+        assert!(!app.close_if_due(at - 60) && !app.close_if_due(at - 1));
+        assert_eq!(current(&app), (1, false, b"11".to_vec()), "one minute and one second before: not final");
+        assert!(app.close_if_due(at), "the first call at the moment publishes");
+        assert_eq!(current(&app), (1, true, b"13".to_vec()), "the same version, now final");
+        assert!(!app.close_if_due(at) && !app.close_if_due(at + 60), "and only the first");
+
+        let mut state = app.state.write().unwrap();
+        for (event, code) in [
+            (Event::Registered(reg(302, Race::Full)), "closed"),
+            (Event::Cancelled { num: 301, at: 0 }, "cancel_closed"),
+            (Event::Edited { old: 301, new: 301, race: Race::Full, shirt: Shirt::XL }, "edit_closed"),
+        ] {
+            assert_eq!(app.commit(&mut state, &event).err().map(|r| (r.0, r.1)), Some((409, code)));
+        }
+        assert_eq!(app.commit(&mut state, &Event::AccountCreated(account(1, "ana_90", "correct horse 1"))).ok(), Some(2));
+        drop(state);
+        // The clock of this test is an hour before `at`: a final state stays final all the same.
+        assert_eq!(current(&app), (2, true, b"13".to_vec()));
+        drop(app);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

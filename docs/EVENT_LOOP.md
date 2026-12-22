@@ -81,6 +81,15 @@ keeps the list sorted. The timer only ever looks at its front: `epoll_wait` slee
 front's deadline, and after waking the loop closes every connection at the front whose deadline has
 passed. With no connection at all it sleeps without a timeout, so an idle server does not wake up.
 
+One more moment is due without any request: the moment the last race closes and the public state
+becomes final (docs/STATE-PROTOCOL.md, "The final state"). Loop 0 alone, and only until then, also
+sleeps at most until that moment (in whole seconds of `date::now`, at most `FINAL_WAIT_SECS` ahead,
+so an idle server wakes once an hour before it) and calls `App::close_if_due` after every wake-up.
+The first call at or after the moment republishes the prepared set once with the FINAL flag; with
+several loops the other loops never look, and the flag inside `App`, read again under the state
+lock, would keep a second caller from publishing twice. Once final, loop 0 checks one atomic flag
+per wake-up and sleeps without a timeout again.
+
 ## A full table, and no descriptors left
 
 At most `MAX_CONNS` connections (default 16,384). At start the soft descriptor limit is raised to
@@ -538,6 +547,7 @@ panic on purpose, so it has no test of its own.
 | `TOKEN_WAKER` | `u64::MAX - 1`: the mailbox's eventfd | `src/event_loop.rs` |
 | `TOKEN_SIGNAL` | `u64::MAX - 2`: the signalfd | `src/event_loop.rs` |
 | `GRACE_SECS` | 2: how long requests in flight may finish after a signal | `src/event_loop.rs` |
+| `FINAL_WAIT_SECS` | 3,600: the longest loop 0 sleeps while it waits for the final moment | `src/event_loop.rs` |
 | `LOOPS` | event loops; default `available_parallelism()`, one per core ("The default number of loops") (environment variable) | `src/main.rs` |
 | `MAX_LOOPS` | 256: the most `LOOPS` may ask for | `src/main.rs` |
 | `LOOP_STACK` | 256 KB: the stack of `loop-1`, `loop-2`, ... (loop 0 is the main thread) | `src/main.rs` |

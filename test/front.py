@@ -87,9 +87,10 @@ class Server:
         self.port = free_port()
         self.proc = None
 
-    def start(self):
+    def start(self, extra_env=None):
         # LIMITS=off: the browser and the probes are all 127.0.0.1 (src/limit.rs, docs/HTTP.md).
-        env = {"ADDR": f"127.0.0.1:{self.port}", "DATA": str(self.data), "PATH": "/usr/bin:/bin", "LIMITS": "off"}
+        env = {"ADDR": f"127.0.0.1:{self.port}", "DATA": str(self.data), "PATH": "/usr/bin:/bin", "LIMITS": "off",
+               **(extra_env or {})}
         self.proc = subprocess.Popen([str(self.binary)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for _ in range(100):
             try:
@@ -419,7 +420,7 @@ def page_constants(srv):
 
 
 def sync(proxy, srv):
-    """Two pages, one after the other, both 390x844.
+    """Three pages, one after the other, all 390x844.
 
     A: the copy of the state. The page is loaded with its state slot emptied by the proxy, so it
     must fall back to GET /s (#71). It (owning registration 46 through its cookie) stays open while
@@ -432,7 +433,10 @@ def sync(proxy, srv):
     B: loaded with the state in the page, as the server sends it: GET / must be the only request
     of the first load. Then when the page asks (docs/STATE-PROTOCOL.md, "When the page asks"), on the simulated clock
     of test/front_sync.js: every transition of the schedule, checked from the timers the page
-    plans and the questions it asks. Returns the failures."""
+    plans and the questions it asks. Its last step fakes FINAL in the proxy.
+
+    C: FINAL from the server's own clock, on a second server (`server_final`). Returns the
+    failures of all three."""
     with open(ROOT / "data" / "citizens.csv", encoding="utf-8") as f:
         people = list(csv.DictReader(f))
     names = ["Polumaraton", "Trka na 10 km", "Maraton"]
@@ -775,7 +779,10 @@ def sync(proxy, srv):
 
     bad = []
 
-    def runner(steps):
+    def runner(steps, via=None):
+        """`via`: the proxy the page talks to, when it is not the one of parts A and B (part C)."""
+        target = via or proxy
+
         def on_sync(report):
             k = report["step"]
             name, _, _, check = steps[k]
@@ -791,8 +798,8 @@ def sync(proxy, srv):
             if error:
                 print("       " + error)
             if k + 1 == len(steps):
-                proxy.reports.append({"done": True})
-                proxy.got.set()
+                target.reports.append({"done": True})
+                target.got.set()
                 return {"done": True}
             _, change, actions, _ = steps[k + 1]
             if change:
@@ -818,7 +825,70 @@ def sync(proxy, srv):
     if any(p.startswith("/api/state") for _, p, _, _ in proxy.log):
         bad.append("the page requested /api/state")
         print("  FAIL the page requested /api/state")
+    server_final(srv.binary, people, runner)
     return bad
+
+
+def server_final(binary, people, runner):
+    """C: FINAL from the server itself, not from the proxy. A server of its own whose clock
+    starts one minute before the last race closes (FAKE_NOW 2027-04-16T07:59, docs/STATE-PROTOCOL.md
+    "The final state"); the page is loaded while the state is not final, on the simulated clock,
+    so it asks nothing by itself. When the server's own clock has passed the moment (up to 60 s
+    of real time: FAKE_NOW has whole minutes), the page's next question is answered FINAL by the
+    server (`12<V>`), and after that not one question or timer in an hour of touches, returns and
+    events. A failed step is recorded by `runner` with the failures of parts A and B."""
+    print("C: FINAL from the server's clock (FAKE_NOW one minute before the last race closes)")
+    data = Path(tempfile.mkdtemp(prefix="marathon-front-final-"))
+    shutil.copy(ROOT / "data" / "citizens.csv", data / "citizens.csv")
+    srv = Server(binary, data)
+    srv.start({"FAKE_NOW": "2027-04-16T07:59"})
+    started = time.time()
+    proxy = None
+    try:
+        for i in range(3):
+            c = people[i]
+            status, _, body = srv.request("POST", "/api/register", {
+                "name": f'{c["first_name"]} {c["last_name"]}', "jmbg": c["jmbg"],
+                "email": f'runner{c["jmbg"][-5:]}@example.rs', "race": "42", "shirt": "M"})
+            assert status == 201, (i, status, body)
+        proxy = Proxy(srv.port, "")
+
+        def body_of(path):
+            return srv.request("GET", path)[2]
+
+        def before(r):
+            if r["asks"]:
+                return f'{len(r["asks"])} questions at load, expected none (the state is in the page)'
+            if not body_of("/s").startswith(b"11"):
+                return "the server is final already: the page was loaded too late"
+            return None if len(r["pend"]) == 1 else f'{len(r["pend"])} planned questions, expected 1'
+
+        def until_final():
+            while time.time() < started + 75 and not body_of("/s").startswith(b"13"):
+                time.sleep(0.25)
+            print(f"       the server's /s carries FINAL {time.time() - started:.1f} s after its start")
+
+        def final(r):
+            a = r["asks"]
+            if len(a) != 1:
+                return f'{len(a)} questions, expected exactly 1 (the one the server answered FINAL)'
+            if a[0].get("status") != 200 or not a[0].get("body", "").startswith("12"):
+                return f'the question was answered {a[0].get("status")} {a[0].get("body", "")[:20]!r}, not 12<V>'
+            return f'a question is still planned: {r["pend"]}' if r["pend"] else None
+
+        steps = [
+            ("one minute before: the state in the page is not final, one question planned", None, [], before),
+            ("the server's clock passes the moment: the next question is answered FINAL, then nothing for an hour",
+             until_final, [["poll"], ["sleep", 1000], ["touch"], ["hide"], ["show"], ["online"], ["pageshow"],
+                           ["go"], ["close"], ["advance", 3600000]], final),
+        ]
+        proxy.inject, proxy.on_sync = (SYNC_HEAD, SYNC_TAIL), runner(steps, proxy)
+        chromium_cost(proxy, f"http://127.0.0.1:{proxy.port}/#sim", "390x844", limit=150)
+    finally:
+        if proxy:
+            proxy.stop()
+        srv.stop()
+        shutil.rmtree(data, ignore_errors=True)
 
 
 # ---------- questions per hour and the weight of one question (part of `cost`) ----------
