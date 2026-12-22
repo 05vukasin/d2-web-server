@@ -6,7 +6,9 @@ Event loops serve every connection with epoll (`src/event_loop.rs`, [EVENT_LOOP.
 never waiting for a single client.
 
 1. A loop accepts a connection (`accept4`, which also gives the client's address) and tries to
-   read at once: most clients send the request together with the end of the handshake.
+   read at once: most clients send the request together with the end of the handshake. A peer
+   that already holds 64 connections of this loop is closed at once instead ("Open connections
+   per client" below).
 2. It reads into its one buffer of `REQUEST_BUFFER` = 6,144 bytes, made once when the loop starts,
    and calls `request::parse` on it (`src/request.rs`). Usually the whole request arrives in that
    first read. A request that arrives in pieces is copied into a buffer of its connection and
@@ -196,7 +198,59 @@ arithmetic.
 `LIMITS=off` in the environment switches every bucket off and prints `WARNING: rate limits are
 off` at start-up. It exists for benchmarks and for `test/fill.py`; the test harnesses
 (`scripts/harness.py`, `test/e2e.py`, `test/conns.py`, `test/front.py`) start the server with it,
-except the checks of the limits themselves (`section_rate_limits` in `test/e2e.py`).
+except the checks of the limits themselves (`section_rate_limits` and `section_connection_cap` in
+`test/e2e.py`). It switches the cap on open connections below off too.
+
+### Open connections per client
+
+A bucket counts requests, but a client can cost the server without sending one: it connects and
+stays silent. Each such connection holds a place in the loop's table until its deadline, and when
+the table is full the eviction rule (docs/EVENT_LOOP.md, "A full table") closes the oldest
+connection that has not sent a request, which may be somebody else's. So the loops also count
+open connections by client, and one more than the cap is refused.
+
+| | |
+|---|---|
+| Cap | **64** connections open at once per client and loop (`limit::PER_CLIENT`) |
+| Counted by | the TCP peer (`client::key`: an IPv4 address or an IPv6 /64): at accept no byte of the request has arrived, so `CF-Connecting-IP` cannot be read yet |
+| Exempt | the trusted proxy (`TRUSTED_PROXY`): behind the tunnel every visitor arrives from its address. Tunnel traffic is bounded by the tunnel instead (a quick tunnel carries at most 200 requests in flight, and its edge forwards only complete requests) |
+| Counted at | `enter` in `Loop::admit`, before the connection takes a place; `leave` in `Conns::remove_at`, the one function every close goes through (answered, expired, evicted, failed, shut down) |
+| Refused with | an immediate close: the accepted socket is dropped, nothing is sent |
+| Off | with `LIMITS=off`, like the buckets |
+
+**Why 64.** A browser opens at most 6 connections to one host, and this server answers one request
+per connection and closes, so a browser's connections live for milliseconds. 64 is ten browsers
+behind one address opening the page in the same instant, or far more behind a NAT whose requests
+come one after another; a client that only holds silent connections gets 64 of the 16,384 places
+and would need 256 addresses to fill the table.
+
+**Why a close and not an answer.** At accept time the client has sent nothing, so there is no
+request to answer. A fixed `429` would cost a `send` for a client that, if it is the one holding
+64 silent connections, does not read answers; and writing before reading the request means that
+the request bytes still arriving would make the kernel reset the connection at close anyway. A
+close is the cheapest thing that is still correct: the descriptor has to be closed in every case,
+HTTP lets a server close a connection that has not received a request, and a browser that sees it
+retries. The refusals are counted on the report line, never printed one by one.
+
+**One count per loop, no lock.** Like the read buckets, each loop has its own count
+(`limit::Gate`, kept in its connection table), so the accept path takes no lock: with several
+loops a client can hold `LOOPS` x 64 at most; on the guest (one loop) the cap is exact. A shared
+count would put a lock, or an atomic per client, on every accepted connection, which is every
+request.
+
+**What it costs on the accept path.** Every request pays it once: **no lock**, **0 allocations**
+(`a_prepared_answer_on_the_loop_allocates_nothing` runs with the gate on; the gate is one 16 KB
+box made when the loop starts, none with `LIMITS=off`), **no system call** (still 6 per request),
+and the work is the client's key, one multiplication to pick the row, at most 4 comparisons and an
+increment; at close one decrement at the seat stored in the connection, no search.
+
+**Memory stays bounded.** 256 rows of 4 seats, 16 B a seat (the key and the count of open
+connections): 16 KB per loop, however many addresses connect. A seat is free again as soon as its
+client's last connection closes, so nothing needs forgetting. A newcomer whose row is full of
+other clients that hold connections is admitted without being counted: the gate fails open, as
+the buckets do, and the table's own limit (`MAX_CONNS`) still holds.
+`a_flood_of_addresses_never_grows_the_gate` counts it: 100,000 distinct addresses that never close
+are all admitted, exactly 1,024 of them are counted, and the gate stays 16,392 B.
 
 ## Limits
 

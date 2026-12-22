@@ -95,6 +95,10 @@ or memory), the loop closes the oldest such connection to free a descriptor; if 
 pauses for 10 ms, because the connection stays in the kernel's queue and a level-triggered listener
 would otherwise wake the loop at once, for ever.
 
+So that one client cannot use this rule to push everybody else out, a peer that already holds 64
+connections of the loop is closed at once, before it takes a place, and evicts nobody (the trusted
+proxy is exempt; [HTTP.md](HTTP.md), "Open connections per client").
+
 Up to `ACCEPT_BATCH = 64` connections are taken per wake-up, stopping when `accept` says nobody is
 waiting; the rest are reported again, so connections already in the table are not starved.
 
@@ -423,7 +427,8 @@ whichever loop is waiting.
 What is **not** shared: each loop's epoll instance, connection table, deadline queue, 6,144 B read
 buffer, output buffer, `Reader`, list of finished answers, clock, counters and table of read
 buckets (the rate limit of reads, 48 KB; why reads are counted per loop and writes are not:
-[HTTP.md](HTTP.md), "Rate limits"). No connection is behind a lock, because only one thread ever
+[HTTP.md](HTTP.md), "Rate limits") and count of open connections per client (16 KB, inside the
+connection table). No connection is behind a lock, because only one thread ever
 touches it.
 
 ### The life of a connection

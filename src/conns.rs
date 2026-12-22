@@ -11,10 +11,17 @@
 //! list keeps it sorted by deadline: only the front ever needs checking. The same list, walked
 //! from the front, gives the oldest connection when the table is full and room must be made.
 //!
+//! The table also keeps the count of open connections per client (`limit::Gate`, docs/HTTP.md
+//! "Open connections per client"): the loop asks `enter` before it inserts a connection, and every
+//! way out of the table passes through `remove_at`, which gives the count back. So no close can
+//! forget it.
+//!
 //! This module makes no system calls of its own; the loop (src/event_loop.rs) does all the I/O.
 
 use std::net::TcpStream;
 use std::sync::Arc;
+
+use crate::limit::Gate;
 
 /// Marks "no slot" in the queue links.
 const NONE: u32 = u32::MAX;
@@ -68,6 +75,8 @@ pub struct Conn {
     pub output: Output,
     /// How many bytes of `output` are already sent.
     pub sent: u32,
+    /// What `Gate::enter` returned for it, given back to `Gate::leave` when it is removed.
+    seat: u32,
 }
 
 /// One place in the table. `prev` and `next` link the queued slots in deadline order.
@@ -90,13 +99,15 @@ pub struct Conns {
     tail: u32,
     live: usize,
     max: usize,
+    /// Open connections per client; None when the limits are off.
+    gate: Option<Box<Gate>>,
 }
 
 impl Conns {
     pub fn new(max: usize) -> Conns {
         // Indexes at RESERVED and above must never appear in a token.
         let max = max.min(RESERVED as usize);
-        Conns { slots: Vec::new(), free: Vec::new(), head: NONE, tail: NONE, live: 0, max }
+        Conns { slots: Vec::new(), free: Vec::new(), head: NONE, tail: NONE, live: 0, max, gate: None }
     }
 
     pub fn len(&self) -> usize {
@@ -107,11 +118,34 @@ impl Conns {
         self.live >= self.max
     }
 
-    /// Stores the connection (state Reading) at the back of the deadline queue. Returns its token.
-    pub fn insert(&mut self, stream: TcpStream, deadline: u32) -> u64 {
+    /// Switches the count per client on (`limit::gate`).
+    pub fn set_gate(&mut self, gate: Option<Box<Gate>>) {
+        self.gate = gate;
+    }
+
+    /// One more connection of the client `key`, before it is inserted. None: refused, the client
+    /// holds its share already. Else the seat to pass to `insert`, or to `leave` if the connection
+    /// is not inserted after all. Without a gate everybody is admitted (seat 0, not counted).
+    pub fn enter(&mut self, key: u64) -> Option<u32> {
+        match &mut self.gate {
+            Some(gate) => gate.enter(key),
+            None => Some(0),
+        }
+    }
+
+    /// Gives back a seat of `enter` whose connection never got into the table.
+    pub fn leave(&mut self, seat: u32) {
+        if let Some(gate) = &mut self.gate {
+            gate.leave(seat);
+        }
+    }
+
+    /// Stores the connection (state Reading) at the back of the deadline queue, with the seat
+    /// `enter` gave it (0: not counted). Returns its token.
+    pub fn insert(&mut self, stream: TcpStream, deadline: u32, seat: u32) -> u64 {
         // The caller checks is_full first and makes room; inserting into a full table is a bug.
         debug_assert!(!self.is_full(), "insert into a full connection table");
-        let conn = Conn { stream, state: State::Reading, input: Vec::new(), output: Output::Empty, sent: 0 };
+        let conn = Conn { stream, state: State::Reading, input: Vec::new(), output: Output::Empty, sent: 0, seat };
         let index = match self.free.pop() {
             Some(index) => index,
             None => {
@@ -227,6 +261,7 @@ impl Conns {
         slot.generation = slot.generation.wrapping_add(1);
         self.free.push(index);
         self.live -= 1;
+        self.leave(conn.seat);
         Some(conn)
     }
 
@@ -295,7 +330,7 @@ mod tests {
         let l = listener();
         let mut conns = Conns::new(4);
         let (s, _c) = pair(&l);
-        let t = conns.insert(s, 10);
+        let t = conns.insert(s, 10, 0);
         assert_eq!(conns.len(), 1);
         let conn = conns.get(t).unwrap();
         assert_eq!(conn.state, State::Reading);
@@ -318,10 +353,10 @@ mod tests {
         let l = listener();
         let mut conns = Conns::new(4);
         let (s1, _c1) = pair(&l);
-        let old = conns.insert(s1, 10);
+        let old = conns.insert(s1, 10, 0);
         conns.remove(old).unwrap();
         let (s2, _c2) = pair(&l);
-        let new = conns.insert(s2, 10);
+        let new = conns.insert(s2, 10, 0);
         // Same slot, different generation.
         assert_eq!(old as u32, new as u32);
         assert_ne!(old, new);
@@ -343,7 +378,7 @@ mod tests {
         for deadline in [5, 6, 7] {
             let (s, c) = pair(&l);
             keep.push(c);
-            tokens.push(conns.insert(s, deadline));
+            tokens.push(conns.insert(s, deadline, 0));
         }
         assert_eq!(conns.next_deadline(), Some(5));
         assert!(conns.pop_expired(4).is_none());
@@ -366,9 +401,9 @@ mod tests {
         let (s1, _c1) = pair(&l);
         let (s2, _c2) = pair(&l);
         let (s3, _c3) = pair(&l);
-        let a = conns.insert(s1, 5);
-        let b = conns.insert(s2, 5);
-        let c = conns.insert(s3, 6);
+        let a = conns.insert(s1, 5, 0);
+        let b = conns.insert(s2, 5, 0);
+        let c = conns.insert(s3, 6, 0);
         conns.rearm(a, 9);
         assert_eq!(conns.next_deadline(), Some(5));
         // b, then c, then a.
@@ -382,7 +417,7 @@ mod tests {
         assert!(conns.get(a).is_none());
         // Rearming the only (back) connection keeps the queue intact.
         let (s4, _c4) = pair(&l);
-        let d = conns.insert(s4, 10);
+        let d = conns.insert(s4, 10, 0);
         conns.rearm(d, 11);
         conns.rearm(d, 12);
         assert_eq!(conns.next_deadline(), Some(12));
@@ -394,8 +429,8 @@ mod tests {
         let mut conns = Conns::new(8);
         let (s1, _c1) = pair(&l);
         let (s2, _c2) = pair(&l);
-        let a = conns.insert(s1, 5);
-        let b = conns.insert(s2, 6);
+        let a = conns.insert(s1, 5, 0);
+        let b = conns.insert(s2, 6, 0);
         conns.disarm(a);
         conns.disarm(a); // twice is harmless
         assert_eq!(conns.next_deadline(), Some(6));
@@ -419,9 +454,9 @@ mod tests {
         let (s1, _c1) = pair(&l);
         let (s2, _c2) = pair(&l);
         let (s3, _c3) = pair(&l);
-        let a = conns.insert(s1, 5);
-        let b = conns.insert(s2, 6);
-        let c = conns.insert(s3, 7);
+        let a = conns.insert(s1, 5, 0);
+        let b = conns.insert(s2, 6, 0);
+        let c = conns.insert(s3, 7, 0);
         conns.get(a).unwrap().state = State::Writing;
         conns.get(b).unwrap().state = State::Handling;
         conns.disarm(b);
@@ -445,9 +480,9 @@ mod tests {
         let (s2, c2) = pair(&l);
         keep.push(c1);
         keep.push(c2);
-        let a = conns.insert(s1, 1);
+        let a = conns.insert(s1, 1, 0);
         assert!(!conns.is_full());
-        conns.insert(s2, 1);
+        conns.insert(s2, 1, 0);
         assert!(conns.is_full());
         conns.remove(a);
         assert!(!conns.is_full());
@@ -468,7 +503,7 @@ mod tests {
             }
             let (s, c) = pair(&l);
             clients.push_back(c);
-            live.push_back(conns.insert(s, round));
+            live.push_back(conns.insert(s, round, 0));
         }
         assert_eq!(conns.len(), 10);
         assert!(conns.slots.len() <= 10, "slots: {}", conns.slots.len());
@@ -490,9 +525,39 @@ mod tests {
         let l = listener();
         let mut conns = Conns::new(2);
         let (s, mut c) = pair(&l);
-        let t = conns.insert(s, 1);
+        let t = conns.insert(s, 1, 0);
         drop(conns.remove(t).unwrap());
         let mut buf = [0u8; 8];
         assert_eq!(c.read(&mut buf).unwrap(), 0);
+    }
+
+    /// Every way out of the table gives the client's seat back: removed, expired, evicted.
+    #[test]
+    fn every_close_gives_the_seat_back() {
+        let l = listener();
+        let mut conns = Conns::new(8);
+        conns.set_gate(Some(Box::new(Gate::new())));
+        let mut keep = Vec::new();
+        let mut tokens = Vec::new();
+        for _ in 0..crate::limit::PER_CLIENT {
+            let seat = conns.enter(5).unwrap();
+            assert!(seat != 0);
+            if tokens.len() < 3 {
+                let (s, c) = pair(&l);
+                keep.push(c);
+                tokens.push(conns.insert(s, 10 + tokens.len() as u32, seat));
+            }
+        }
+        assert_eq!(conns.enter(5), None);
+        conns.remove(tokens[1]).unwrap();
+        let seat = conns.enter(5).unwrap();
+        assert_eq!(conns.enter(5), None);
+        conns.leave(seat);
+        conns.pop_expired(10).unwrap();
+        conns.evict_oldest_reading().unwrap();
+        for _ in 0..3 {
+            assert!(conns.enter(5).is_some());
+        }
+        assert_eq!(conns.enter(5), None);
     }
 }

@@ -52,6 +52,8 @@ Rate limits are on by default ([docs/HTTP.md](docs/HTTP.md), "Rate limits"): per
 for reads (240, then 20 a second), one for writes (40, then one every 4 s) and one for log-ins and
 sign-ups (20, then one every 10 s), and one for the accepted changes of the whole server (210,
 then one every 5 s); a refused request gets `429 {"error":"rate_limited"}` with `Retry-After`.
+One client (the TCP peer, except the trusted proxy) holds at most 64 open connections per loop;
+one more is closed at once ("Open connections per client").
 `LIMITS=off` switches them off and prints a warning: use it for benchmarks and for
 `test/fill.py`, which otherwise waits out every `429`. The test harnesses set it themselves.
 

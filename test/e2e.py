@@ -16,6 +16,7 @@ import http.client
 import json
 import os
 import resource
+import select
 import shutil
 import socket
 import subprocess
@@ -389,6 +390,7 @@ def main():
     big_file(binary)
     section_page_state(binary)
     section_rate_limits(binary)
+    section_connection_cap(binary)
     print(f"\n{'ALL PASSED' if not failures else 'FAILED: ' + ', '.join(failures)}")
     sys.exit(1 if failures else 0)
 
@@ -1028,6 +1030,79 @@ def section_rate_limits(binary):
         status = r.request("GET", "/api/state", headers=at("198.51.100.4"))[0]
         check("after a short wait the reader is served again", status == 200, status)
     finally:
+        for srv in servers:
+            srv.stop()
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def section_connection_cap(binary):
+    """The cap on open connections per client (src/limit.rs `Gate`, docs/HTTP.md "Open connections
+    per client"), on servers of their own with the limits on and one loop, where the count is
+    exact. On Linux every 127.x.y.z is loopback, so 127.0.0.2 is a second client without any setup."""
+    print("open connections per client")
+    per_client = 64  # limit::PER_CLIENT
+    get = b"GET /api/state HTTP/1.1\r\nHost: x\r\n\r\n"
+    folder = Path(tempfile.mkdtemp(prefix="marathon-e2e-cap-"))
+    servers, held = [], []
+
+    def server(name, env):
+        data = folder / name
+        data.mkdir()
+        shutil.copy(ROOT / "data" / "citizens.csv", data / "citizens.csv")
+        srv = Server(binary, data)
+        srv.start({"LIMITS": "on", "LOOPS": "1", **env})
+        servers.append(srv)
+        return srv
+
+    def connect(srv, source):
+        sock = socket.create_connection(("127.0.0.1", srv.port), timeout=5, source_address=(source, 0))
+        held.append(sock)
+        return sock
+
+    def served(srv, source):
+        """True if a GET on a new connection from `source` gets its 200. The loop accepts in the
+        order of the kernel's queue, so every connection made before this one is in its table then."""
+        with socket.create_connection(("127.0.0.1", srv.port), timeout=5, source_address=(source, 0)) as s:
+            s.sendall(get)
+            try:
+                return s.recv(64).startswith(b"HTTP/1.1 200 ")
+            except OSError:
+                return False
+
+    def closed(socks, wait):
+        """How many of `socks` the server has closed within `wait` seconds: a closed one is readable."""
+        poller = select.poll()  # not select.select: it fails for descriptor numbers over 1,023
+        for sock in socks:
+            poller.register(sock, select.POLLIN)
+        return len(poller.poll(wait * 1000))
+
+    try:
+        srv = server("cap", {})
+        mine = [connect(srv, "127.0.0.2") for _ in range(per_client)]
+        check("another address is served while one holds its 64 silent connections", served(srv, "127.0.0.1"))
+        check("all 64 connections of one address are kept", closed(mine, 0.2) == 0, closed(mine, 0))
+        extra = connect(srv, "127.0.0.2")
+        extra.settimeout(1)
+        try:
+            got = extra.recv(64)
+        except OSError as e:
+            got = repr(e).encode()
+        check("the 65th connection of one address is closed at once, with nothing sent", got == b"", got)
+        mine.pop().close()
+        time.sleep(0.2)  # the loop sees the close and gives the seat back
+        check("after one of them closes, that address is served again", served(srv, "127.0.0.2"))
+        for sock in held:
+            sock.close()
+        held.clear()
+
+        # Behind the tunnel every visitor arrives from the trusted proxy: it is never capped.
+        p = server("proxy", {"TRUSTED_PROXY": "127.0.0.1"})
+        tunnel = [connect(p, "127.0.0.1") for _ in range(per_client + 8)]
+        check("the trusted proxy holds 72 connections and is still served",
+              served(p, "127.0.0.1") and closed(tunnel, 0.2) == 0, closed(tunnel, 0))
+    finally:
+        for sock in held:
+            sock.close()
         for srv in servers:
             srv.stop()
         shutil.rmtree(folder, ignore_errors=True)

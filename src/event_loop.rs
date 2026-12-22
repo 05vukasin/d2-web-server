@@ -40,8 +40,9 @@
 //! under way at most GRACE_SECS to finish, and returns; `main` waits for the helpers and exits 0.
 //!
 //! Several loops (#31, `LOOPS`): each runs this same code on a thread of its own, with its own
-//! epoll instance, connection table, deadline queue, buffers, mailbox and table of read buckets
-//! (src/limit.rs: reads are limited per loop, without a lock). They share the one
+//! epoll instance, connection table, deadline queue, buffers, mailbox, table of read buckets
+//! and count of open connections per client (src/limit.rs: both per loop, without a lock). They
+//! share the one
 //! listening socket (registered in every epoll instance with EPOLLEXCLUSIVE, so a new connection
 //! wakes one loop, not all), `App`, the helpers, and `Loops` below: the mailboxes, a count of the
 //! open connections of all loops together, and the number of signals seen. A connection stays on
@@ -212,6 +213,8 @@ struct Loop {
     /// flood would turn into a flood of lines. `report` prints one line at most once per second.
     accept_failures: u64,
     refused: u64,
+    /// Connections closed at accept because their client held `limit::PER_CLIENT` already.
+    crowded: u64,
     panics: u64,
     /// Requests answered 503 because the helpers' queue was full.
     busy: u64,
@@ -232,6 +235,10 @@ impl Loop {
         shared: Arc<Loops>,
     ) -> io::Result<Loop> {
         let epoll = sys::Epoll::new()?;
+        // As large as the whole limit: `take_place` keeps the total of all loops under it,
+        // and a table only grows when connections really arrive.
+        let mut conns = Conns::new(shared.max_conns);
+        conns.set_gate(limit::gate());
         let mailbox = Arc::clone(&shared.mailboxes[index]);
         if shared.count() > 1 {
             // Every loop waits on the same socket. EPOLLEXCLUSIVE asks the kernel to wake only
@@ -258,9 +265,7 @@ impl Loop {
             left: None,
             accepted: 0,
             counted: 0,
-            // As large as the whole limit: `take_place` keeps the total of all loops under it,
-            // and a table only grows when connections really arrive.
-            conns: Conns::new(shared.max_conns),
+            conns,
             shared,
             reader: Reader::new(&app.published),
             app,
@@ -276,6 +281,7 @@ impl Loop {
             now_ms: 0,
             accept_failures: 0,
             refused: 0,
+            crowded: 0,
             panics: 0,
             busy: 0,
             limited: 0,
@@ -475,14 +481,25 @@ impl Loop {
     /// A new connection: into the table, then served as far as it can go right now.
     fn admit(&mut self, stream: TcpStream, peer: IpAddr) {
         self.accepted += 1;
+        // One client holds at most limit::PER_CLIENT connections of this loop (docs/HTTP.md,
+        // "Open connections per client"); one more is closed at once (dropped here), with nothing
+        // sent. Asked first, so a refused newcomer never makes room by evicting somebody else.
+        // The trusted proxy is exempt: behind the tunnel every visitor arrives from it.
+        let exempt = self.proxy.is_some_and(|proxy| proxy.to_canonical() == peer.to_canonical());
+        let seat = if exempt { Some(0) } else { self.conns.enter(client::key(peer)) };
+        let Some(seat) = seat else {
+            self.crowded += 1;
+            return;
+        };
         // With every place taken, room is made by closing the oldest connection of this loop that
         // has not yet sent a whole request. If there is none, the new one is closed at once
         // (dropped here).
         if !self.take_place() {
+            self.conns.leave(seat);
             self.refused += 1;
             return;
         }
-        let token = self.conns.insert(stream, self.deadline());
+        let token = self.conns.insert(stream, self.deadline(), seat);
         // Most clients send their request right behind the handshake, so it is usually here
         // already: read it now. A request answered by this call never touches epoll at all, and
         // the whole connection is accept, read, write, close. Otherwise the connection starts
@@ -838,16 +855,17 @@ impl Loop {
         if self.index == 0 {
             self.changes_limited += limit::take_refused_changes();
         }
-        let trouble = self.accept_failures + self.refused + self.panics + self.busy;
+        let trouble = self.accept_failures + self.refused + self.crowded + self.panics + self.busy;
         if trouble + self.limited + self.changes_limited == 0 {
             return;
         }
         eprintln!(
-            "event loop: {} failed accepts, {} connections refused with a full table, {} handler panics, {} answered busy with a full helper queue, {} requests and {} changes refused by the rate limits",
-            self.accept_failures, self.refused, self.panics, self.busy, self.limited, self.changes_limited
+            "event loop: {} failed accepts, {} connections refused with a full table, {} over the cap per client, {} handler panics, {} answered busy with a full helper queue, {} requests and {} changes refused by the rate limits",
+            self.accept_failures, self.refused, self.crowded, self.panics, self.busy, self.limited, self.changes_limited
         );
         self.accept_failures = 0;
         self.refused = 0;
+        self.crowded = 0;
         self.panics = 0;
         self.busy = 0;
         self.limited = 0;
@@ -958,8 +976,8 @@ mod tests {
     }
 
     /// The whole loop, socket included: `turn` accepts, reads, answers, writes and closes. A
-    /// prepared answer must allocate nothing there either, the connection table and the rate
-    /// limit included (the test switches the loop's read limit on). The first round warms up
+    /// prepared answer must allocate nothing there either, the connection table, the rate limit
+    /// and the count per client included (the test switches the loop's read limit and gate on). The first round warms up
     /// the table (its slot vector and free list grow once). Then the same for a refused read:
     /// the fixed 429, also without an allocation.
     #[test]
@@ -978,8 +996,10 @@ mod tests {
         let signals = sys::watch_signals(&[sys::SIGTERM]).unwrap();
         let shared = Arc::new(Loops::new(1, 16).unwrap());
         let mut server = Loop::new(0, listener, Some(signals), app, helpers, shared).unwrap();
-        // `limit::init` is never called in tests, so the loop came without a read table.
+        // `limit::init` is never called in tests, so the loop came without a read table or a
+        // connection gate: both are switched on here, so their cost is counted too.
         server.reads = Some(Box::new(limit::Table::new()));
+        server.conns.set_gate(Some(Box::new(limit::Gate::new())));
 
         let state = &b"GET /api/state HTTP/1.1\r\nHost: x\r\n\r\n"[..];
         for (name, request, status) in [
