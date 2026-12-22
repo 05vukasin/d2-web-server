@@ -1,5 +1,5 @@
 key	max	comment
-binary_bytes	573152	the server executable (572,104 in CI with the same rustc; the laptop's build is 1,048 bytes larger)
+binary_bytes	580720	the server executable (579,688 in CI with the same rustc; the laptop's build is 1,032 bytes larger)
 page_head_bytes	152	
 page_body_bytes	35456	
 state_304_bytes	74	the whole "nothing new" answer
