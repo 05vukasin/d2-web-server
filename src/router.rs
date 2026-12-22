@@ -118,10 +118,13 @@ fn cancel(req: &Request, app: &App) -> Response {
     let Ok(num) = req.form_value("num").parse::<u16>() else {
         return fail(Rejection(400, "missing_num"));
     };
-    // The token comes from the cookie (same device) or is typed in from the receipt (another device).
+    // The token is typed in from the receipt (another device) or comes from the cookie (same
+    // device). A typed code wins: a device may still hold a stale cookie for the same number,
+    // and that must not stop the owner of the receipt from cancelling.
     let typed = req.form_value("code");
     let from_cookie = tokens(req).into_iter().find(|(n, _)| *n == num).map(|(_, t)| t);
-    let Some(token) = from_cookie.or(if typed.is_empty() { None } else { Some(typed.as_str()) }) else {
+    let token = if typed.trim().is_empty() { from_cookie } else { Some(typed.as_str()) };
+    let Some(token) = token else {
         return fail(Rejection(403, "missing_code"));
     };
 

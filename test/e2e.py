@@ -250,6 +250,8 @@ def run(srv):
     check("a few silent connections do not block other clients", ok and time.time() - t < 1.0, time.time() - t)
     [c.close() for c in silent]
 
+    section_number_range(srv, people)
+
     section_clock(srv, code_103, people)
 
     section_out_of_fds(srv.binary)
@@ -270,6 +272,34 @@ def section_lookup(srv):
     # Marko is in the citizens file but has not registered (yet: the race for the last places comes later).
     status, _, found = srv.json("POST", "/api/lookup", {"jmbg": "1206985714747", "email": "marko@example.rs"})
     check("lookup of a person with no registration is an empty list", (status, found) == (200, []), (status, found))
+
+
+def section_number_range(srv, people):
+    """Start numbers stay inside the race's block of 99 however often places are freed, and a
+    typed cancellation code wins over a stale cookie. Uses half-marathon places only; PETAR
+    keeps number 103 throughout."""
+    print("start numbers")
+    person = people[60]
+    nums, ok = [], True
+    for _ in range(120):
+        status, _, d = srv.json("POST", "/api/register", {**person, "race": "21", "shirt": "M"})
+        if status != 201:
+            ok = False
+            break
+        num = d["registration"]["num"]
+        nums.append(num)
+        if srv.json("POST", "/api/mine/cancel", {"num": num, "code": d["code"]})[0] != 200:
+            ok = False
+            break
+    check("120 register and cancel rounds stay inside the race's numbers",
+          ok and len(nums) == 120 and all(101 <= n <= 199 for n in nums) and 103 not in nums,
+          (len(nums), [n for n in nums if not 101 <= n <= 199 or n == 103][:5]))
+
+    status, _, d = srv.json("POST", "/api/register", {**people[61], "race": "21", "shirt": "M"})
+    num = d.get("registration", {}).get("num")
+    status, _, d = srv.json("POST", "/api/mine/cancel", {"num": num, "code": d.get("code", "")},
+                            headers={"Cookie": f"p{num}=" + "0" * 32})
+    check("a typed code works even with a stale cookie", status == 200, (status, d))
 
 
 def section_clock(srv, petar_code, people):
