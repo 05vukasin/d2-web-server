@@ -1,5 +1,7 @@
 # d2-web-server
 
+![ci](https://github.com/05vukasin/d2-web-server/actions/workflows/ci.yml/badge.svg)
+
 A registration site for a three-race running event ("Maraton 2027"), written from scratch in Rust
 as a university networking project. One small executable is the HTTP server, the API, the front end
 and the storage. It has **no external Rust dependencies**: HTTP parsing, the thread pool, SHA-256,
@@ -21,6 +23,9 @@ All data in this repository is synthetic. This is a school project, not an offic
 
 `ADDR` and `DATA` change the listening address and the data folder:
 `ADDR=127.0.0.1:8080 DATA=/tmp/try ./scripts/dev.sh run`.
+
+Every pull request is checked by GitHub Actions with the same `./scripts/dev.sh check`, plus a
+size report in the job summary; no benchmarks run there because shared runners are too noisy.
 
 To try the form, use a person from `data/citizens.csv`, for example `Ana Petrović`,
 JMBG `0101990715557`, any valid e-mail address.

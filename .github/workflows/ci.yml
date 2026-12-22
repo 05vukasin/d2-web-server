@@ -1,0 +1,53 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# The token can read the repository and nothing else.
+permissions:
+  contents: read
+
+# A newer push to the same branch cancels the run that is still going.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      # Pinned to a commit hash: a tag can be moved, a commit cannot. This is the only
+      # third-party code the workflow runs.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustc --version
+          cargo --version
+      # A fresh clone has no big citizens file and no registrations; the build and every
+      # test must still pass. This turns e.g. an include_bytes! of the big file into a red build.
+      - name: The build must not depend on files outside git
+        run: |
+          test ! -e data/citizens.bin
+          test ! -e data/registrations.log
+      # Cargo.lock lists one [[package]] per crate; the only one allowed is this crate itself.
+      - name: No external crates
+        run: test "$(grep -c '^name = ' Cargo.lock)" -eq 1
+      # The same command a contributor runs locally, so CI and laptops cannot drift apart.
+      # No benchmarks here: timings on shared runners are noise.
+      - name: Build, unit tests, end-to-end test
+        run: ./scripts/dev.sh check
+      - name: Size report
+        run: |
+          {
+            echo '### Sizes'
+            echo '```'
+            ./scripts/dev.sh size
+            printf 'rust lines        %8d\n' "$(find src -name '*.rs' -exec cat {} + | wc -l)"
+            rustc --version
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
