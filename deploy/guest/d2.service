@@ -33,7 +33,8 @@ RestartSec=1
 # would only repeat the refusal, and a person must decide what to do with the file.
 RestartPreventExitStatus=2 3
 
-# SIGTERM first; if the server has a graceful shutdown it gets 10 seconds to finish.
+# SIGTERM first: the server stops accepting, finishes the requests under way for at most 2 s and
+# exits 0 (docs/EVENT_LOOP.md, "Shutdown"); 10 seconds leave ample room for that.
 KillSignal=SIGTERM
 # After 10 seconds systemd sends SIGKILL.
 TimeoutStopSec=10

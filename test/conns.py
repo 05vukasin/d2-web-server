@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Connection checks of the event loop (docs/EVENT_LOOP.md): silent, slow, broken and greedy clients,
-and the helper threads that keep registrations and log-ins from stopping everybody else.
+the helper threads that keep registrations and log-ins from stopping everybody else, and the
+shutdown on SIGINT and SIGTERM.
 
   ./scripts/dev.sh e2e                      (builds, runs test/e2e.py, then this)
   python3 test/conns.py path/to/server-binary
@@ -16,8 +17,10 @@ first of them by design (that is why the loop exists).
 import os
 import resource
 import shutil
+import signal
 import socket
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -36,6 +39,7 @@ GENEROUS = 1.0      # seconds: "at once", for a loop that answers in about a mil
 REGISTRATION_BOUND = 0.25
 DEADLINE = 5        # DEADLINE_SECS of src/event_loop.rs; a connection is closed between 5 and 6 s
 SILENT = 5000       # silent connections for the memory and delay checks
+GRACE = 2           # GRACE_SECS of src/event_loop.rs: how long requests in flight may finish
 
 
 def proc_status(pid):
@@ -135,6 +139,7 @@ def main():
         srv.stop()
         shutil.rmtree(data, ignore_errors=True)
     section_full_table(binary)
+    section_shutdown(binary)
 
     print()
     if e2e.failures:
@@ -394,6 +399,200 @@ def section_full_table(binary):
         [s.close() for s in held]
         srv.stop()
         shutil.rmtree(data, ignore_errors=True)
+
+
+class Stopping:
+    """A server of its own on a fresh data folder (or on `data`, to start again on the same one),
+    for one shutdown check. Its output goes to a log file of its own, outside the data folder."""
+
+    def __init__(self, binary, data=None):
+        self.data = data or Path(tempfile.mkdtemp(prefix="marathon-conns-stop-"))
+        if data is None:
+            shutil.copy(ROOT / "data" / "citizens.csv", self.data / "citizens.csv")
+        handle, name = tempfile.mkstemp(prefix="marathon-conns-stop-", suffix=".log")
+        os.close(handle)
+        self.log = Path(name)
+        self.srv = Server(binary, self.data)
+        self.srv.start(log=self.log)
+        self.signalled = None
+
+    def signal(self, which=signal.SIGTERM):
+        self.srv.proc.send_signal(which)
+        self.signalled = time.time()
+
+    def exit(self, limit):
+        """(exit status or None if still running after `limit` s, seconds since the signal)."""
+        try:
+            code = self.srv.proc.wait(timeout=limit)
+        except subprocess.TimeoutExpired:
+            code = None
+        return code, time.time() - self.signalled
+
+    def output(self):
+        return self.log.read_text(errors="replace")
+
+    def close(self, remove=True):
+        if self.srv.proc.poll() is None:
+            self.srv.proc.kill()
+            self.srv.proc.wait()
+        self.log.unlink(missing_ok=True)
+        if remove:
+            shutil.rmtree(self.data, ignore_errors=True)
+
+
+def half_sent(port, request):
+    """A connection that has sent the first half of `request`; returns (socket, the rest)."""
+    s = socket.create_connection(("127.0.0.1", port), timeout=10)
+    s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    half = len(request) // 2
+    s.sendall(request[:half])
+    return s, request[half:]
+
+
+def whole_answer(sock):
+    """Reads until the server closes. Returns (status line, whether the body is as long as
+    Content-Length says)."""
+    data = b""
+    try:
+        while True:
+            piece = sock.recv(65536)
+            if not piece:
+                break
+            data += piece
+    except OSError as e:
+        return repr(e).encode(), False
+    head, _, body = data.partition(b"\r\n\r\n")
+    lines = head.split(b"\r\n")
+    length = [int(l.split(b":", 1)[1]) for l in lines[1:] if l.lower().startswith(b"content-length:")]
+    return lines[0], length == [len(body)]
+
+
+def section_shutdown(binary):
+    """SIGINT and SIGTERM: refuse new work, finish what is under way for at most GRACE s, exit 0
+    (docs/EVENT_LOOP.md, "Shutdown"). Every check starts a server of its own."""
+    print("shutdown")
+    state = b"GET /api/state HTTP/1.1\r\nHost: x\r\n\r\n"
+
+    for name, which in (("SIGTERM", signal.SIGTERM), ("SIGINT", signal.SIGINT)):
+        run = Stopping(binary)
+        try:
+            run.signal(which)
+            code, took = run.exit(GENEROUS)
+            line = "Shutting down: 0 requests were in flight, 0 finished" in run.output()
+            check(f"{name} stops an idle server with exit code 0 ({took:.3f} s)",
+                  code == 0 and took < GENEROUS and line, (code, took, run.output()))
+        finally:
+            run.close()
+
+    run = Stopping(binary)
+    try:
+        quiet = socket.create_connection(("127.0.0.1", run.srv.port), timeout=10)
+        time.sleep(0.2)  # accepted by now
+        run.signal()
+        data, waited = closed_after(quiet)
+        code, _ = run.exit(GENEROUS)
+        check(f"a silent connection is closed at once ({waited:.3f} s after the signal)",
+              data == b"" and waited < 0.5 and code == 0, (data, waited, code))
+        quiet.close()
+    finally:
+        run.close()
+
+    run = Stopping(binary)
+    try:
+        held, rest = half_sent(run.srv.port, state)
+        time.sleep(0.2)
+        run.signal()
+        time.sleep(0.2)
+        try:
+            socket.create_connection(("127.0.0.1", run.srv.port), timeout=1).close()
+            refused = "connected"
+        except ConnectionRefusedError:
+            refused = True
+        except OSError as e:
+            refused = repr(e)
+        check("new connections are refused during shutdown", refused is True, refused)
+        held.sendall(rest)
+        status, whole = whole_answer(held)
+        held.close()
+        code, took = run.exit(GENEROUS)
+        line = "Shutting down: 1 requests were in flight, 1 finished" in run.output()
+        check(f"a request in flight is still answered (exit {code} {took:.3f} s after the signal)",
+              status.startswith(b"HTTP/1.1 200") and whole and code == 0 and line,
+              (status, whole, code, run.output()))
+    finally:
+        run.close()
+
+    # A log-in hashes its password on a helper thread for about half a second: the signal comes
+    # while the helper holds it, and the answer must still arrive whole.
+    run = Stopping(binary)
+    try:
+        body = b"username=nobody_here&password=correct+horse+1"
+        login = (b"POST /api/account/login HTTP/1.1\r\nHost: x\r\n"
+                 b"Content-Type: application/x-www-form-urlencoded\r\nContent-Length: %d\r\n\r\n%s"
+                 % (len(body), body))
+        s = socket.create_connection(("127.0.0.1", run.srv.port), timeout=10)
+        s.sendall(login)
+        time.sleep(0.1)
+        run.signal()
+        status, whole = whole_answer(s)
+        s.close()
+        code, took = run.exit(GENEROUS)
+        check(f"a request with a helper at the signal gets its whole answer (exit {code} {took:.3f} s after)",
+              status.startswith(b"HTTP/1.1 403") and whole and code == 0, (status, whole, code))
+    finally:
+        run.close()
+
+    run = Stopping(binary)
+    try:
+        held, _ = half_sent(run.srv.port, state)
+        time.sleep(0.2)
+        run.signal()
+        code, took = run.exit(GRACE + 3)
+        check(f"a stuck client cannot hold the server (exit {code} {took:.3f} s after the signal)",
+              code == 0 and GRACE - 0.5 <= took <= GRACE + 2, (code, took))
+        held.close()
+    finally:
+        run.close()
+
+    run = Stopping(binary)
+    try:
+        held, _ = half_sent(run.srv.port, state)
+        time.sleep(0.2)
+        run.signal()
+        time.sleep(0.2)
+        run.signal(signal.SIGINT)
+        second = time.time()
+        code, _ = run.exit(GRACE + 3)
+        took = time.time() - second
+        check(f"a second signal ends the shutdown at once ({took:.3f} s after it)",
+              code == 0 and took < 0.5, (code, took))
+        held.close()
+    finally:
+        run.close()
+
+    # Register, SIGTERM at once without waiting for the answer, read the answer, start again on
+    # the same folder straight away: the folder's lock is free and the start number is listed.
+    # The 50 ms let the server accept the connection first (it does so within microseconds):
+    # a connection still in the kernel's queue when the listener closes is refused, by design.
+    run = Stopping(binary)
+    again = None
+    try:
+        s = socket.create_connection(("127.0.0.1", run.srv.port), timeout=10)
+        s.sendall(registration(ANA, race="10"))
+        time.sleep(0.05)
+        run.signal()
+        status, whole = whole_answer(s)
+        s.close()
+        code, _ = run.exit(GRACE + 3)
+        again = Stopping(binary, run.data)
+        numbers = [e[0] for e in again.srv.json("GET", "/api/state")[2]["list"]]
+        check(f"a registration made just before the signal gets its 201 and survives a restart {numbers}",
+              status.startswith(b"HTTP/1.1 201") and whole and code == 0 and len(numbers) == 1,
+              (status, whole, code, numbers))
+    finally:
+        if again:
+            again.close(remove=False)
+        run.close()
 
 
 if __name__ == "__main__":

@@ -184,6 +184,103 @@ Problems are counted, not printed per connection (a terminal write can block): o
 error at most once per second says how many accepts failed, connections were refused, handlers
 panicked and requests were answered `busy` because the helpers' queue was full.
 
+## Shutdown
+
+SIGTERM (`systemctl stop`, `kill`, `deploy/deploy.sh` restarting the service) and SIGINT (Ctrl+C)
+used to kill the process wherever it was: a response half sent, a log-in waiting for its hash. Now
+the server stops in the order a network service should: refuse new work, finish the work already
+accepted within a bound, exit with status 0. The data needs nothing at that moment (a registration
+is written and fsynced before its 201 is sent, #121), so this is about the visitor who is in the
+middle of a request during a restart, and about an exit status that systemd reads as a clean stop.
+
+**Why there is no signal handler.** A signal normally interrupts the program at an arbitrary
+instruction and runs a handler right there: maybe in the middle of `malloc`, with a lock of the
+allocator or of `App` held, or halfway through changing the connection table. The handler cannot
+know, so it may call almost nothing (only the short list of async-signal-safe functions, not
+`malloc`, not `println!`, not a mutex); in practice it can only set a flag or write a byte
+somewhere, and the program must then notice that later. There are three common ways to bring such
+a signal into an epoll loop:
+
+| Way | How the loop learns of the signal | What must be got right |
+|---|---|---|
+| self-pipe | a handler writes one byte into a pipe that epoll watches | a handler (`sigaction`), saving `errno` in it, a non-blocking pipe, `EINTR` everywhere |
+| eventfd | the same, with an eventfd instead of a pipe (`sys::Waker`) | the same handler |
+| **signalfd** (chosen) | the kernel itself makes a descriptor readable | block the signals in every thread before any is started |
+
+The signalfd is the simplest to explain because no code of ours runs at an arbitrary moment at
+all. `sys::watch_signals` blocks SIGINT and SIGTERM (`pthread_sigmask`): a blocked signal is not
+delivered, it waits in the kernel as "pending". The signalfd (`signalfd`) is a descriptor that is
+readable while one of those signals is pending, and reading it takes the signal off the list. The
+loop adds it to epoll with `TOKEN_SIGNAL = u64::MAX - 2`, so "please stop" arrives in the same
+`epoll_wait` as network events and is handled between two of them, where every connection is in a
+known state. The one trap: the blocked set belongs to each thread and a new thread inherits it, so
+`main` calls `watch_signals` before `Helpers::start`. A helper started earlier would keep the
+default action, the kernel may hand a process-wide signal to any thread that does not block it,
+and the process would die as before.
+
+**From the signal to the exit, step by step.**
+
+1. The kernel finds SIGTERM blocked in every thread, keeps it pending, and the signalfd becomes
+   readable. Nothing is interrupted; `epoll_wait` simply returns with `TOKEN_SIGNAL` among its
+   events.
+2. `on_signal` reads the record (`Signals::drain`), so the level-triggered descriptor is not
+   reported again, and the grace period starts: `GRACE_SECS = 2`.
+3. The listener is removed from epoll and closed. From now on the kernel answers every new
+   connection with a reset (`ECONNREFUSED` for the client), and also resets the few that finished
+   their handshake but were never accepted. A client learns at once to come back, instead of
+   waiting for an answer that would never come. An event for the listener later in the same round
+   finds no listener and is ignored.
+4. Every connection that has sent nothing (state Reading, nothing received) is closed: nobody is
+   waiting for an answer there. Before that each gets one last read, for a request that arrived in
+   this very round; one that is now partly received stays, one that is complete is answered or
+   handed to a helper.
+5. The loop goes on as usual for what is left: a request partly received (it may still finish and
+   be answered), one with a helper thread (a registration being written gets its 201, a log-in its
+   answer), an answer being written or drained. Nothing new can arrive, and `epoll_wait` sleeps at
+   most until the end of the grace period (a connection with a helper has no deadline of its own).
+6. The loop ends when no connection is left, or when the 2 s are over: a client that sends half a
+   request and then nothing cannot hold the server longer. Its connection, and any other still
+   open, is closed as the loop is dropped. A **second signal** ends the grace period at once
+   (step 6 comes on the next check, without waiting).
+7. `run` prints `Shutting down: <n> requests were in flight, <m> finished` and returns; "finished"
+   counts every connection that ended during the grace period, answered or closed by its client.
+8. `main` calls `Helpers::finish`: the queue is closed, jobs no helper has started are dropped
+   (their connections are already closed, so nobody waits for them, and they changed nothing), and
+   each helper finishes the one job it is running, at most one fsync or one password hash (about
+   half a second). Waiting for a full queue of 1,024 log-ins would take minutes.
+9. Now no other thread exists and nothing touches `App`. `main` returns `Ok(())`: the last `App` is
+   dropped, the data folder is closed and its lock released (the kernel would release it at exit
+   in any case), and the exit status is 0. A new server can open the same folder at once and
+   replays every acknowledged registration.
+
+The exit status matters to systemd (`deploy/guest/d2.service`): status 0 after SIGTERM is a clean
+stop, `TimeoutStopSec=10` is never reached (2 s, plus at most one running helper job), and
+`Restart=on-failure` does not count it as a failure. The longest a restart can now keep the site
+away is the grace period, and only when a client holds a request open; an idle server exits in
+milliseconds.
+
+**What it costs** (`strace -f` of an idle server from SIGTERM to the exit, measured for #30): 23
+system calls. The loop thread makes 11: the `epoll_wait` that returns with the signal, two `read`s
+of the signalfd (the record, then "nothing more"), `epoll_ctl` and `close` for the listener, the
+`write` of the shutdown line, three `close`s (epoll, signalfd, the mailbox's eventfd), the `futex`
+that wakes both helpers and the `futex` that waits for them to end, then `exit_group(0)`. Each
+helper makes 5 to leave its thread, and the one that drops the last `App` 2 more `close`s, of the
+journal and the data folder (whose lock goes with it). The executable grew by 5,832 B
+(705,712 -> 711,544 B), within the limit of `scripts/footprint.budget`.
+
+**`IO=threads`** keeps its old behaviour on purpose: it never calls `watch_signals`, so SIGTERM and
+SIGINT still kill it at once (exit by signal, -15 for Python's `returncode`). That path is only
+kept until the comparison of #32 removes one of the two.
+
+**The checks** (`test/conns.py`, section "shutdown", each on a server of its own): an idle server
+exits 0 within 1 s of SIGTERM and of SIGINT and prints the shutdown line; a silent connection is
+closed within 0.5 s of the signal; with a half-sent request holding the server open, a connection
+0.2 s after the signal is refused, and the half-sent request, completed after the signal, gets its
+whole 200; a log-in that is with a helper at the signal gets its whole answer; a request never
+completed holds the server for no more than the grace period (exit 0 between 1.5 and 4 s); a
+second signal ends it at once; a registration sent right before SIGTERM gets its 201, and a server
+started on the same folder right after the exit opens it and lists the start number.
+
 ## Panics
 
 A panic while one connection is handled is caught around that connection, as in
@@ -198,8 +295,10 @@ on a helper thread follows the same rule ("Helper threads" above).
 |---|---|---|
 | `DEADLINE_SECS` | 5 | `src/event_loop.rs` |
 | `ACCEPT_BATCH` | 64 | `src/event_loop.rs` |
-| `TOKEN_LISTENER` | `u64::MAX` (#30 adds `MAX - 2` for signals) | `src/event_loop.rs` |
+| `TOKEN_LISTENER` | `u64::MAX` | `src/event_loop.rs` |
 | `TOKEN_WAKER` | `u64::MAX - 1`: the mailbox's eventfd | `src/event_loop.rs` |
+| `TOKEN_SIGNAL` | `u64::MAX - 2`: the signalfd | `src/event_loop.rs` |
+| `GRACE_SECS` | 2: how long requests in flight may finish after a signal | `src/event_loop.rs` |
 | `HELPERS` | 2 threads, `helper-0` and `helper-1`, 256 KB stack each | `src/helpers.rs` |
 | `QUEUE` | 1,024 jobs waiting for a helper; beyond that `503 busy` | `src/helpers.rs` |
 | `REQUEST_BUFFER` | 6,144 B | `src/request.rs` |

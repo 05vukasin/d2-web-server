@@ -331,9 +331,10 @@ deploy/vm.sh ssh systemctl show d2 -p NRestarts -p ExecMainStatus   # restarts, 
   fully on disk (it survives; the visitor may not have received the answer and will see `day_taken`
   when retrying, and can find the registration by JMBG and e-mail), or it is not (it never happened
   and the visitor got no confirmation). There is no state in which a confirmed registration is
-  lost. With the graceful shutdown that the `event-loop` topic plans (stop accepting, finish
-  requests in progress, exit), even the "no answer" case disappears; `TimeoutStopSec=10` already
-  leaves room for it.
+  lost. With the graceful shutdown of the event loop (#30: stop accepting, finish requests in
+  progress for at most 2 s, exit 0; docs/EVENT_LOOP.md, "Shutdown"), a request that is under way
+  at the signal also gets its answer, unless its client holds it open past those 2 s;
+  `TimeoutStopSec=10` leaves ample room.
 - Requests that arrive during the restart are refused by the kernel (connection refused) for the
   measured gap. Polling visitors simply ask again later (an error doubles the wait, like an answer with nothing new).
 - **Two servers must never run on the same data folder**: each would keep its own copy of the state

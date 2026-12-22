@@ -99,8 +99,6 @@ impl Conns {
         Conns { slots: Vec::new(), free: Vec::new(), head: NONE, tail: NONE, live: 0, max }
     }
 
-    // Only the tests read it.
-    #[allow(dead_code)]
     pub fn len(&self) -> usize {
         self.live
     }
@@ -199,8 +197,6 @@ impl Conns {
     }
 
     /// Tokens of every live connection, for shutdown.
-    // First used by #30 (signals).
-    #[allow(dead_code)]
     pub fn tokens(&self) -> Vec<u64> {
         let mut out = Vec::with_capacity(self.live);
         for (index, slot) in self.slots.iter().enumerate() {
