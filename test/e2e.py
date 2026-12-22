@@ -6,7 +6,7 @@ and checks the whole API over HTTP.
   python3 test/e2e.py path/to/server-binary
 
 Every check prints one line. The exit code is 0 only if all of them pass.
-It needs nothing but the Python standard library.
+It needs nothing but the Python standard library (zbarimg, if installed, adds one more check).
 """
 import calendar
 import http.client
@@ -81,6 +81,45 @@ class Server:
 def cookie_of(headers):
     """`p101=<token>; HttpOnly; ...` -> `p101=<token>`"""
     return headers.get("set-cookie", "").split(";")[0]
+
+
+def qr_read(code):
+    """The text inside a 21x21 QR matrix sent as 126 hex digits (version 1, level M, mask 7).
+    It reads the modules back in placement order and does not use the error-correction bytes."""
+    rows = [int(code[i:i + 6], 16) for i in range(0, 126, 6)]
+    at = lambda r, c: rows[r] >> (20 - c) & 1
+    def function(r, c):  # finder patterns with separators and format information, timing patterns, dark module
+        return (r < 9 and c < 9) or (r < 9 and c > 12) or (r > 12 and c < 9) or r == 6 or c == 6
+    fmt = [at(8, c) for c in (0, 1, 2, 3, 4, 5, 7, 8)] + [at(r, 8) for r in (7, 5, 4, 3, 2, 1, 0)]
+    if fmt != [int(b) for b in "100101010100000"]:
+        return None
+    bits, col, up = [], 20, True
+    while col > 0:
+        if col == 6:
+            col -= 1
+        for r in (range(20, -1, -1) if up else range(21)):
+            for c in (col, col - 1):
+                if not function(r, c):
+                    bits.append(at(r, c) ^ (((r + c) % 2 + (r * c) % 3) % 2 == 0))
+        up, col = not up, col - 2
+    value = lambda start, n: int("".join(map(str, bits[start:start + n])), 2)
+    if len(bits) != 208 or value(0, 4) != 4:
+        return None
+    return bytes(value(12 + 8 * i, 8) for i in range(value(4, 8))).decode()
+
+
+def qr_pgm(code, scale=8, quiet=4):
+    """The same matrix as a greyscale image (PGM) with a quiet zone, for an external decoder."""
+    rows = [int(code[i:i + 6], 16) for i in range(0, 126, 6)]
+    side = 21 + 2 * quiet
+    out = bytearray(b"P5\n%d %d\n255\n" % (side * scale, side * scale))
+    for r in range(side):
+        line = bytearray()
+        for c in range(side):
+            dark = quiet <= r < quiet + 21 and quiet <= c < quiet + 21 and rows[r - quiet] >> (20 - (c - quiet)) & 1
+            line += (b"\x00" if dark else b"\xff") * scale
+        out += bytes(line) * scale
+    return bytes(out)
 
 
 def raw(port, payload, read=True):
@@ -166,6 +205,25 @@ def run(srv):
     ana_cookie, ana_code = cookie_of(h), d.get("code", "")
     check("cookie is HttpOnly and limited to /api/mine", "httponly" in h.get("set-cookie", "").lower() and "Path=/api/mine" in h.get("set-cookie", ""), h.get("set-cookie"))
 
+    print("QR code")
+    qr = reg.get("qr", "")
+    try:
+        int(qr, 16)
+        is_hex = True
+    except ValueError:
+        is_hex = False
+    check("the registration carries a QR matrix of 126 hex digits", len(qr) == 126 and is_hex, qr)
+    qr_text = f'{reg.get("num")} {reg.get("ref")}'
+    check("the QR code holds the start number and the payment reference, nothing else",
+          is_hex and len(qr) == 126 and qr_read(qr) == qr_text, (qr_read(qr) if is_hex and len(qr) == 126 else None, qr_text))
+    if shutil.which("zbarimg") is not None and is_hex and len(qr) == 126:
+        decoded = subprocess.run(["zbarimg", "-q", "--raw", "-"], input=qr_pgm(qr), capture_output=True).stdout.decode().strip()
+        check("an independent decoder reads the QR code (zbarimg)", decoded == qr_text, decoded)
+    elif shutil.which("zbarimg") is None:
+        print("  skip an independent decoder reads the QR code (zbarimg is not installed)")
+    else:
+        check("an independent decoder reads the QR code (zbarimg)", False, qr)
+
     status, _, d = srv.json("POST", "/api/register", {**ANA, "race": "10", "shirt": "M"})
     check("second registration on the same day is rejected", (status, d["error"]) == (409, "day_taken"), (status, d))
     status, h, d = srv.json("POST", "/api/register", {**ANA, "race": "42", "shirt": "L"})
@@ -180,6 +238,7 @@ def run(srv):
     check("changed state answers 200 with a new ETag", status == 200 and h2["etag"] != etag, (status, h2.get("etag")))
     check("the list shows number, name and race only", [101, "Ana Petrović", 0] in s["list"] and len(s["list"]) == 3, s["list"])
     check("no JMBG or e-mail leaks into the public state", ANA["jmbg"] not in json.dumps(s) and "example.rs" not in json.dumps(s))
+    check("the public state has no QR data", b'"qr"' not in srv.request("GET", "/api/state")[2])
 
     print("own registrations")
     both = f"{ana_cookie}; {ana_cookie2}"
@@ -192,6 +251,10 @@ def run(srv):
     check("receipt is refused without the cookie", srv.request("GET", "/api/mine/receipt/101")[0] == 403)
     status, _, found = srv.json("POST", "/api/lookup", {"jmbg": ANA["jmbg"], "email": ANA["email"]})
     check("lookup by JMBG and e-mail finds both", status == 200 and len(found) == 2, found)
+    check("own registrations carry the same QR matrix",
+          any(m["num"] == 101 and m.get("qr") == reg.get("qr") for m in mine), mine)
+    check("a lookup answer has no QR matrix (it encodes the payment reference)",
+          len(found) == 2 and all("qr" not in f for f in found), found)
     check("lookup with the wrong e-mail finds nothing", srv.json("POST", "/api/lookup", {"jmbg": ANA["jmbg"], "email": "x@example.rs"})[2] == [])
     section_lookup(srv)
 

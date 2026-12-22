@@ -91,11 +91,12 @@ python3 test/fill.py empty    # cancel what the script registered
 |---|---|
 | `GET /` | the page |
 | `GET /api/state` | races and the public start list; `ETag` and `304` when nothing changed; with `FAKE_NOW` it ends with `"skew":<seconds>` |
-| `POST /api/register` (`name, jmbg, email, race, shirt`) | `201` with the registration, the cancellation code and the receipt; sets the cookie |
-| `GET /api/mine` | registrations this device holds a cookie for |
+| `POST /api/register` (`name, jmbg, email, race, shirt`) | `201` with the registration with its QR matrix (`qr`: 21 rows as 6 hex digits each), the cancellation code and the receipt; sets the cookie |
+| `GET /api/mine` | registrations this device holds a cookie for, each with its QR matrix (`qr`: 21 rows as 6 hex digits each) |
 | `POST /api/mine/cancel` (`num`, optional `code`) | cancels a registration |
 | `GET /api/mine/receipt/<num>` | the receipt as a text file |
 | `POST /api/lookup` (`jmbg, email`) | all registrations of one person, with status (`open`, `locked`, `finished`); `400 bad_jmbg` / `bad_email` for a malformed field |
+| `POST /api/lookup` (`jmbg, email`) | all registrations of one person, with status (without `qr`) |
 
 Errors are JSON with a short code, for example `{"error":"day_taken"}`; the front end turns codes
 into Serbian text. The user interface is in Serbian; code, comments and documentation are in English.
