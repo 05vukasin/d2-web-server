@@ -44,7 +44,7 @@ RUNS = 3  # loads per viewport; every key that does not end in _ms must repeat e
 
 # Limits for `cost --check`, at 390x844 (plus the two overflow keys at 320x568, below).
 # A number may not exceed its limit; a key set to True must be true. Every limit is the value
-# measured when the harness was added (docs/CLIENT_COST.md). A change that improves a number
+# measured last (docs/CLIENT_COST.md, "Changes"). A change that improves a number
 # tightens its limit in the same pull request, so the improvement cannot be lost by accident.
 BUDGET = {
     "page_bytes": 36625, "page_bytes_gz": 13985, "script_bytes": 24014, "script_bytes_gz": 10119,

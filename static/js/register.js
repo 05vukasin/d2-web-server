@@ -21,9 +21,9 @@ form.addEventListener('submit',async e=>{
   catch{err.textContent='Nema veze sa serverom.';shake();return}
   if(!res.ok){err.textContent=errText(d.error);shake();return}
   const p=d.registration,r=races[race];fresh=p.num;hasMine.set(true);
-  const digits=textCells(String(p.num),0,0);
+  const digits=cellPath(textCells(String(p.num),0,0),String(p.num).length*6,8);
   done.innerHTML=`<svg viewBox="0 0 ${String(p.num).length*6} 8" shape-rendering="crispEdges" role="img" aria-label="Startni broj ${p.num}">
-    <g fill="var(--shade)" transform="translate(1 1)">${digits.map(c=>rect(c)).join('')}</g><g fill="${r.c}">${digits.map(c=>rect(c)).join('')}</g></svg>
+    <path d="${digits}" fill="var(--shade)" transform="translate(1 1)"/><path d="${digits}" fill="${r.c}"/></svg>
     <p>${esc(p.name).toUpperCase()}</p><p>${r.km} KM · ${r.day} · MAJICA ${p.shirt}</p>
     <p>${p.fee?'STARTNINA SE PLAĆA':'BEZ STARTNINE'}</p>
     <div class="center"><a class="chip px" id="txt" download="potvrda-${p.num}.txt" href="data:text/plain;charset=utf-8,${encodeURIComponent(d.receipt)}">POTVRDA .TXT</a></div>

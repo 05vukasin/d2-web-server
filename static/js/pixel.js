@@ -12,7 +12,9 @@ Q:'.XXX.X...XX...XX...XX.X.XX..X..XX.X',' ':'...................................
 const cells=(ch,ox,oy)=>{const out=[];[...G[ch]].forEach((v,i)=>{if(v==='X')out.push([ox+i%5,oy+(i/5|0)])});return out};
 const rect=([x,y],c)=>`<rect x="${x}" y="${y}" width="1.02" height="1.02"${c?` fill="${c}"`:''}/>`;
 const textCells=(s,ox,oy)=>[...s].flatMap((ch,i)=>cells(ch,ox+i*6,oy));
-const runs=(set,W,H,ox,oy)=>{let d='';for(let y=0;y<H;y++){let x=0;while(x<W){if(set[y*W+x]){let s=x;while(x<W&&set[y*W+x])x++;d+=`M${s+ox} ${y+oy}h${x-s}v1h${s-x}z`}else x++}}return d};
+const runs=(set,W,H,ox,oy,pad=0)=>{let d='';for(let y=0;y<H;y++){let x=0;while(x<W){if(set[y*W+x]){let s=x;while(x<W&&set[y*W+x])x++;d+=`M${s+ox} ${y+oy}h${x-s+pad}v${1+pad}h${s-x-pad}z`}else x++}}return d};
+/* cells -> one path. The pad keeps the small overlap the single rectangles had, so the pixels come out the same. */
+const cellPath=(cs,W,H,pad=.02)=>{const m=new Uint8Array(W*H);for(const [x,y] of cs)m[y*W+x]=1;return runs(m,W,H,0,0,pad)};
 
 /* pixel shape: a mask, a few bites out of the border, a stepped outline, loose pixels around */
 function shape(wc,hc,seed,inside,erode=.14){
@@ -41,13 +43,18 @@ const svgShape=(s,o)=>`<svg viewBox="${-s.m} ${-s.m} ${s.W} ${s.H}" shape-render
   <path d="${s.deb}" fill="${o.deb}" class="free"/></svg>`;
 
 /* capsule button with pixel text */
+/* The shine strip is white at 40 % over the button colour. It used to be a group of cells with
+   opacity .4, which the browser blends as a layer; one element with opacity .4 is blended directly
+   and comes out one step darker in one channel. So the strip is opaque, in the colour the layer
+   gave (read from screenshots), and nothing needs blending. */
+const SHINE={'#ff2e88':'#ff82b7','#ffd400':'#ffe566'};
 function pixelButton(label,fill,seed){
   const tw=label.length*6-1,wc=tw+10,hc=13,rad=6.5;
   const inside=(x,y)=>{const cx=x+.5<rad?rad:x+.5>wc-rad?wc-rad:x+.5;return (x+.5-cx)**2+(y+.5-hc/2)**2<=rad*rad};
   const s=shape(wc,hc,seed,inside,.1);
-  const shine=Array.from({length:wc-12},(_,i)=>rect([6+i,2],'#fff')).join('');
-  const txt=textCells(label,Math.round((wc-tw)/2),3).map(c=>rect(c)).join('');
+  const shine=`<rect x="6" y="2" width="${wc-12+.02}" height="1.02" fill="${SHINE[fill]}"/>`;
+  const txt=`<path d="${cellPath(textCells(label,Math.round((wc-tw)/2),3),wc,hc)}" fill="#121826"/>`;
   return svgShape(s,{fill,line:'var(--shade)',shadow:'var(--shade)',deb:'var(--yel)',size:`style="width:calc(${s.W}*var(--cell))"`,
-    inner:`<g opacity=".4">${shine}</g><g fill="#121826">${txt}</g>`});
+    inner:shine+txt});
 }
 

@@ -3,7 +3,9 @@ const dlg=$('dlg'),form=$('form'),done=$('done'),qrv=$('qrv'),pick=$('pick'),siz
 let race=-1,size='';
 const go=$('go'),submit=$('submit');
 const mineList=()=>people.filter(p=>p.mine);
-function setGo(){const m=mineList().length>0;go.innerHTML=pixelButton(m?'MOJ QR':'PRIJAVA',m?'#ffd400':'#ff2e88',5);go.setAttribute('aria-label',m?'Moj QR kod':'Prijava')}
+/* the button is rebuilt only when its label changes */
+let goLabel='';
+function setGo(){const m=mineList().length>0,l=m?'MOJ QR':'PRIJAVA';if(l===goLabel)return;goLabel=l;go.innerHTML=pixelButton(l,m?'#ffd400':'#ff2e88',5);go.setAttribute('aria-label',m?'Moj QR kod':'Prijava')}
 setGo();
 submit.innerHTML=pixelButton('POTVRDI','#ffd400',9);
 sizes.innerHTML=['S','M','L','XL'].map(s=>`<button type="button" class="chip px" aria-pressed="false">${s}</button>`).join('');

@@ -264,3 +264,39 @@ on top of 310f6b7 (46 runners), the same at all three sizes unless noted:
 keys that "my registrations" (#17) had already raised above the baseline on main before this
 change (`style_bytes`, `nodes_dialog`, `anims`, `anims_dialog`, `small_targets` with `me`), so that
 `--check` passes again; those are not changed by this task.
+## Changes
+
+Each change that moves a number adds a row here and sets `BUDGET` in `test/front.py` to the values
+it measured.
+
+### #103: logo and pixel buttons as paths
+
+The logo, the two pixel buttons and the start number in the confirmation used one SVG `<rect>` per
+pixel cell. Now `cellPath` (`static/js/pixel.js`) joins the cells of a picture into one `<path>`
+of horizontal strips, padded by 0.02 cell like the old rectangles: the logo is 7 groups of two
+paths (21 elements, 22 while the pink sparkle is shown), each button is 7 elements (the `<svg>`,
+4 capsule paths, the shine and the letters), and `setGo()` rebuilds the button only when its label
+changes. Measured at 390x844 with `./scripts/dev.sh front cost`, before on commit d752457 (which
+already holds the merges after the baseline, hence 3,382 and not 3,371 elements):
+
+| Key | before | after |
+|---|---:|---:|
+| `page_bytes` | 35798 | 36198 |
+| `page_bytes_gz` | 13691 | 13852 |
+| `script_bytes` | 23423 | 23823 |
+| `script_bytes_gz` | 9822 | 9981 |
+| `nodes` | 3382 | 2882 |
+| `svg_nodes` | 3132 | 2632 |
+| `inner_load` | 294864 | 264817 |
+| `nodes_dialog` | 5988 | 5487 |
+
+All other keys are unchanged. `BUDGET` also takes the values of the keys that the merges between
+the baseline and d752457 moved without updating it. Higher: `style_bytes` 9443, `style_bytes_gz`
+3023, `anims` 58, `anims_dialog` 114, `small_targets` 1 (`me`), `small_targets_own` 2 (`cx`,
+`me`); d752457 itself fails `--check` on these. Lower: `inner_click` 129168, `inner_dialog` 142716.
+
+The screenshots of d752457 and of this change are identical in every file where the code decides
+the pixels. `front diff` still reports differences in two kinds of file, and two runs of the same
+code show them too: the `qr` scenes (the QR code holds a code that is random on every run) and,
+now and then, a `dialog` or `error` scene (the e-mail field and the error line in light theme, and
+the shake of the submit button, which is a script animation that reduced motion does not stop).
