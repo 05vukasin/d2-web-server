@@ -73,6 +73,7 @@ python3 test/fill.py empty    # cancel what the script registered
 | `src/model.rs` | races, shirts, a registration |
 | `src/receipt.rs` | the text receipt (Serbian) |
 | `src/qr.rs` | the QR code for the cash desk: one fixed symbol, encoder and tests |
+| `test/qr_lab.py`, `docs/QR.md` | the QR code explained step by step; checks against qrencode, zbar and ZXing, and the mask measurement |
 | `src/jmbg.rs`, `src/date.rs`, `src/crypto.rs` | control digit, calendar and Belgrade time, SHA-256 and random tokens |
 | `static/` | the front end: a skeleton (`index.html`) plus modules in `css/` and `js/`, joined at build time by `build.rs` into one document, no framework, no web fonts (see `docs/FRONTEND.md`) |
 | `src/bin/loadgen/`, `docs/LOADGEN.md` | the load generator, a second binary that shares no code with the server |
