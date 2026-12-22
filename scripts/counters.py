@@ -238,7 +238,7 @@ def held(args, partial):
             hold.kill()
             hold.wait()
             raise RuntimeError(f"loadgen hold: {ready.strip()}")
-        # The server closes a silent connection after 3 seconds once a worker reaches it: read soon.
+        # The server closes a silent connection 5 to 6 seconds after accept (DEADLINE_SECS): read soon.
         time.sleep(0.3)
         anon2, fds2 = harness.proc_status(srv.pid)["RssAnon"], harness.fd_count(srv.pid)
         hold.communicate(timeout=30)

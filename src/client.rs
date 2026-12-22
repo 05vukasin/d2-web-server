@@ -21,7 +21,7 @@ use crate::request::Request;
 static TRUSTED_PROXY: OnceLock<Option<IpAddr>> = OnceLock::new();
 
 /// Reads `TRUSTED_PROXY` and prints which mode is active. Called once by `main`, before the
-/// workers start. A value that is not one IP address stops the server with exit code 2, like a
+/// loops start. A value that is not one IP address stops the server with exit code 2, like a
 /// malformed `FAKE_NOW`: guessing would either trust nobody or trust the wrong machine.
 pub fn configure() {
     let proxy = match std::env::var("TRUSTED_PROXY") {

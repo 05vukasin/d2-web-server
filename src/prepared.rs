@@ -296,7 +296,7 @@ fn trim(mut s: &[u8]) -> &[u8] {
 }
 
 // ---------------------------------------------------------------------------------------------
-// 5. Set, Published, Reader: all prepared responses of one state, shared by every worker
+// 5. Set, Published, Reader: all prepared responses of one state, shared by every thread
 // ---------------------------------------------------------------------------------------------
 
 /// All prepared responses that belong to one state of the application. Immutable once published:
@@ -345,7 +345,7 @@ impl Set {
 
 /// The current set, shared by all threads.
 ///
-/// `current` holds the set itself; `generation` counts the publishes. A worker compares the
+/// `current` holds the set itself; `generation` counts the publishes. A reader compares the
 /// generation with the one it saw last, and only when they differ does it take the mutex.
 /// Readers therefore write nothing to this shared memory on an ordinary request.
 pub struct Published {
@@ -377,15 +377,15 @@ impl Published {
         // is sure to find the new set.
         self.generation.fetch_add(1, Ordering::SeqCst);
         drop(current);
-        // The old set is freed here, outside the lock, if no worker still holds it.
+        // The old set is freed here, outside the lock, if no reader still holds it.
         drop(old);
     }
 }
 
-/// One per worker thread: its own pointer to the set it last saw.
+/// One per event loop (and one per helper job): its own pointer to the set it last saw.
 ///
-/// A worker that serves nothing keeps its old set alive until its next request. So at most
-/// (workers + 1) sets exist at once; one set is about 40 KB today (the page 35 KB, the state up
+/// A loop that serves nothing keeps its old set alive until its next request. So at most
+/// (loops + helpers + 1) sets exist at once; one set is about 40 KB today (the page 35 KB, the state up
 /// to 2.8 KB; the page is shared between sets, so most sets are much smaller).
 pub struct Reader {
     seen: u64,

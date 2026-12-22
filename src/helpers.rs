@@ -23,7 +23,7 @@
 //! never sees the loop's buffers nor the socket. The answer comes back as an `Output` that the
 //! helper built and hands over. The socket stays in the loop's table the whole time: only the
 //! loop ever reads or writes a socket. `App` is shared through an `Arc` and guarded by its own
-//! locks, exactly as with the workers of the thread pool.
+//! locks, which were made for many threads.
 //!
 //! One `Helpers` can serve several loops (#31, one loop per core): each loop makes its own
 //! `Mailbox`, and every job carries the mailbox of the loop it came from (`reply_to`).
@@ -211,8 +211,8 @@ fn next_job(shared: &Shared) -> Option<Job> {
 ///
 /// A helper must answer every job it takes, a panicking one too: the connection waits in state
 /// `Handling` with no deadline, so a missing answer would hold it for ever. The panic policy is
-/// that of `pool::serve_guarded`: the client gets the fixed 500, and if the panic left a lock of
-/// the shared state poisoned, the server stops so that a restart replays the journal.
+/// that of `stop_if_poisoned`: the client gets the fixed 500, and if the panic left a lock of the
+/// shared state poisoned, the server stops so that a restart replays the journal.
 fn work(shared: &Shared, handle: &Handle, poisoned: &Poisoned) {
     // The lock is released inside `next_job`, before the work starts.
     while let Some(job) = next_job(shared) {
@@ -222,17 +222,40 @@ fn work(shared: &Shared, handle: &Handle, poisoned: &Poisoned) {
         };
         job.reply_to.put(job.token, output);
         if panicked {
-            if poisoned() {
-                eprintln!("fatal: a request panicked while changing shared state; stopping so that a restart replays the journal");
-                std::process::abort();
-            }
+            stop_if_poisoned(poisoned());
             eprintln!("a request handler panicked on a helper thread; its client gets 500, the helper carries on");
         }
     }
 }
 
-/// The handle `main` gives the helpers: the answer to one complete request, exactly as a worker
-/// of the thread pool builds it (`http::answer_dynamic`).
+/// The panic policy of the server: one request dies, the server stops only if shared state is
+/// poisoned. The loop (`advance_guarded` in src/event_loop.rs) and a helper (`work` above) catch a
+/// panic around one request, answer the fixed 500 if they still can, and then call this with
+/// `App::poisoned()`.
+///
+/// - A panic that left every lock clean touched nothing shared. The request's own data was
+///   dropped while the stack unwound; the thread carries on with the next one. One input that
+///   panics costs one connection, never the site.
+/// - A panic while a thread held one of the locks of `App` poisons that lock. The data behind
+///   it may be half-changed (a journal line written, the state not yet updated), and every later
+///   `unwrap()` on that lock would panic too: the process would stay alive and answer nobody. So
+///   the server stops at once with `abort()`, and a restart replays the journal, which holds every
+///   change that was ever acknowledged (each line is synced before the change takes effect).
+///   `abort()` skips destructors; nothing is lost by that, for the same reason. The systemd unit
+///   restarts the service after an abort (`deploy/guest/d2.service`).
+///
+/// `AssertUnwindSafe` at the two catches is a promise to the compiler: "if this panics, we check
+/// ourselves that nothing shared was left broken". `App::poisoned()` is that check. The message of
+/// the panic and its source line are printed by the standard panic hook before the line below.
+pub fn stop_if_poisoned(poisoned: bool) {
+    if poisoned {
+        eprintln!("fatal: a request panicked while changing shared state; stopping so that a restart replays the journal");
+        std::process::abort();
+    }
+}
+
+/// The handle `main` gives the helpers: the answer to one complete request
+/// (`http::answer_dynamic`), the same function the loop calls for what does not wait.
 ///
 /// The request is parsed again from its bytes. That costs about a microsecond, next to the
 /// milliseconds of the work itself, and it spares an owned copy of every parsed field.

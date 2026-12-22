@@ -258,8 +258,10 @@ def warm_up(port):
 def wait_until_settled(pid, quiet=0.3, limit=3.0):
     """Waits until the thread count of `pid` has not changed for `quiet` seconds (at most `limit`).
     The server accepts connections as soon as it has bound its port, before it has started all
-    of its workers, so a reading taken at once caught anywhere from 5 to 17 threads and 364 to
-    468 kB of anonymous memory (measured, 12 runs). A budget needs the state after start-up."""
+    of its threads (the helpers, and the loops after the first), so a reading taken at once can
+    catch fewer of them. (With the thread pool this program had until #32 it caught anywhere from
+    5 to 17 threads and 364 to 468 kB of anonymous memory, measured in 12 runs.) A budget needs the
+    state after start-up."""
     deadline = time.monotonic() + limit
     last, since = None, time.monotonic()
     while time.monotonic() < deadline:

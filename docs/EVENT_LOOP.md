@@ -3,17 +3,18 @@
 `src/event_loop.rs` serves many connections from one thread, and hands the few requests that may
 wait (a registration's fsync, a log-in's password hash) to two helper threads (`src/helpers.rs`,
 section "Helper threads" below). `LOOPS` such loops run side by side, one per core by default,
-sharing one listening socket (section "Several loops"). It is the default; `IO=threads` selects the
-earlier pool of 16 workers (`src/pool.rs`), kept until a measured comparison decides which of the
-two stays (#32).
+sharing one listening socket (section "Several loops"). It is the only way the server serves
+connections: the pool of 16 blocking worker threads it replaced stayed beside it (`IO=threads`)
+until the two were compared, and was removed then (#32, section "Before and after").
 
 Until the section "Several loops", everything is said of one loop; each of several does exactly the
 same with its own connections.
 
 ## Why
 
-A worker of the pool sleeps inside `read` on one socket. Sixteen clients that connect and send
-nothing hold all sixteen workers, and the next real client waited 2.6 s (docs/BASELINE.md). The
+A blocking server has a thread sleep inside `read` on one socket. In the thread pool this program
+had before (16 workers, removed in #32), sixteen clients that connect and send nothing held all
+sixteen workers, and the next real client waited 2.6 s (docs/BASELINE.md). The
 loop sleeps inside `epoll_wait` on all sockets at once and the kernel wakes it only for sockets that
 have something to do, so a silent connection costs one slot of the connection table (88 B,
 `src/conns.rs`) and a descriptor, not a thread. Measured by `test/conns.py`: with 32 silent
@@ -54,7 +55,7 @@ accept -> Reading --request complete--> answer ----------> write --all sent--> c
   request that arrives whole (nearly all) is parsed and answered straight from that buffer. A
   *short read*, a request in pieces, is copied into a buffer of its own connection (the only
   allocation of the loop, and only then) and parsed again from its start after every piece.
-- **Answering** calls what a worker calls: `http::answer_prepared`, else `http::answer_dynamic`. The
+- **Answering** calls `http::answer_prepared`, else `http::answer_dynamic` (src/http.rs). The
   first write is tried at once, without waiting for "writable": a new connection's send buffer is
   empty, and the first write took 2.6 MB on loopback, so nearly every answer leaves in one call.
 - **Writing.** A *short write* is normal on a non-blocking socket: the kernel took what fitted, the
@@ -133,7 +134,7 @@ gives its own buffer away (`mem::take`). The helper parses those bytes again (ab
 next to milliseconds of work) and builds the whole answer into a buffer it owns, which it hands to
 the mailbox. The socket never leaves the loop's table: only the loop reads and writes sockets, so
 no socket is ever shared between threads. `App` is shared through an `Arc` and guarded by its own
-locks, as it always was with the thread pool's workers.
+locks, which were made for many threads.
 
 **How the answer gets back.** The mailbox is a list behind a mutex plus an `eventfd`
 (`sys::Waker`), which the loop watches with epoll like a socket. A helper pushes `(token, answer)`
@@ -173,7 +174,7 @@ registration waits for a hash, but the loop and every prepared answer do not.)
 **Panics.** A helper catches a panic of its handler, puts the fixed 500 in the mailbox (a missing
 answer would hold the connection in Handling for ever, since it has no deadline) and carries on; if
 the panic left a lock of `App` poisoned, it then stops the server (`abort`) so that a restart
-replays the journal: the rule of `pool::serve_guarded`.
+replays the journal: the rule of `helpers::stop_if_poisoned` ("Panics" below).
 
 **Several loops (#31).** `Helpers` is not tied to one loop. Each loop has its own `Mailbox` (made
 by `main`, in `event_loop::Loops`) and registers its eventfd in its own epoll; every job carries the
@@ -277,10 +278,6 @@ helper makes 5 to leave its thread, and the one that drops the last `App` 2 more
 journal and the data folder (whose lock goes with it). The executable grew by 5,832 B
 (705,712 -> 711,544 B), within the limit of `scripts/footprint.budget`.
 
-**`IO=threads`** keeps its old behaviour on purpose: it never calls `watch_signals`, so SIGTERM and
-SIGINT still kill it at once (exit by signal, -15 for Python's `returncode`). That path is only
-kept until the comparison of #32 removes one of the two.
-
 **The checks** (`test/conns.py`, section "shutdown", each on a server of its own): an idle server
 exits 0 within 1 s of SIGTERM and of SIGINT and prints the shutdown line; a silent connection is
 closed within 0.5 s of the signal; with a half-sent request holding the server open, a connection
@@ -293,8 +290,8 @@ started on the same folder right after the exit opens it and lists the start num
 ## Several loops
 
 One loop uses one core. On the one-core reference machine that is everything, but the development
-laptop has 16, and there the pool of 16 workers answered about twice as many requests as one loop
-(maintainer's measurement, #31): fifteen cores stood idle. So `LOOPS` loops run side by side, each
+laptop has 16, and there the thread pool of the time (16 workers, removed in #32) answered about
+twice as many requests as one loop (maintainer's measurement, #31): fifteen cores stood idle. So `LOOPS` loops run side by side, each
 on a thread of its own: loop 0 on the main thread, loops 1 to n-1 on threads named `loop-1`, ...
 with a 256 KB stack. This is how nginx is built: one worker per core, sharing the listening socket.
 
@@ -302,7 +299,8 @@ with a 256 KB stack. This is how nginx is built: one worker per core, sharing th
 
 `LOOPS` sets the number; the default is `std::thread::available_parallelism()`, the cores this
 process may run on (it counts the CPU affinity set with `taskset` and a cgroup quota too): 1 on the
-reference machine, so it runs exactly what it ran before, and 16 on the laptop. For a measurement
+reference machine, so it runs exactly what it ran before, and 16 on the laptop (why this default:
+"The default number of loops" below). For a measurement
 the number is set explicitly, so the load generator keeps cores of its own, for example
 `LOOPS=4 taskset -c 0-3 ./.bin/server` and the load generator on the other cores. A value that is not
 a whole number from 1 to 256 stops the server with exit code 2. The server prints
@@ -314,6 +312,49 @@ and on a CI runner with fewer cores; a default that follows the core count would
 and `proc.rss_anon` differ from one machine to the next. `LOOPS=4 ./scripts/dev.sh counters`
 measures four. `test/e2e.py` passes `LOOPS` on when it is set, and `test/conns.py` runs every one of
 its sections with `LOOPS=1` and again with `LOOPS=4`.
+
+### The default number of loops
+
+The default stays one loop per core the process may run on. The evidence is the maintainer's
+indicative comparison recorded on #32 (the development laptop, 16 logical cores, the load generator
+on the same machine, 64 connections, 4 s per run, two rounds; not the final benchmark):
+
+| Loops | `state-304` requests/s | p99 | page requests/s | p99 |
+|---|---|---|---|---|
+| one per core (16) | 72,000 to 85,000 | 6.4 to 7.7 ms | 66,000 to 78,000 | 7.6 to 8.4 ms |
+| 8 | 72,000 to 83,000 | 6.0 ms | 64,000 to 72,000 | 3.1 to 5.6 ms |
+| 4 | 62,000 to 73,000 | 2.1 to 2.4 ms | 57,000 to 66,000 | 2.1 to 2.4 ms |
+| 2 | 50,000 to 53,000 | 1.4 to 1.6 ms | 47,000 to 50,000 | 1.6 ms |
+| 1 | 27,000 to 31,000 | 2.7 to 3.4 ms | 33,000 | 2.6 ms |
+| (the pool of 16 workers, for comparison) | 71,000 to 77,000 | 2.0 ms | 65,000 to 76,000 | 2.0 to 2.4 ms |
+
+Pinned to one core, the shape of the reference machine, one loop and the pool both answered about
+30,000 requests/s, the loop with the better 99th percentile (3 ms against 5 ms).
+
+Why one per core, and not a fixed number:
+
+- **Throughput grows with the loops up to the cores.** Fewer loops than cores leave cores idle: 4
+  loops answered about a sixth less than 16, 1 loop about a third. A server that owns its machine
+  should use all of it.
+- **The 99th percentile that is worse with one loop per core is a cost of sharing the cores.** In
+  that row 16 loops and the load generator's 64 connections compete for the same 16 cores, so a
+  loop is sometimes descheduled with connections it has already accepted, and those wait for it.
+  With 4 loops the load generator has twelve cores to itself and the loops are never pushed off
+  theirs. On a machine where the server runs alone (the guest it is deployed on, the final
+  benchmark with isolated resources) there is no one to compete with.
+- **When the server must share, the default follows the share.** `available_parallelism` counts
+  the CPU affinity and a cgroup quota, so `taskset -c 0-3 ./.bin/server`, or `CPUAffinity=` or
+  `CPUQuota=` in a systemd unit, gives 4 loops without setting `LOOPS`: exactly the 4-loop row,
+  with its 2 ms 99th percentile. `LOOPS` remains for the case where the two should differ.
+- **On the one-core reference machine the default is 1**, which is the measured best there.
+- **A fixed number would be a guess tuned to this laptop.** 4 would leave cores idle on a larger
+  machine, and on a two-core guest it would run four loops on two cores: the oversubscription that
+  costs the 99th percentile above.
+
+Each loop beyond the first costs about 26 kB and two descriptors ("What it costs" below), which
+does not change the choice. The numbers that must not depend on the machine (`scripts/footprint.py`,
+`scripts/harness.py` and so `./scripts/dev.sh counters`) set `LOOPS=1` themselves, and
+`test/conns.py` runs with `LOOPS=1` and `LOOPS=4`, so no check or budget sees the default.
 
 ### How several threads accept on one port
 
@@ -367,7 +408,7 @@ whichever loop is waiting.
   Holding its own clone until its own shutdown step means the descriptor number stays the
   listener's for as long as the loop might use it (once the last clone is dropped, the number could
   be given to a new file).
-- **`App`**, through an `Arc`, exactly as the pool's 16 workers shared it. The prepared responses:
+- **`App`**, through an `Arc`. The prepared responses:
   each loop has its own `prepared::Reader`, its own pointer to the published set. A request reads
   one shared counter (the generation) and, only when it changed, takes the mutex for a pointer
   copy. A set is never changed after it is published, so any number of loops can read it at once.
@@ -464,13 +505,21 @@ connections made.
 
 ## Panics
 
-A panic while one connection is handled is caught around that connection, as in
-`pool::serve_guarded`: it gets the fixed 500 if nothing was sent to it yet and is closed. If the
-panic left a lock of the shared state poisoned, the server stops (`abort`) and a restart replays the
-journal. Without the catch, a panic would end the loop thread, which is the whole server. A panic
+A panic while one connection is handled is caught around that connection (`advance_guarded`): it
+gets the fixed 500 if nothing was sent to it yet and is closed. If the panic left a lock of the
+shared state poisoned, the server stops (`abort`, in `helpers::stop_if_poisoned`, the one place the
+rule is written) and a restart replays the journal. Without the catch, a panic would end the loop thread, which is the whole server. A panic
 on a helper thread follows the same rule ("Helper threads" above). A panic that escaped this catch
 on one of several loops, or a failure of epoll itself, ends the process (`main`), rather than let
 the server go on with one loop fewer.
+
+The checks: a helper whose job panics with no lock held answers 500 and serves the next job
+(`helpers::tests::a_panicking_job_still_answers`); a helper job that panics while it holds the state
+lock, after writing a journal line, ends a child process with SIGABRT and the fatal line, and a
+restart on the same folder brings back every acknowledged registration
+(`store::tests::a_panic_under_a_lock_stops_the_server_and_the_journal_brings_it_back`). The loop's
+catch is the same three lines around `advance`; nothing in the server can make a loop's request
+panic on purpose, so it has no test of its own.
 
 ## The constants
 
@@ -482,7 +531,7 @@ the server go on with one loop fewer.
 | `TOKEN_WAKER` | `u64::MAX - 1`: the mailbox's eventfd | `src/event_loop.rs` |
 | `TOKEN_SIGNAL` | `u64::MAX - 2`: the signalfd | `src/event_loop.rs` |
 | `GRACE_SECS` | 2: how long requests in flight may finish after a signal | `src/event_loop.rs` |
-| `LOOPS` | event loops; default `available_parallelism()` (environment variable) | `src/main.rs` |
+| `LOOPS` | event loops; default `available_parallelism()`, one per core ("The default number of loops") (environment variable) | `src/main.rs` |
 | `MAX_LOOPS` | 256: the most `LOOPS` may ask for | `src/main.rs` |
 | `LOOP_STACK` | 256 KB: the stack of `loop-1`, `loop-2`, ... (loop 0 is the main thread) | `src/main.rs` |
 | `HELPERS` | 2 threads, `helper-0` and `helper-1`, 256 KB stack each | `src/helpers.rs` |
@@ -491,17 +540,30 @@ the server go on with one loop fewer.
 | `MAX_CONNS` | 16,384, for all loops together (environment variable) | `src/main.rs` |
 | spare descriptors | 64, plus 2 per loop | `src/main.rs` |
 
-## Numbers (deterministic, measured for #28 and again for #29)
+## Before and after (#32)
 
-| | Event loop | `IO=threads` |
+Until #32 the program held both designs: the event loop, and the pool of 16 blocking worker threads
+it replaced (`IO=threads`, `src/pool.rs`), so that the two could be measured in the same build under
+the same conditions. The comparison is recorded in the comment of #32; the pool was not faster
+anywhere it was measured, so it was removed. The commit before the removal is tagged
+`both-io-paths`, should the final benchmark ever say otherwise. The right-hand column is history:
+it describes code that no longer exists.
+
+| | Event loop (now) | Thread pool (until #32) |
 |---|---|---|
-| system calls per prepared request (`./scripts/dev.sh counters`) | 6.0 (6.0 before #29) | 10.0 |
-| system calls of one registration (`strace -f -c`, difference of two runs) | 16 (10 before #29) | |
-| system calls of one log-in (the same) | 13 (7 before #29) | |
-| threads | 3 with `LOOPS=1`: the loop and two helpers (1 before #29); `LOOPS` + 2 in general | 17 |
-| `RssAnon` after start (`footprint`) | 292 kB (272 kB before #29) | 596 kB |
-| allocations of a prepared answer, whole turn of the loop included | 0 | 0 (the worker) |
+| connections being served at once | up to `MAX_CONNS` (16,384), every one of them read | 16, one per worker; the rest wait in a channel |
+| a registration behind silent clients (`test/conns.py`; #32 comment) | 201 in about 0.001 s behind 32 | 5.8 s behind 32; 2.6 s behind 16 (docs/BASELINE.md) |
+| threads | 3 with `LOOPS=1` (the loop and two helpers), `LOOPS` + 2 in general | 17 (main + 16 workers) |
+| `RssAnon` after start (`footprint`, `LOOPS=1`) | 360 to 364 kB (the same as with both paths in the program) | 596 kB (measured for #28) |
 | server memory per silent connection (`footprint conn`, 10,000 connections) | 97 B, every one being read | 48 B, a queue entry; only 16 are being read |
+| listen backlog | 4,096 (`BACKLOG`, capped by `somaxconn`) | the same socket, 4,096 (`std`'s 128 at docs/BASELINE.md) |
+| system calls per prepared request (`./scripts/dev.sh counters`) | 6.0 | 10.0 (four `futex` to hand over and wake a worker, two `setsockopt` for its timeouts) |
+| system calls of one registration (`strace -f -c`, difference of two runs) | 16 (10 before the helpers of #29) | |
+| system calls of one log-in (the same) | 13 (7 before #29) | |
+| allocations of a prepared answer, whole turn of the loop included | 0 | 0 (the worker) |
+| deadline for a whole request | 5 s, closed between 5 and 6 s (`DEADLINE_SECS`) | 3 s once a worker took the connection (`REQUEST_DEADLINE`) |
+| SIGTERM, SIGINT | stops accepting, lets requests under way finish for at most 2 s, exits 0 ("Shutdown") | killed at once, whatever it was doing |
+| executable (`footprint`, `exe.file`) | 706,336 B | 740,296 B with both paths (the commit tagged `both-io-paths`): 33,960 B more |
 
 The six system calls a hand-off adds to a registration or a log-in: `epoll_ctl` (the connection is
 added to epoll with interest 0, so that a hang-up is still seen), two `futex` (the helper is woken

@@ -20,8 +20,9 @@ The files that the assignment's rules live in:
 
 | File | Role |
 |---|---|
-| `src/main.rs` | start-up: environment, citizens and journal, listening socket, the accept loop |
-| `src/pool.rs` | 16 worker threads and the channel that hands them connections; the panic policy |
+| `src/main.rs` | start-up: environment, citizens and journal, listening socket, the helpers and the event loops |
+| `src/event_loop.rs`, `src/conns.rs`, `src/sys.rs` | each loop serves its connections with epoll; the connection table and its deadlines; the system calls ([EVENT_LOOP.md](EVENT_LOOP.md)) |
+| `src/helpers.rs` | two helper threads for the requests that may wait (disk, password hash, a lock); the panic policy |
 | `src/http.rs`, `src/request.rs` | one request in, one response out, within fixed limits ([HTTP.md](HTTP.md)) |
 | `src/router.rs`, `src/account_api.rs` | method and path to a handler; guests' endpoints and `/api/account/...` |
 | `src/store.rs` | `App`: the state in memory, every rule that needs a lock, the path of every change |
@@ -33,8 +34,7 @@ The files that the assignment's rules live in:
 | `src/receipt.rs`, `src/qr.rs` | the text receipt (Serbian) and the QR code for the cash desk ([QR.md](QR.md)) |
 | `src/prepared.rs`, `src/assets.rs`, `src/wire.rs` | answers built once per state: the page, `/api/state`, `/s` ([STATE-PROTOCOL.md](STATE-PROTOCOL.md)) |
 
-`src/conns.rs`, `src/limit.rs` and `src/sys.rs` prepare an event loop and a rate limiter of later
-topics; `conns` and `limit` are not used while serving yet (`sys` only raises the listen backlog).
+`src/limit.rs` prepares the rate limiter of a later topic and is not used while serving yet.
 
 ## 2. The life of one registration
 
@@ -46,25 +46,26 @@ Otherwise `post` (in `static/js/state.js`) sends `fetch('/api/register', {method
 URLSearchParams(...)})`. The browser opens a TCP connection (three-way handshake), sends the
 request and waits.
 
-**Accepting.** `main` (`src/main.rs`) has bound a `TcpListener` to `ADDR` and raised its backlog to
-4,096 (`sys::set_backlog`). Its loop calls `listener.accept()`, which returns the connected
-`TcpStream` and the client's address, and passes both to `ThreadPool::execute` (`src/pool.rs`),
-which puts them into an `mpsc` channel. If `accept` fails (usually no free file descriptor), `main`
-prints the error and sleeps 50 ms.
+**Accepting.** `main` (`src/main.rs`) has bound a `TcpListener` to `ADDR`, raised its backlog to
+4,096 (`sys::set_backlog`), started the two helper threads and `LOOPS` event loops, which all watch
+that one socket with epoll. The loop that the kernel wakes calls `accept_some` (`src/event_loop.rs`):
+`sys::accept` returns the connected `TcpStream` and the client's address, and `admit` puts it into
+the loop's connection table (`src/conns.rs`) with a deadline 5 s away. If `accept` fails (usually no
+free file descriptor), the loop closes the oldest connection that has sent nothing, or pauses 10 ms.
 
-**A worker takes it.** Each of the 16 threads loops on `receiver.lock().unwrap().recv()`; the
-first free one gets the connection and calls `serve_guarded(&app, || worker.serve(stream, peer))`.
-`serve_guarded` catches a panic (section 4).
-
-**Reading.** `Worker::serve` (`src/http.rs`) sets a 3 s write timeout, then loops: `request::parse`
-on the bytes so far (`Incomplete`, `Complete(req)` or `Invalid(status)`); if incomplete, a read
-timeout of whatever is left of `REQUEST_DEADLINE` (3 s) and one `stream.read` into the worker's
-6,144-byte buffer. A read of 0 bytes means the client closed; a timeout closes quietly.
-`request::parse` never copies: the `Request`'s fields are slices of that buffer.
+**Reading.** `admit` reads at once, because the request usually arrives right behind the handshake:
+`advance_guarded` (which catches a panic, section 4) calls `read_request`, one `read` into the loop's
+6,144-byte buffer, then `request::parse` on it (`Incomplete`, `Complete(req)` or `Invalid(status)`).
+If incomplete, the bytes are kept with the connection and the socket is watched by epoll for more,
+until the deadline. A read of 0 bytes means the client closed. `request::parse` never copies: the
+`Request`'s fields are slices of that buffer.
 
 **Choosing the answer.** `answer_prepared` answers only `GET`/`HEAD` of `/`, `/api/state` and `/s`
-from bytes built in advance. A `POST` goes to `answer_dynamic`, which calls `router::route`
-(`src/router.rs`): `(Post, "/api/register")` → `register`.
+from bytes built in advance. A registration waits for the disk, so `router::needs_helper` says yes,
+and `hand_off` gives a copy of the request's bytes to a helper thread (`src/helpers.rs`) as a `Job`;
+the connection waits in state `Handling` while the loop serves everybody else. The helper parses
+the bytes again and calls `answer_dynamic`, which calls `router::route` (`src/router.rs`):
+`(Post, "/api/register")` → `register`.
 
 **The handler.** `router::register` reads the fields with `Request::form_value` (URL-decoded),
 refuses an unknown race (`Race::from_km`) or shirt (`Shirt::parse`), and calls `App::register`
@@ -89,11 +90,13 @@ If the disk write fails, nothing changed in memory and the client gets `500 stor
 **The answer.** Back in `router::register`: `registration_json` (with the QR matrix from
 `qr::code`), the cancellation code and `receipt::text` go into one JSON object, status `201`, and a
 `Set-Cookie: p<num>=<token>; HttpOnly; SameSite=Strict; Path=/api/mine`. `http::build` writes the
-status line, `Connection: close`, the headers, `Content-Length` and the body into the worker's
-output buffer (`prepared::begin`, `header`, `end`), and `send` writes it with one `write_all`.
+status line, `Connection: close`, the headers, `Content-Length` and the body into the helper's
+output buffer (`prepared::begin`, `header`, `end`). The helper puts it in the loop's mailbox and
+writes its eventfd, which wakes the loop's `epoll_wait`; `deliver` finds the connection still in
+`Handling` and writes the answer (`write_some`), usually all of it in one `send`.
 
-**Closing.** `serve` returns; the `TcpStream` goes out of scope and its destructor closes the socket:
-the server sends the first `FIN`. One request, one connection.
+**Closing.** The loop removes the connection from its table; the `TcpStream` is dropped and its
+destructor closes the socket: the server sends the first `FIN`. One request, one connection.
 
 **Back in the page.** The handler shows the start number, whether the fee is paid, and the link
 POTVRDA .TXT, a `data:` URL holding the receipt text, so saving it needs no second request. Then
@@ -102,21 +105,23 @@ coins and the list.
 
 ## 3. Why one request per connection
 
-The comment on `Worker::serve` gives the reason: the page loads once and afterwards asks "anything
-new?" every 15 s to 5 minutes. A kept-alive connection would hold a worker doing nothing between two questions;
-with 16 workers, 16 idle visitors would block everyone else. Closing after each answer keeps every
-worker free for the next client. The price is a TCP handshake and close per request (about ten
+The page loads once and afterwards asks "anything new?" every 15 s to 5 minutes. A kept-alive
+connection would sit in the table doing nothing between two questions, holding a descriptor and a
+place of `MAX_CONNS`, and with the thread pool this program had until #32 it held one of 16 workers:
+16 idle visitors blocked everyone else. Closing after each answer keeps the design to one request
+and one state machine per connection. The price is a TCP handshake and close per request (about ten
 packets around a 60-byte "nothing new" answer, 74 bytes when [CAPTURE.md](CAPTURE.md) was recorded). The server says so in
 every answer with `Connection: close`.
 
 ## 4. Threads and locks
 
 ```
- main thread                       16 worker threads (src/pool.rs)
- accept() --(TcpStream, addr)--> [ mpsc channel, receiver behind a Mutex ] --> Worker::serve
-                                                                                   |
-   App (src/store.rs), shared through Arc:                                         v
-   citizens      read-only, no lock                         <-- every request reads/changes
+ loop-0 (main thread), loop-1, ...          helper-0, helper-1 (src/helpers.rs)
+ epoll: listener, connections, mailbox      Job { token, request bytes, mailbox } from a bounded queue
+ prepared answers on the loop itself  ----> answer_dynamic: registrations, log-ins, /api/mine, ...
+                    <--- mailbox (locked list + eventfd) ---  the answer bytes
+   App (src/store.rs), shared through Arc by every loop and helper:
+   citizens      read-only, no lock
    state         RwLock<State>: registrations, counters, accounts
    journal       Mutex<Journal>: only taken while the state write lock is held
    published     Mutex<Arc<Set>> + generation counter: the prepared answers
@@ -124,15 +129,19 @@ every answer with `Connection: close`.
    hash_gate     Mutex<()>: at most one password hash at a time, never with the state lock
 ```
 
+Only a loop ever reads or writes a socket, and a connection belongs to the loop that accepted it,
+so no connection is behind a lock ([EVENT_LOOP.md](EVENT_LOOP.md)).
+
 - **Many readers, one writer.** `GET /api/mine`, the lookup and `me` take the read lock; every
   change takes the write lock, so the check "is there a free place?" and the write that takes it
   are one step. That is why 30 people racing for 19 places get exactly 19 `201` and 11 `full`.
-- **The hot path takes no lock.** `answer_prepared` reads the worker's own `Arc<Set>`; a worker
+- **The hot path takes no lock.** `answer_prepared` reads the loop's own `Arc<Set>`; a loop
   takes the `published` mutex only when the generation counter says the set changed
   (`Reader::current`).
-- **A panic.** `serve_guarded` catches it. If no lock was poisoned, only that connection is lost.
-  If a lock of `App` is poisoned (`App::poisoned`), the data behind it may be half changed, so the
-  server calls `abort()`; a restart replays the journal, which holds every acknowledged change.
+- **A panic.** The loop (`advance_guarded`) and a helper (`work`) catch it around one request and
+  answer 500 if they still can. If no lock was poisoned, only that connection is lost. If a lock of
+  `App` is poisoned (`App::poisoned`), the data behind it may be half changed, so
+  `helpers::stop_if_poisoned` calls `abort()`; a restart replays the journal, which holds every acknowledged change.
 
 ## 5. The rules and where each is enforced
 

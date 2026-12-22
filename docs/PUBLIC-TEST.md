@@ -74,7 +74,7 @@ The `abuse-protection` topic is not finished. As of 2026-12-22:
 | The client's identity behind the tunnel (#59, `TRUSTED_PROXY`) | **merged** (`src/client.rs`); off until you set it, see below | while it is unset every public visitor is `10.77.0.1` to the server. Today nothing counts by client yet, so this changes no answer; it matters as soon as #61 and #62 exist |
 | Rate limits per client and endpoint, answer `429` (#61) | **not merged** (`src/limit.rs` exists, nothing calls it) | one visitor can send requests as fast as the tunnel carries them; each registration attempt is a write with `fsync` |
 | Caps on open connections per client and in total (#62) | **not merged** | one visitor can hold as many connections as the tunnel lets through |
-| What already holds | merged | 16 worker threads, a 3 s deadline to receive a whole request, at most 4,096 B of request head and 2,048 B of body, one request per connection (`docs/HTTP.md`); the guest has 1 vCPU and 1 GB, so the laptop itself is not at risk; a quick tunnel carries at most 200 requests in flight and answers `429` beyond that [1] |
+| What already holds | merged | event loops (one per vCPU, so one on the guest) with two helper threads for the requests that wait for the disk or a password hash, up to 16,384 connections at once, a 5 s deadline to receive a whole request (closed between 5 and 6 s), at most 4,096 B of request head and 2,048 B of body, one request per connection (`docs/HTTP.md`); the guest has 1 vCPU and 1 GB, so the laptop itself is not at risk; a quick tunnel carries at most 200 requests in flight and answers `429` beyond that [1] |
 
 **The rule: a test with visitors you do not control waits for #61 and #62** (#59 is merged). Before they are
 merged, go ahead only with people you invited, for a few minutes, while you watch `btop`, and stop
@@ -325,7 +325,7 @@ switches to larger I/O graphs).
 
 Debian's `btop` 1.3.2 has no `-f` option (it came in a later version; `btop --help` of 1.3.2 lists
 none [15]), so filter by keys: `f`, type `d2-web-server`, `Enter`; then `Down` to select the server
-and `Enter` for its detail: its own CPU, memory and number of threads (16 workers plus the acceptor).
+and `Enter` for its detail: its own CPU, memory and number of threads (3 on the one-vCPU guest: the event loop and its two helpers; `LOOPS` + 2 in general).
 
 ### 3. The request rate, without any counter in the program
 

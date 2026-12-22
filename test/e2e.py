@@ -4,7 +4,7 @@ and checks the whole API over HTTP.
 
   ./scripts/dev.sh e2e                      (builds first, then runs this)
   python3 test/e2e.py path/to/server-binary
-  IO=threads python3 test/e2e.py ...       (the same checks against the thread pool)
+  LOOPS=1 python3 test/e2e.py ...          (the same checks with one event loop)
 
 Every check prints one line. The exit code is 0 only if all of them pass.
 It needs nothing but the Python standard library (zbarimg, if installed, adds one more check).
@@ -35,12 +35,9 @@ PETAR = {"name": "Petar Simić", "jmbg": "1503950712045", "email": "petar@exampl
 
 failures = []
 
-# How the server under test serves connections (docs/EVENT_LOOP.md). `IO` is passed on to every
-# server this file (and every script importing `Server`) starts; unset means the event loop.
-IO_THREADS = os.environ.get("IO") == "threads"
-# The whole request must arrive within this many seconds: REQUEST_DEADLINE of src/http.rs for the
-# pool, DEADLINE_SECS of src/event_loop.rs for the loop, which closes between 5 and 6 s.
-REQUEST_DEADLINE = 3 if IO_THREADS else 5
+# The whole request must arrive within this many seconds: DEADLINE_SECS of src/event_loop.rs. The
+# loop closes such a connection between 5 and 6 s.
+DEADLINE_SECS = 5
 
 
 def check(name, ok, detail=""):
@@ -58,8 +55,8 @@ class Server:
         self.proc = None
 
     def env(self, extra_env=None):
-        io = {k: os.environ[k] for k in ("IO", "LOOPS") if k in os.environ}  # LOOPS=1 python3 test/e2e.py ...
-        return {"ADDR": f"127.0.0.1:{self.port}", "DATA": str(self.data), "PATH": "/usr/bin:/bin", **io, **(extra_env or {})}
+        loops = {"LOOPS": os.environ["LOOPS"]} if "LOOPS" in os.environ else {}  # LOOPS=1 python3 test/e2e.py ...
+        return {"ADDR": f"127.0.0.1:{self.port}", "DATA": str(self.data), "PATH": "/usr/bin:/bin", **loops, **(extra_env or {})}
 
     def start(self, extra_env=None, preexec_fn=None, log=None):
         """`preexec_fn` runs in the child before the server starts, e.g. to lower a limit.
@@ -745,8 +742,8 @@ def run(srv):
         except OSError as e:  # a reset instead of a close would also show up here
             answer = repr(e).encode()
         waited = time.time() - t
-    check(f"a client that never finishes its request is dropped after {REQUEST_DEADLINE} seconds",
-          answer == b"" and REQUEST_DEADLINE - 0.5 <= waited <= REQUEST_DEADLINE + 1.5, (answer, waited))
+    check(f"a client that never finishes its request is dropped after {DEADLINE_SECS} seconds",
+          answer == b"" and DEADLINE_SECS - 0.5 <= waited <= DEADLINE_SECS + 1.5, (answer, waited))
     silent = [socket.create_connection(("127.0.0.1", srv.port)) for _ in range(4)]
     t = time.time()
     ok = srv.request("GET", "/api/state")[0] == 200
@@ -1022,6 +1019,11 @@ def section_clock(srv, petar_code, people):
     p = subprocess.run([str(srv.binary)], env=srv.env({"FAKE_NOW": "2027-04-15 09:00"}),
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
     check("a malformed FAKE_NOW stops the server with exit code 2", p.returncode == 2, p.returncode)
+    # IO chose the thread pool until #32 removed it: a leftover setting is refused, not ignored.
+    p = subprocess.run([str(srv.binary)], env=srv.env({"IO": "threads"}),
+                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=10)
+    check("IO=threads stops the server with exit code 2 and says the setting no longer exists",
+          p.returncode == 2 and b"IO no longer exists" in p.stderr, (p.returncode, p.stderr[-200:]))
 
     srv.start()
 
@@ -1491,9 +1493,8 @@ def section_out_of_fds(binary):
     open /dev/urandom per registration, so a full descriptor table failed the registration and
     poisoned the state lock for good. Runs on its own server and data folder.
 
-    The pool: R connects first, the flood fills every descriptor, then R registers. The event loop
-    keeps half of 40 descriptors spare and closes the oldest silent connection to make room
-    (docs/EVENT_LOOP.md), which would be R; so there the flood comes first and R connects into it."""
+    The event loop keeps half of 40 descriptors spare and closes the oldest silent connection to make
+    room (docs/EVENT_LOOP.md), so the flood comes first and R connects into it: R is the newest."""
     print("out of file descriptors")
     data = Path(tempfile.mkdtemp(prefix="marathon-e2e-fds-"))
     shutil.copy(ROOT / "data" / "citizens.csv", data / "citizens.csv")
@@ -1501,17 +1502,13 @@ def section_out_of_fds(binary):
     srv.start(preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (40, 40)))
     flood = []
     try:
-        if IO_THREADS:
-            # 1) R connects first and gets a worker, but sends nothing yet.
-            r = socket.create_connection(("127.0.0.1", srv.port), timeout=5)
-        # 2) 80 idle connections: more than the server has descriptors for. The kernel completes
+        # 1) 80 idle connections: more than the server has descriptors for. The kernel completes
         #    the handshakes the server cannot accept and keeps them in the listen queue.
         flood = [socket.create_connection(("127.0.0.1", srv.port), timeout=5) for _ in range(80)]
         time.sleep(0.3)
-        if not IO_THREADS:
-            # 1) R connects during the flood, after every one of the 80.
-            r = socket.create_connection(("127.0.0.1", srv.port), timeout=5)
-        # 3) A complete registration on R, well within the server's 3-second read timeout.
+        # 2) R connects during the flood, after every one of the 80.
+        r = socket.create_connection(("127.0.0.1", srv.port), timeout=5)
+        # 3) A complete registration on R, well within the server's deadline.
         body = urllib.parse.urlencode({**ANA, "race": "10", "shirt": "M"}).encode()
         r.sendall(b"POST /api/register HTTP/1.1\r\nHost: x\r\nContent-Type: application/x-www-form-urlencoded\r\n"
                   + b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
@@ -1520,8 +1517,7 @@ def section_out_of_fds(binary):
         except OSError as e:
             answer = repr(e).encode()
         r.close()
-        check("registration succeeds while the server is out of file descriptors" if IO_THREADS else
-              "during a flood of silent connections a client that connects and registers gets 201",
+        check("during a flood of silent connections a client that connects and registers gets 201",
               answer.startswith(b"HTTP/1.1 201"), answer[:80])
 
         [c.close() for c in flood]

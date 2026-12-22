@@ -4,7 +4,7 @@
 
 A registration site for a three-race running event ("Maraton 2027"), written from scratch in Rust
 as a university networking project. One small executable is the HTTP server, the API, the front end
-and the storage. It has **no external Rust dependencies**: HTTP parsing, the thread pool, SHA-256,
+and the storage. It has **no external Rust dependencies**: HTTP parsing, the epoll event loop, SHA-256,
 dates and the on-disk formats are all in `src/`.
 
 The goal beyond the assignment is to serve as many visitors as possible with as little memory,
@@ -48,13 +48,13 @@ through that proxy, or a visitor connecting from the proxy's address could choos
 The server prints which mode is active; a value that is not one IP address stops it with exit
 code 2. The address is what the rate limits will count by (`src/client.rs`).
 
-`IO` chooses how connections are served. Unset (or `loop`), event loops serve them with epoll and
-hand what may wait (a registration's fsync, a log-in's password hash) to two helper threads
-([docs/EVENT_LOOP.md](docs/EVENT_LOOP.md)); `IO=threads` runs the earlier pool of 16 worker
-threads. Both are kept until a measured comparison decides which one stays (#32); the tests pass
-`IO` on (`IO=threads ./scripts/dev.sh e2e`). `LOOPS` is the number of event loops, each a thread
-with its own connections, all sharing one listening socket; the default is one per core the process
-may use (1 on the one-core reference machine), and a measurement sets it (`LOOPS=4`); the server
+Event loops serve every connection with epoll and hand what may wait (a registration's fsync, a
+log-in's password hash) to two helper threads ([docs/EVENT_LOOP.md](docs/EVENT_LOOP.md)). The
+thread pool that served them before was removed once the two were compared (#32); a server started
+with the old `IO` setting stops with exit code 2 and says that it no longer exists. `LOOPS` is the
+number of event loops, each a thread with its own connections, all sharing one listening socket;
+the default is one per core the process may use (1 on the one-core reference machine; why, in
+docs/EVENT_LOOP.md, "The default number of loops"), and a measurement sets it (`LOOPS=4`); the server
 prints `Event loops: <n> (LOOPS)` and runs `LOOPS` + 2 threads. The footprint and counter scripts
 use `LOOPS=1` unless it is set, so their numbers do not depend on the machine. `MAX_CONNS` (default
 16,384) is the most connections all loops hold at once: the server raises its descriptor limit to
@@ -67,7 +67,7 @@ SIGTERM or SIGINT (Ctrl+C) stops the event loop in order: it closes the listenin
 clients are refused at once) and every connection that has sent nothing, lets the requests under way
 finish for at most 2 s, prints `loop <i>: <n> connections` for each loop and
 `Shutting down: <n> requests were in flight, <m> finished`, and exits with status 0; a second signal cuts the 2 s short ([docs/EVENT_LOOP.md](docs/EVENT_LOOP.md),
-"Shutdown"). `IO=threads` still dies on the signal at once.
+"Shutdown").
 
 Every pull request is checked by GitHub Actions with the same `./scripts/dev.sh check`, plus a
 size report in the job summary; no benchmarks run there because shared runners are too noisy.
@@ -129,13 +129,12 @@ python3 test/fill.py empty    # cancel what the script registered
 
 | Path | What it is |
 |---|---|
-| `src/main.rs` | start-up: load data, listen, then the event loop or (`IO=threads`) the pool |
-| `src/event_loop.rs`, [docs/EVENT_LOOP.md](docs/EVENT_LOOP.md) | the default: each of `LOOPS` threads serves its connections with epoll, a state per connection, absolute deadlines; all share one listening socket |
+| `src/main.rs` | start-up: load data, listen, start the helpers and the event loops |
+| `src/event_loop.rs`, [docs/EVENT_LOOP.md](docs/EVENT_LOOP.md) | each of `LOOPS` threads serves its connections with epoll, a state per connection, absolute deadlines; all share one listening socket |
 | `src/helpers.rs` | two helper threads for the event loop: registrations, log-ins and every other request that may wait for the disk, a password hash or a lock |
-| `src/pool.rs` | fixed thread pool (`IO=threads`) |
 | `src/conns.rs` | connection table: slots with generations, deadline queue |
-| `src/http.rs`, `src/request.rs`, [docs/HTTP.md](docs/HTTP.md) | HTTP/1.1 over TCP: each worker reads a request into its fixed buffer, parses it without copying within fixed limits, and writes the response |
-| `src/prepared.rs` | prepared responses: built once per state, published as one set, read by every worker without locking |
+| `src/http.rs`, `src/request.rs`, [docs/HTTP.md](docs/HTTP.md) | HTTP/1.1 over TCP: a request is parsed without copying within fixed limits, straight from the loop's buffer, and answered with a prepared response or one built for it |
+| `src/prepared.rs` | prepared responses: built once per state, published as one set, read by every loop without locking |
 | `src/errors.rs` | the fixed error answers (400, 403, 404, 405 with `Allow`, 413, 431, 500, 501, 505): no body, built once, only copied |
 | `src/wire.rs`, `docs/STATE-PROTOCOL.md`, `test/state_vectors.txt` | the state line format served at `GET /s`: encoder, its one description, shared test vectors |
 | `src/router.rs` | routes and the JSON API |

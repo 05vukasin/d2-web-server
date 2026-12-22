@@ -14,7 +14,7 @@ the number of bytes requested. The counters are thread-local, so a test measures
 thread did, even while the test harness runs other tests on other threads at the same time. The
 release binary does not contain this code and is byte for byte the same as without it.
 
-Each test answers one request the way a worker does once the bytes are in its buffer:
+Each test answers one request the way the event loop does once the bytes are in its buffer:
 `request::parse`, then `http::answer_prepared`, or `http::answer_dynamic` when there is no prepared
 answer. There is no socket: reading and writing one does not allocate. The test thread itself
 answers, which is what makes a per-thread count correct.
@@ -30,11 +30,10 @@ answers, which is what makes a per-thread count correct.
 
 - Frees.
 - The socket: `accept`, `recv`, `send` and `close` allocate nothing.
-- The worker's request buffer (6,144 B), output buffer and pointer to the prepared set: each worker
-  makes them once, before its first connection (`http::Worker::new`), and reuses them for every
-  request.
-- Handing the connection to the thread pool. In the real server the pool's channel allocates a
-  block roughly once per 31 messages; this cost is known and outside the window.
+- The loop's read buffer (6,144 B), output buffer and pointer to the prepared set: each loop makes
+  them once, before its first connection, and reuses them for every request. A whole turn of the
+  loop, these included, is counted by `a_prepared_answer_on_the_loop_allocates_nothing` in
+  `src/event_loop.rs`.
 - One-time costs: the first use of some standard-library facilities (and the page's ETag, computed
   once per process) allocates once per process or per thread. Each test therefore serves the same
   request twice and reports the second measurement, so the numbers do not depend on test order.
@@ -145,14 +144,13 @@ how often the client's kernel sends a window update depends on when the client r
 sent 200 sequential requests, and stopped (strace writes its summary only when the program ends).
 The same again with 1,200 requests; the difference of the totals divided by 1,000 is the count per
 request. Below the table, the differences per system call that are not zero are listed by name,
-because the names say where to look. `futex` (waking a worker) moves by a few percent with
+because the names say where to look. `futex` (waking a helper) moves by a few percent with
 scheduling, so the value has one decimal and its budget is a whole number above it.
 
-`IO=threads ./scripts/dev.sh counters` measures the thread pool instead of the event loop
-(`scripts/harness.py` passes `IO` on to every server it starts). Measured for #28, one request per
-connection, sequential:
+Measured for #28, one request per connection, sequential. The right-hand column is history: until
+#32 the same build also held the thread pool (`IO=threads`), measured by the same command.
 
-| | Event loop (default) | `IO=threads` |
+| | Event loop | Thread pool (until #32) |
 |---|---|---|
 | per request | 6.0: `accept4` 2, `epoll_wait` 1, `recvfrom` 1, `sendto` 1, `close` 1 | 10.0: `accept4` 1, `setsockopt` 2, `recvfrom` 1, `sendto` 1, `close` 1, `futex` 4 |
 
@@ -200,12 +198,12 @@ started, and 300 ms after it prints `hold ready`, `RssAnon` is read again; the d
 1024, divided by 1000. `anon_bytes_per_half_request` is the same with `--partial` (every connection
 sent half a request head). `fds_per_open_conn` is the difference in entries of `/proc/PID/fd`
 divided by 1000. The read happens soon because the server closes a silent connection after its
-deadline (5 to 6 s in the event loop, 3 s once a worker reaches it with `IO=threads`).
+deadline (5 to 6 s after accept, `DEADLINE_SECS`).
 
-With the thread pool only 16 connections are being read at any moment and the rest wait in a
-queue, so both memory numbers are small (45 B, the queue entry). In the event loop every connection
-is being read: 90 B per idle connection and 102 B per connection that sent half a request (measured
-for #28), which is its slot in the table (88 B) plus the copy of the half request. Kernel memory per
+Every connection is being read: 90 B per idle connection and 102 B per connection that sent half a request (measured
+for #28), which is its slot in the table (88 B) plus the copy of the half request. (With the thread pool this
+program had until #32 only 16 connections were being read at any moment and the rest waited in a
+queue, so both numbers were small, 45 B, the queue entry.) Kernel memory per
 connection (socket buffers) is not included; it needs root (`./scripts/dev.sh footprint conn`).
 
 ### Budgets

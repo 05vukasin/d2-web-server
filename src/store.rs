@@ -48,7 +48,7 @@ pub struct App {
     citizens: Citizens,
     state: RwLock<State>,
     /// The finished responses for the hot routes (`/`, `/api/state`). Rebuilt only
-    /// when the state changes; every worker reads it without writing to shared memory.
+    /// when the state changes; every loop reads it without writing to shared memory.
     pub published: Published,
     /// Every caller of `log` already holds the state write lock, so this mutex is never
     /// contended. It is here only because it lets `App` hand out `&mut Journal` through `&self`.
@@ -132,7 +132,7 @@ impl App {
 
     /// True when a thread panicked while holding one of our locks. The data behind a poisoned
     /// lock may be half-updated, so the caller must stop the process, not serve from it
-    /// (`pool::serve_guarded`). Every lock the server takes while serving is here: the state,
+    /// (`helpers::stop_if_poisoned`). Every lock the server takes while serving is here: the state,
     /// the journal, the password-hash gate, the sessions and the current set of prepared
     /// responses. (The limiter and the connection table hold no lock.) A lock added to `App`
     /// later joins this list.
@@ -1103,7 +1103,7 @@ mod tests {
         assert_eq!(state.next_number(Race::Ten), 201);
     }
 
-    /// The version of the set every worker would serve right now.
+    /// The version of the set every loop would serve right now.
     fn published_version(app: &App) -> u64 {
         let published = &app.published;
         crate::prepared::Reader::new(published).current(published).version
@@ -1376,12 +1376,22 @@ mod tests {
                 app.commit(&mut state, &Event::Registered(reg(num, Race::Half))).unwrap();
             }
         }
-        // What a worker does with a request, with a handler that panics half-way through a change.
-        crate::pool::serve_guarded(&app, || {
-            let _state = app.state.write().unwrap();
-            app.log(&Event::Registered(reg(104, Race::Half)))?;
+        // What the server does with a request that needs a helper, as `main` sets the helpers up,
+        // with a handler that panics half-way through a change.
+        let app = std::sync::Arc::new(app);
+        let (handle_app, poison_app) = (std::sync::Arc::clone(&app), std::sync::Arc::clone(&app));
+        let handle: crate::helpers::Handle = std::sync::Arc::new(move |_: &[u8]| -> crate::conns::Output {
+            let _state = handle_app.state.write().unwrap();
+            // The same journal took the three lines above, so this write succeeds as well.
+            handle_app.log(&Event::Registered(reg(104, Race::Half))).unwrap();
             panic!("a test request panics with the state lock held");
         });
+        let helpers = crate::helpers::Helpers::start(1, handle, std::sync::Arc::new(move || poison_app.poisoned()));
+        let mailbox = std::sync::Arc::new(crate::helpers::Mailbox::new().unwrap()); // an eventfd, as at start
+        let job = crate::helpers::Job { token: 1, request: Vec::new(), reply_to: mailbox };
+        assert!(helpers.submit(job).is_ok());
+        // The helper aborts the process within milliseconds; this thread only waits for that.
+        std::thread::sleep(std::time::Duration::from_secs(10));
         // Reached only if the policy failed to stop the process; the parent sees exit status 0.
     }
 

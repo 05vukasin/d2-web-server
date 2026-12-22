@@ -53,7 +53,7 @@ other scripts parse them.
 | `map.heap_main` | `[heap]`: the main allocator arena, grown with `brk` |
 | `map.heap_arenas` | resident part of the thread arenas of the C library allocator (anonymous, writable, starting at a multiple of 64 MiB) |
 | `map.heap_arenas.reserved` | address space of those arenas, including the untouched tails (`---p`, larger than 30 MB) |
-| `map.stacks` | `[stack]` and the worker stacks (anonymous, writable, at least 1 MiB) |
+| `map.stacks` | `[stack]` and the stacks of the other threads: helpers and loops after the first (anonymous, writable) |
 | `map.stacks.reserved` | address space of those stacks |
 | `map.other_anon` | every other anonymous mapping: signal stacks, thread-local storage, guard pages |
 | `warm.*` | the same key after the work below |
@@ -75,6 +75,10 @@ conversion; names starting with `anon.` anonymous read-only data; `std::`, `core
 (`b`, `B`) are skipped because they have no bytes in the file.
 
 ## Measured on this commit
+
+History: this section was measured on an early commit, when the server was a pool of 16 blocking
+worker threads (removed in #32); it is kept for the method and the proportions. The numbers of
+today are those of the budget below and of docs/EVENT_LOOP.md, "Before and after".
 
 Measured on the development laptop: rustc 1.100.1, glibc 2.44, Linux 6.18, release build,
 `data/citizens.csv` only (no `citizens.bin`), empty journal.
@@ -98,7 +102,7 @@ the same source; the shipped file has the same code.
 
 ### The process right after start (measured)
 
-One run, 17 threads (main, 16 workers):
+One run, 17 threads (main, 16 workers of the thread pool of the time):
 
 | Mapping | Reserved kB | Resident kB | Proportional (PSS) kB |
 |---|---|---|---|
@@ -170,11 +174,11 @@ it is about bytes on the wire.
 
 ```
 budget scripts/footprint.budget
-budget exe.file           574216 of   585728 B   ok, 11512 below
-budget exe.loaded         570833 of   585728 B   ok, 14895 below
-budget map.exe               544 of      580 kB  ok, 36 below
-budget proc.rss_anon         448 of      560 kB  ok, 112 below
-budget proc.threads           17 of       17     ok
+budget exe.file           706336 of   720896 B   ok, 14560 below
+budget exe.loaded         702962 of   720896 B   ok, 17934 below
+budget map.exe               612 of      728 kB  ok, 116 below
+budget proc.rss_anon         360 of      452 kB  ok, 92 below
+budget proc.threads            3 of        3     ok
 ```
 
 A number over its limit prints `OVER by <n>` on its line, then a sentence naming the number, how
@@ -185,18 +189,20 @@ renaming a key in the report cannot silently switch a limit off. The environment
 
 ### The five limits
 
-Measured on commit 4067f4d (rustc 1.100.1, glibc 2.44, Linux 6.18). The file keeps each measured
-value next to its limit.
+The limits were first set on commit 4067f4d (rustc 1.100.1, glibc 2.44, Linux 6.18), when the server
+was a pool of 16 worker threads, and measured again for each change that moved them; the file keeps
+each measured value next to its limit, and its header lists those changes. The values below were
+measured for #32, the removal of the thread pool, with `LOOPS=1`.
 
 | Key | Measured | Limit | Rule |
 |---|---|---|---|
-| `exe.file` | 574,216 B | 585,728 B | measured times 1.02, rounded up to a multiple of 4,096 |
-| `exe.loaded` | 570,833 B | 585,728 B | the same |
-| `map.exe` | 544 kB (504 to 556 kB) | 580 kB | the executable's mappings, 572 kB, plus 8 kB |
-| `proc.rss_anon` | 448 kB (440 to 448 kB) | 560 kB | measured times 1.25, rounded up to a multiple of 4 kB |
-| `proc.threads` | 17 | 17 | exactly the measured value: the main thread and 16 workers. Since the event loop (#28) the default server runs 1 thread, and since its helper threads (#29) 3, the limit; `IO=threads` still gives 17 |
+| `exe.file` | 706,336 B | 720,896 B | measured times 1.02, rounded up to a multiple of 4,096 |
+| `exe.loaded` | 702,962 B | 720,896 B | the same |
+| `map.exe` | 612 kB | 728 kB | at most the whole executable, so the limit of `exe.file` (704 kB) plus 24 kB |
+| `proc.rss_anon` | 360 kB | 452 kB | measured times 1.25, rounded up to a multiple of 4 kB |
+| `proc.threads` | 3 | 3 | exactly the measured value with `LOOPS=1`: the event loop and its two helpers, `LOOPS` + 2 in general. (17 on commit 4067f4d: the main thread and the 16 workers of the pool.) |
 
-Ranges are from 12 more runs of the report on the same executable.
+Ranges given elsewhere in this section are from 12 more runs of the report on commit 4067f4d.
 
 GitHub Actions checks the same file. On the same commit the ubuntu-24.04 runner builds an
 executable about 1 KB smaller than the laptop's (641,496 B against 642,560 B on 3bef46e), with the
@@ -209,7 +215,8 @@ failed for seven merges while every test passed.
 
 - `proc.rss`, `proc.pss`, `proc.vm_size`: two thirds of the resident memory is the shared C
   library, which differs from machine to machine. These numbers measure the machine, not the code.
-- The `warm.*` numbers: they depend on how the 1,024 requests happen to spread over the workers.
+- The `warm.*` numbers: they depend on how the 1,024 requests happen to spread over the threads
+  and their allocator arenas.
 - `map.exe` has a loose limit on purpose. Which pages of the executable are resident at start
   depends on what the page cache already holds (the kernel maps cached neighbours of every page it
   faults in), not only on the code: the same file gave 504 to 556 kB in 12 runs. On commit
@@ -218,24 +225,24 @@ failed for seven merges while every test passed.
   of its mappings in `smaps`) plus 8 kB, which
   chance cannot exceed; it fails only when the executable's mappings grow. `exe.loaded` is the
   tight limit on the same thing.
-- The server accepts connections as soon as it has bound its port, before all workers have
-  started. Read at once, the executable of commit e3fd484 gave 5 to 17 threads and 364 to 468 kB
-  of anonymous memory (12 runs). The report therefore waits until the thread count has not
-  changed for 0.3 s (at most 3 s); after that, 12 runs gave 17 threads and 464 to 472 kB every
-  time.
+- The server accepts connections as soon as it has bound its port, before all of its threads
+  have started. Read at once, the executable of commit e3fd484 (the thread pool of the time) gave
+  5 to 17 threads and 364 to 468 kB of anonymous memory (12 runs). The report therefore waits until
+  the thread count has not changed for 0.3 s (at most 3 s); after that, 12 runs gave 17 threads and
+  464 to 472 kB every time on that commit.
 
 ### Changing a limit
 
 - A pull request that makes a number smaller lowers its limit by the same rule and updates the
   measured value in the comment, in both budget files (the CI one from the report in the CI log).
 - A pull request that makes a number larger on purpose (a new feature embedded in the executable,
-  more workers) raises the limit by the rule, from the new measured value, in
+  more threads) raises the limit by the rule, from the new measured value, in
   `scripts/footprint.budget` only, and says in its description which number grew, by how much,
   and why.
 - When the check fails unexpectedly, find the cause first. For `exe.*`, compare
   `./scripts/dev.sh footprint symbols` before and after the change. For `proc.rss_anon`, compare
   `map.heap_main`, `map.heap_arenas` and `map.stacks` in the report. For `proc.threads`, look for
-  a new `thread::spawn` or a changed pool size.
+  a new `thread::spawn` or a changed number of helpers (`HELPERS`); the report runs `LOOPS=1`.
 
 ### Relation to the budget of `counters` (#115)
 
@@ -312,8 +319,9 @@ What each step saves:
 ## Panic strategy
 
 Rust can either unwind the stack on a panic or abort the process. The choice above is to unwind,
-and `src/pool.rs` (`serve_guarded`) turns it into one rule: **one request dies, the server stops
-only if shared state is poisoned.**
+and the catch around each request in the event loop (`advance_guarded`) and in a helper thread
+(`work`) turns it into one rule, written once in `helpers::stop_if_poisoned`: **one request dies,
+the server stops only if shared state is poisoned.**
 
 | | `panic = "abort"` (row H) | unwinding without a policy (before #49) | unwinding with the policy (now) |
 |---|---|---|---|
@@ -324,14 +332,15 @@ only if shared state is poisoned.**
 
 What happens, step by step:
 
-- A panic while serving a request, with every lock clean: the stream lived inside the handler,
-  so unwinding drops it and closes the connection. The worker prints
-  `a request handler panicked; its connection was dropped, the server carries on` and takes the
-  next connection.
+- A panic while serving a request, with every lock clean: on a loop, the connection gets the
+  fixed 500 if nothing was sent to it yet and is closed, and the panic is counted in the loop's
+  once-a-second problem line; on a helper, the client gets the fixed 500 and the helper prints
+  `a request handler panicked on a helper thread; its client gets 500, the helper carries on`.
+  Either thread then takes the next request.
 - A panic that leaves a lock poisoned (the state, the journal, the password-hash gate, the
   sessions or the current set of prepared responses; `App::poisoned` lists them all; the limiter
   and the connection table hold no lock): the data behind it may be half-changed, for example a
-  journal line written and the state not yet updated. The worker prints
+  journal line written and the state not yet updated. The loop or the helper prints
   `fatal: a request panicked while changing shared state; stopping so that a restart replays the journal`
   and calls `std::process::abort()`. The systemd unit (`deploy/guest/d2.service`) restarts the
   service after an abort; without a supervisor (on the laptop) the process simply ends with the
@@ -343,11 +352,12 @@ What happens, step by step:
   whatever the panic strategy is. The same restart and replay apply.
 
 Both halves are proven by unit tests, not by `test/e2e.py`: the server has no route, setting or
-other way to make a request panic, and must not have one. `pool::tests::a_panic_with_no_lock_held_costs_one_connection`
-panics in a handler and then has the same worker answer a real request.
+other way to make a request panic, and must not have one. `helpers::tests::a_panicking_job_still_answers`
+panics in a handler and then has the same helper answer the next job. (Until #32 the thread pool
+had its own test of the same rule, `pool::tests::a_panic_with_no_lock_held_costs_one_connection`.)
 `store::tests::a_panic_under_a_lock_stops_the_server_and_the_journal_brings_it_back` runs the
-test executable again as a child that registers three people and then panics with the state lock
-held, between the journal write and the state change; the child must die of `SIGABRT` after the
+test executable again as a child that registers three people and then has a helper thread panic
+with the state lock held, between the journal write and the state change; the child must die of `SIGABRT` after the
 fatal line, and opening the same folder again must give back all the registrations. The variable
 that tells the child where its folder is exists only in the test code.
 `store::tests::a_panic_under_a_lock_is_detected` checks `poisoned()` lock by lock.
@@ -460,8 +470,8 @@ non-position-independent code, rejected for the stable build already (next secti
 
 ### The panic policy changes
 
-The stable build unwinds, and `src/pool.rs` turns a panic into "one request dies" ("Panic
-strategy" above). The small build cannot unwind, so:
+The stable build unwinds, and the catches of the loop and the helpers turn a panic into "one
+request dies" ("Panic strategy" above). The small build cannot unwind, so:
 
 | | stable (`.bin/server`) | small (`.bin/server-small`) |
 |---|---|---|
@@ -474,7 +484,7 @@ one second after it dies of a signal, and the journal brings back every acknowle
 registration, exactly as after an `abort()` of the stable build. The unit's start limit
 (`StartLimitBurst=5` in `StartLimitIntervalSec=60`) means that an input that panics on every try
 leaves the service stopped after five restarts in a minute. On the laptop nothing restarts it.
-The unit tests of the panic policy (`pool::tests`, `store::tests`) test the stable build and do
+The unit tests of the panic policy (`helpers::tests`, `store::tests`) test the stable build and do
 not apply to this one. The server has no route that can make it panic, so `test/e2e.py` cannot
 tell the two apart.
 
@@ -514,7 +524,7 @@ From the planning of this topic (#51). Numbers marked as estimates are not measu
 
 | Idea | What it would save | Why not |
 |---|---|---|
-| Smaller thread stacks | 0 kB resident; 31 MB of address space | Each worker touches 8 kB of its 2 MiB (measured, unchanged after 3,200 requests). A panic that prints a backtrace needs far more stack than a request. `event-loop` reduces the threads anyway. |
+| Smaller thread stacks | 0 kB resident; 31 MB of address space | Each worker of the thread pool of the time touched 8 kB of its 2 MiB (measured, unchanged after 3,200 requests). A panic that prints a backtrace needs far more stack than a request. Done since by `event-loop`: the helpers and the loops after the first have 256 KB stacks, and there are `LOOPS` + 2 threads instead of 17. |
 | Limiting allocator arenas in code | up to 0.7 MB resident after load, 983 MB of address space | The call is glibc-only and does not exist in musl. The cause disappears with `event-loop` (fewer threads) and `http-core` (no per-request page copy). If needed before then, `MALLOC_ARENA_MAX=2` in the service environment does it with no code. |
 | Packing `Registration` | about 25 kB in total | One registration is 136 B inline plus 240 B of heap for its six strings, 376 B (computed from the struct and a sample of 90). Times 105 that is 38.6 kB. |
 | `opt-level = "s"` or `"z"` | 37,488 B or 45,784 B (measured, see "Compiler profile") | Slows the request path for 7 to 8% of the file. |
@@ -613,24 +623,26 @@ What the numbers say:
 - **Waiting bytes are charged in whole pages.** Anything up to 2,800 B costs about one page,
   4 KB; 13,751 B costs four pages, 16 KB; 35,277 B costs nine pages, 37 KB. Small values below
   4,096 (3,670 B) come from the kernel's per-CPU batching of this counter, which is why N is large.
-- **A silent connection costs our server 23 B** (measured) while it waits in the queue of the
-  thread pool: one `TcpStream` in the channel. The 16 connections a worker is serving cost far
-  more, but only while it serves them (the table below).
+- **A silent connection cost our server 23 B** (measured, history) while it waited in the queue of
+  the thread pool this program had until #32: one `TcpStream` in the channel, and only 16 were
+  being read. In the event loop every one of them is being read, and the same report gives 97 B
+  (docs/EVENT_LOOP.md, "Before and after"): its slot of the connection table and its deadline.
 
-### What one connection costs in our process today (computed from `src/http.rs`)
+### What one connection costs in our process today (computed from `src/event_loop.rs`, `src/conns.rs`)
 
 | Piece | Bytes |
 |---|---|
-| Request buffer, one per worker, reused for every connection (#97) | 6,144 |
-| Request line and headers | 0: slices of the request buffer |
-| Output buffer, one per worker, reused; prepared answers (the `304`, the state, the page) do not use it | 4,096, kept up to 16,384 |
-| Total, per worker rather than per connection | 10.2 KB to 22.5 KB |
+| Slot of the connection table, per connection, with its deadline (`src/conns.rs`) | 88 |
+| Request line and headers | 0: slices of the loop's read buffer |
+| Read buffer, one per loop, reused for every connection | 6,144 |
+| Output buffer, one per loop, reused; prepared answers (the `304`, the state, the page) do not use it | 4,096, kept up to 16,384 |
+| Buffer of a request that arrives in pieces, per such connection, only while it is read | up to 6,144 |
 
-This memory belongs to the 16 workers, not to the connections: it is made once per worker and
-reused, so serving more connections does not add to it. A connection waiting in the queue costs
-23 B (measured above, before #97 added its peer address to the queue entry). The report above,
-where each worker's allocator arena stayed at 52 kB after serving pages, was measured before #97. For the scenarios U = 4,096 B is assumed, the
-per-connection budget of `event-loop`.
+The read and output buffers belong to the loops, not to the connections: they are made once per
+loop and reused, so serving more connections does not add to them. (In the thread pool this
+program had until #32 they were made once per worker, 16 times, and a waiting connection cost 23 B
+in the channel.) For the scenarios U = 4,096 B is assumed, the per-connection budget of
+`event-loop`.
 
 ### The formula
 

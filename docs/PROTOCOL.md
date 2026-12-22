@@ -10,7 +10,7 @@ its limits are explained in [HTTP.md](HTTP.md), the short line format of `GET /s
 - **TCP**, then **HTTP/1.1** on it (`HTTP/1.0` requests are accepted too). The server listens on
   `ADDR`, default `127.0.0.1:7878`.
 - **One request per connection.** Every answer carries `Connection: close` and the server closes
-  the socket right after it (`Worker::serve` in `src/http.rs`).
+  the socket right after it (the event loop, `src/event_loop.rs`).
 - **Requests** are `GET`, `HEAD` or `POST`. A `POST` body is a form,
   `application/x-www-form-urlencoded` (`name=Ana%20Petrovi%C4%87&race=21`), read by
   `Request::form_value`. Identity travels in cookies only, never in the URL.
@@ -21,9 +21,9 @@ its limits are explained in [HTTP.md](HTTP.md), the short line format of `GET /s
   header (docs/HTTP.md).
 - **The head is as short as RFC 9112 allows** (#99): no reason phrase (`HTTP/1.1 200 ` and CR LF,
   the space after the code is required) and no space after the colon of a header.
-- **Limits** (`src/request.rs`, `src/http.rs`): head 4,096 B (`MAX_HEAD`, else `431`), body 2,048 B
-  (`MAX_BODY`, else `413`), the whole request within 3 s (`REQUEST_DEADLINE`, else the connection
-  is closed without an answer), a write may stall 3 s (`WRITE_STALL`). Malformed: `400`; any
+- **Limits** (`src/request.rs`, `src/event_loop.rs`): head 4,096 B (`MAX_HEAD`, else `431`), body
+  2,048 B (`MAX_BODY`, else `413`), the whole request within 5 s of accept (`DEADLINE_SECS`, closed
+  between 5 and 6 s without an answer), and each write the client accepts gives the answer 5 s more. Malformed: `400`; any
   `Transfer-Encoding`: `501`; another HTTP version: `505`. Unknown path `404`, wrong method `405`,
   both with a plain-text body.
 - **Errors of the API** are `{"error":"<code>"}` with the status of the table below. The API never
