@@ -1,0 +1,10 @@
+# Settings of the server in the guest, read by systemd (EnvironmentFile= in d2.service).
+# Installed by deploy/deploy.sh as /etc/d2/env (root, 0644). One NAME=value per line, no quotes.
+
+# Listen on every address of the guest; port 8080 needs no privilege.
+ADDR=0.0.0.0:8080
+# The data folder: citizens.csv, citizens.bin and the journal registrations.log.
+DATA=/var/lib/d2
+# The metrics endpoint, reachable only from the laptop's side of d2tap0. Ignored by builds that
+# have no metrics yet.
+METRICS_ADDR=10.77.0.2:9101
