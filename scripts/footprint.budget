@@ -1,0 +1,15 @@
+# Upper limits, checked by ./scripts/dev.sh footprint check (part of ./scripts/dev.sh check).
+# One `key limit` pair per line, using the keys of the footprint report (docs/FOOTPRINT.md).
+# The comment after each limit starts with the value measured when the limit was set; the check
+# prints it to say how much a number grew. The rules are in docs/FOOTPRINT.md, section "Budget".
+# A pull request that makes a number smaller lowers its limit (and its measured value).
+# A pull request that has to raise a limit says why in its description.
+# Measured on the development laptop: rustc 1.100.1, glibc 2.44, Linux 6.18, commit 4067f4d.
+# Another machine (another C library) can name its own file in FOOTPRINT_BUDGET.
+#
+# key           limit     measured                 rule
+exe.file        585728  # measured 574216 B        x 1.02, rounded up to a multiple of 4096
+exe.loaded      585728  # measured 570833 B        x 1.02, rounded up to a multiple of 4096
+map.exe         580     # measured 544 kB          the executable's mappings (572 kB) + 8 kB, see FOOTPRINT.md
+proc.rss_anon   560     # measured 448 kB          x 1.25, rounded up to a multiple of 4 kB
+proc.threads    17      # measured 17              exactly: the main thread and 16 workers
