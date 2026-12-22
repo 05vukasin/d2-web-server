@@ -25,7 +25,7 @@ harness never runs two browsers at once and never runs next to a build. It is no
 
 ```
 ./scripts/dev.sh front cost [--check] [--json FILE]   one line per key and viewport (about 2 minutes)
-./scripts/dev.sh front shots DIR                      56 deterministic screenshots
+./scripts/dev.sh front shots DIR                      65 deterministic screenshots
 ./scripts/dev.sh front diff DIR_A DIR_B [--max N]     differing pixels per file; status 1 above N (default 0)
 ```
 
@@ -42,8 +42,14 @@ request that improves a number lowers its limit in the same change.
 `shots` writes `<width>x<height>-<scene>-<theme>.png` for the sizes 320x568, 360x740, 390x844,
 430x932, 844x390 and 1280x800; the scenes `page`, `sel` (first coin pressed), `list` (scrolled to
 the bottom), `dialog` (popup open), `error` (popup open, submitted empty), `own` (the browser owns
-registration 46) and `qr` (as `own`, then the button pressed); the theme `light` everywhere and
-`dark` as well at 390x844 and 1280x800. Chromium runs with `--force-prefers-reduced-motion`, so
+registration 46), `qr` (as `own`, then the button pressed) and `my` (the link `/#moje`, which
+opens "my registrations"); the theme `light` everywhere and `dark` as well at 390x844 and 1280x800.
+One more file, `390x844-old-light.png`, shows the page as a browser without `light-dark()` sees
+it: for `?scene=old` (and for `?old=1`) the proxy replaces every `light-dark(` in the document by
+`light-dork(`, which makes both the declarations and the `@supports` test fail as they do in such
+a browser. Its colours must come from the fallback block in `static/css/base.css`, so
+`front diff` of it against `390x844-page-light.png` must report 0 differing pixels. The fallback
+follows only the system setting, not `data-theme`, so this scene exists in the light theme only. Chromium runs with `--force-prefers-reduced-motion`, so
 nothing moves and two runs of the same code give the same pixels. `diff` decodes the PNG files
 itself (8-bit RGB or RGBA, not interlaced) and prints, per file, the number of differing pixels and
 their bounding box.
@@ -218,3 +224,21 @@ per second even while the list covers the scene (`put_s_covered`).
 1280x800  unnamed            0  
 budget: ok
 ```
+
+## After the phone fixes (#107)
+
+Measured on top of the merged "my registrations" view (#17), before and after the change; every
+other key that does not end in `_ms` is unchanged.
+
+| Key | before | after |
+|---|---:|---:|
+| `page_bytes` | 35798 | 36625 |
+| `page_bytes_gz` | 13691 | 13985 |
+| `style_bytes` | 9443 | 10188 |
+| `style_bytes_gz` | 3023 | 3274 |
+| `small_targets` (all three sizes) | 1 (me) | 0 |
+| `small_targets_own` | 2 (cx me) | 0 |
+| `overflow_x`, `view_overflow_x` at 320x568 | 0, 0 | 0, 0 |
+
+`front diff` of `390x844-old-light.png` before the change shows the defect (119,169 differing
+pixels from `page`: the list has no background); after it, 0.

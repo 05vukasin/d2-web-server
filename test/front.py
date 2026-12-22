@@ -47,12 +47,12 @@ RUNS = 3  # loads per viewport; every key that does not end in _ms must repeat e
 # measured when the harness was added (docs/CLIENT_COST.md). A change that improves a number
 # tightens its limit in the same pull request, so the improvement cannot be lost by accident.
 BUDGET = {
-    "page_bytes": 35208, "page_bytes_gz": 13858, "script_bytes": 23863, "script_bytes_gz": 10119,
-    "style_bytes": 8848, "style_bytes_gz": 2976,
+    "page_bytes": 36625, "page_bytes_gz": 13985, "script_bytes": 23863, "script_bytes_gz": 10119,
+    "style_bytes": 10188, "style_bytes_gz": 3274,
     "nodes": 3371, "svg_nodes": 3132, "anims": 57, "raf_s": 60, "timer_s": 4, "put_s": 8, "put_s_covered": 8,
     "inner_load": 294948, "inner_click": 129204, "inner_key": 4464, "inner_dialog": 142760,
     "nodes_dialog": 5977, "anims_dialog": 113,
-    "small_targets": 0, "unnamed": 0, "small_targets_own": 1, "unnamed_own": 0,
+    "small_targets": 0, "unnamed": 0, "small_targets_own": 0, "unnamed_own": 0,
     "overflow_x": 0, "view_overflow_x": 0,
     "focus_after_coin": False, "focus_in_dialog": True, "focus_after_close": True,
 }
@@ -66,8 +66,11 @@ KEYS = ["page_bytes", "page_bytes_gz", "script_bytes", "script_bytes_gz", "style
         "view_overflow_x", "small_targets", "unnamed", "small_targets_own", "unnamed_own"]
 
 SHOT_SIZES = ["320x568", "360x740", "390x844", "430x932", "844x390", "1280x800"]
-SCENES = ["page", "sel", "list", "dialog", "error", "own", "qr"]
+SCENES = ["page", "sel", "list", "dialog", "error", "own", "qr", "my"]
 DARK_TOO = {"390x844", "1280x800"}
+# `old`: the page as a browser without light-dark() sees it (the proxy renames the function).
+# Its fallback follows only the system setting, not data-theme, so it is taken in light only.
+OLD_SHOT = ("390x844", "light")
 
 
 # ---------- the real server (the same small class as in test/e2e.py) ----------
@@ -177,6 +180,10 @@ class Proxy:
             i = data.find(b"<script")
             data = data[:i] + b"<script>" + HEAD.encode() + b"</script>" + data[i:] + b"<script>" + TAIL.encode() + b"</script>"
             q = urllib.parse.parse_qs(query)
+            if q.get("old") == ["1"] or q.get("scene") == ["old"]:
+                # Imitates a browser that does not know light-dark(): an unknown function makes
+                # every declaration that uses it invalid, and the @supports test false.
+                data = data.replace(b"light-dark(", b"light-dork(")
             if q.get("own") == ["1"] or q.get("scene", [""])[0] in ("own", "qr"):
                 headers.append(("Set-Cookie", self.cookie + "; SameSite=Strict; Path=/api/mine"))
         self.answer(h, r.status, headers, data)
@@ -330,9 +337,16 @@ def shots(proxy, out):
         for theme in ["light", "dark"] if size in DARK_TOO else ["light"]:
             for scene in SCENES:
                 name = f"{size}-{scene}-{theme}.png"
-                chromium_shot(f"http://127.0.0.1:{proxy.port}/?scene={scene}&theme={theme}", size, out / name)
+                # `my`: the link /#moje opens "my registrations" (static/js/boot.js).
+                hash = "#moje" if scene == "my" else ""
+                chromium_shot(f"http://127.0.0.1:{proxy.port}/?scene={scene}&theme={theme}{hash}", size, out / name)
                 n += 1
                 print(f"  {name}")
+    size, theme = OLD_SHOT
+    name = f"{size}-old-{theme}.png"
+    chromium_shot(f"http://127.0.0.1:{proxy.port}/?scene=old&theme={theme}", size, out / name)
+    n += 1
+    print(f"  {name}")
     print(f"{n} screenshots in {out}")
 
 

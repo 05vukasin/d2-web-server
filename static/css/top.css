@@ -1,5 +1,5 @@
 /* ---------- first screen ---------- */
-.top{position:relative;z-index:1;min-height:calc(100svh - 300px);display:flex;flex-direction:column;align-items:center;justify-content:flex-start;
+.top{position:relative;z-index:1;min-height:calc(100vh - 300px);min-height:calc(100svh - 300px);display:flex;flex-direction:column;align-items:center;justify-content:flex-start;
   gap:clamp(10px,2vh,18px);padding-top:calc(env(safe-area-inset-top,0px) + clamp(14px,4vh,40px));padding-bottom:12px;color:#fff;text-align:center}
 #logo{width:min(84vw,560px);height:auto}
 #logo g{animation:hop 2.4s steps(2) infinite}
@@ -10,8 +10,9 @@
 .tok:nth-child(2){animation-delay:-.7s}.tok:nth-child(3){animation-delay:-1.3s}
 .tok svg{width:100%;height:100%}
 .tok .ring{transform-box:view-box;transform-origin:50% 50%}
-.tok:hover .ring,.tok[aria-pressed=true] .ring{animation:spin 2.4s steps(20) infinite}
-.tok:hover{transform:scale(1.06)}
+.tok[aria-pressed=true] .ring{animation:spin 2.4s steps(20) infinite}
+/* hover only on devices that can hover: on a touch screen it would stick after a tap */
+@media (hover:hover){.tok:hover .ring{animation:spin 2.4s steps(20) infinite}.tok:hover,.pbtn:hover{transform:scale(1.06)}}
 .tok:active{transform:scale(.94)}
 .tok:focus-visible,.pbtn:focus-visible,.x:focus-visible{outline:var(--p) solid var(--yel);outline-offset:2px}
 .tokens.sel .tok[aria-pressed=false],.pick.has .tok[aria-pressed=false],.tok:disabled{opacity:.5}
@@ -22,6 +23,5 @@ dialog:focus{outline:none}
 
 /* floating pixel button: drawn as cells, like the coins */
 .pbtn{all:unset;cursor:pointer;display:inline-block;animation:bob 2.2s steps(3) infinite -.4s;transition:transform .12s steps(2)}
-.pbtn:hover{transform:scale(1.06)}
 .pbtn:active{transform:scale(.94) translateY(2px)}
 
