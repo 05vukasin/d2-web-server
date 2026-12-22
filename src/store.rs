@@ -281,7 +281,7 @@ pub fn json_escape(s: &str) -> String {
     out
 }
 
-fn valid_email(e: &str) -> bool {
+pub fn valid_email(e: &str) -> bool {
     if e.len() > 254 || e.contains(char::is_whitespace) {
         return false;
     }

@@ -19,5 +19,5 @@ function frame(){
   el.innerHTML=svgShape(s,{fill:'var(--card)',line:'var(--ink)',shadow:'var(--pink)',deb:'var(--pink)',size:`width="${s.W*cell}" height="${s.H*cell}"`});
 }
 new ResizeObserver(frame).observe(dlg);
-function views(v){form.hidden=v!=='form';done.hidden=v!=='done';qrv.hidden=v!=='qr'}
+function views(v){form.hidden=v!=='form';done.hidden=v!=='done';qrv.hidden=v!=='qr';my.hidden=v!=='my'}
 function openForm(){race=sel;drawPick();err.textContent='';views('form')}

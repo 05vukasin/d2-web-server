@@ -5,8 +5,8 @@
 
 use crate::http::{self, Body, Request, Response};
 use crate::model::{Race, Registration, Shirt};
-use crate::store::{json_escape, App, NewRegistration, Rejection};
-use crate::{assets, date, receipt};
+use crate::store::{json_escape, valid_email, App, NewRegistration, Rejection};
+use crate::{assets, date, jmbg, receipt};
 
 pub fn route(req: &Request, app: &App) -> Response {
     match (req.method.as_str(), req.path.as_str()) {
@@ -98,8 +98,18 @@ fn mine(req: &Request, app: &App) -> Response {
 }
 
 /// `POST /api/lookup` with form fields jmbg, email: all registrations of one person.
+/// A malformed field is named (`bad_jmbg`, `bad_email`) instead of answering an empty list,
+/// so the page can tell "you mistyped" apart from "you have no registrations".
 fn lookup(req: &Request, app: &App) -> Response {
-    let regs = app.by_person(req.form_value("jmbg").trim(), req.form_value("email").trim());
+    let (jmbg, email) = (req.form_value("jmbg"), req.form_value("email"));
+    let (jmbg, email) = (jmbg.trim(), email.trim());
+    if jmbg::birth_date(jmbg).is_none() {
+        return fail(Rejection(400, "bad_jmbg"));
+    }
+    if !valid_email(email) {
+        return fail(Rejection(400, "bad_email"));
+    }
+    let regs = app.by_person(jmbg, email);
     Response::json(200, list_json(&regs)).with_header("Cache-Control", "no-store".to_string())
 }
 

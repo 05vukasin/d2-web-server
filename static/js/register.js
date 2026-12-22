@@ -13,7 +13,7 @@ const shake=()=>submit.animate([{transform:'translateX(-6px)'},{transform:'trans
 form.addEventListener('submit',async e=>{
   e.preventDefault();
   const name=$('f-name').value.trim(),j=$('f-jmbg').value.trim(),mail=$('f-mail').value.trim(),born=jmbg(j);
-  mark('l-name',name.split(/\s+/).length<2);mark('l-jmbg',!born);mark('l-mail',!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(mail));
+  mark('l-name',name.split(/\s+/).length<2);mark('l-jmbg',!born);mark('l-mail',!MAIL.test(mail));
   const msg=race<0?'Izaberi trku.':!size?'Izaberi majicu.':form.querySelector('.bad')?'Proveri obeležena polja.':'';
   err.textContent=msg;if(msg){shake();return}
   let res,d;

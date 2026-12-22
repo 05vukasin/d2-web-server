@@ -23,6 +23,7 @@
   <div class="tokens" id="tokens" role="group" aria-label="Trke"></div>
   <p id="info"></p>
   <button class="pbtn" id="go" type="button" aria-label="Prijava"></button>
+  <button id="me" type="button">MOJE PRIJAVE</button>
 </div>
 
 <section class="panel" aria-label="Spisak učesnika">
@@ -53,6 +54,14 @@
   </form>
   <div class="view" id="done" hidden></div>
   <div class="view" id="qrv" hidden></div>
+  <form class="view" id="my" novalidate hidden>
+    <p class="ttl">MOJE PRIJAVE</p>
+    <label class="field" id="l-mjmbg">JMBG<input id="m-jmbg" inputmode="numeric" maxlength="13" autocomplete="off"></label>
+    <label class="field" id="l-mmail">E-MAIL<input id="m-mail" type="email" autocomplete="email"></label>
+    <p class="err" id="m-err" role="alert"></p>
+    <div class="center"><button class="chip px" type="submit">PRONAĐI</button></div>
+    <div id="found" aria-live="polite"></div>
+  </form>
 </dialog>
 
 <script>
@@ -67,6 +76,7 @@
 <!--include js/form.js-->
 <!--include js/ticket.js-->
 <!--include js/register.js-->
+<!--include js/lookup.js-->
 <!--include js/scene.js-->
 <!--include js/edge.js-->
 <!--include js/boot.js-->
