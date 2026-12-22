@@ -795,6 +795,24 @@ pub fn valid_email(e: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// Opens a data folder in a test. Another test may be starting a child process at this very
+    /// moment (the abort test below runs one): between its fork and its exec the child holds a
+    /// copy of every file this process has open, the lock on a folder we have just closed among
+    /// them, so for an instant that folder still looks taken and `App::open` refuses. The server
+    /// itself never starts a process, so only tests have to wait this out.
+    fn open(path: &str) -> App {
+        for _ in 0..400 {
+            match App::open(path) {
+                Ok(app) => return app,
+                Err(e) if e.to_string().contains("already using") => {
+                    std::thread::sleep(std::time::Duration::from_millis(5))
+                }
+                Err(e) => panic!("cannot open {}: {}", path, e),
+            }
+        }
+        panic!("{} stayed locked for two seconds", path);
+    }
+
     #[test]
     fn email_validation() {
         assert!(valid_email("ana@example.rs"));
@@ -983,7 +1001,7 @@ mod tests {
 
         let named = |num, race, first: &str| Registration { first: first.to_string(), ..reg(num, race) };
         let (version, json, next) = {
-            let app = App::open(path).unwrap();
+            let app = open(path);
             assert_eq!(published_version(&app), 0);
             let mut state = app.state.write().unwrap();
             for event in [
@@ -1005,7 +1023,7 @@ mod tests {
             // `app` is dropped here: the journal closes and the folder is free for the next open.
         };
 
-        let app = App::open(path).unwrap();
+        let app = open(path);
         assert_eq!(app.journal.lock().unwrap().seq(), version);
         assert_eq!(published_version(&app), version);
         let state = app.state.read().unwrap();
@@ -1079,7 +1097,7 @@ mod tests {
             )
         };
         let before = {
-            let app = App::open(path).unwrap();
+            let app = open(path);
             let mut state = app.state.write().unwrap();
             for event in [
                 Event::AccountCreated(account(1, "ana_90", "correct horse 1")),
@@ -1101,7 +1119,7 @@ mod tests {
         assert_eq!(before.0, 10);
         assert_eq!(before.3, [103, 203, 302], "the numbers a server without a rewrite gives");
 
-        let app = App::open(path).unwrap(); // 10 records, 5 live: rewritten at start
+        let app = open(path); // 10 records, 5 live: rewritten at start
         assert_eq!(app.journal.lock().unwrap().records(), 5);
         assert_eq!(seen(&app), before);
         let state = app.state.read().unwrap();
@@ -1132,7 +1150,7 @@ mod tests {
         let running = seen(&app);
         assert_eq!(running.0, 11 + 2 * COMPACT_AFTER as u64);
         drop(app);
-        assert_eq!(seen(&App::open(path).unwrap()), running);
+        assert_eq!(seen(&open(path)), running);
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -1143,7 +1161,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("d2-store-{}-poison", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         crypto::init().unwrap(); // a new journal's id is random; every Linux has /dev/urandom
-        let app = App::open(dir.to_str().unwrap()).unwrap(); // temp_dir is valid UTF-8 here
+        let app = open(dir.to_str().unwrap()); // temp_dir is valid UTF-8 here
         assert!(!app.poisoned());
 
         // Each thread takes one lock and panics while holding it. `join` returns the panic as
@@ -1213,7 +1231,7 @@ mod tests {
             stderr
         );
 
-        let app = App::open(dir.to_str().unwrap()).unwrap(); // temp_dir is valid UTF-8 here
+        let app = open(dir.to_str().unwrap()); // temp_dir is valid UTF-8 here
         assert!(!app.poisoned());
         let state = app.state.read().unwrap();
         let nums: Vec<u16> = state.regs.iter().map(|r| r.num).collect();
@@ -1232,7 +1250,7 @@ mod tests {
     fn poisoned_child() {
         let Ok(dir) = std::env::var(CHILD_DIR) else { return };
         crypto::init().unwrap(); // a new journal's id is random; every Linux has /dev/urandom
-        let app = App::open(&dir).unwrap();
+        let app = open(&dir);
         {
             let mut state = app.state.write().unwrap();
             for num in [101, 102, 103] {

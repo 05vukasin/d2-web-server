@@ -697,6 +697,22 @@ fn remove_if_present(path: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    /// Opens a folder in a test, waiting while it still looks taken: a child process that another
+    /// test is starting holds, between its fork and its exec, a copy of the lock we just closed
+    /// (the same race is explained at `open` in the tests of `src/store.rs`).
+    fn open(dir: &Path) -> Opened {
+        for _ in 0..400 {
+            match Journal::open(dir) {
+                Ok(opened) => return opened,
+                Err(e) if e.to_string().contains("already using") => {
+                    std::thread::sleep(std::time::Duration::from_millis(5))
+                }
+                Err(e) => panic!("cannot open {}: {}", dir.display(), e),
+            }
+        }
+        panic!("{} stayed locked for two seconds", dir.display());
+    }
+
     const VECTOR_HEADER: &[u8] = b"H\t1\t5f3a9c0e11d2b7a4\t0\t101\t201\t301\tc5851f39\n";
     const VECTOR_CANCEL: &[u8] = b"C\t2\t101\t1800000600\t2072386a\n";
 
@@ -1075,7 +1091,7 @@ mod tests {
         let dir = temp_folder("rewrite");
         let live = reg(102, Race::Half, "Bojan", "Ilić", "b@example.rs");
         let id = {
-            let mut j = Journal::open(&dir).unwrap().journal;
+            let mut j = open(&dir).journal;
             j.append(&Event::Registered(reg(101, Race::Half, "Ana", "Petrović", "a@example.rs"))).unwrap();
             j.append(&Event::Registered(live.clone())).unwrap();
             j.append(&Event::AccountCreated(account(1))).unwrap();
@@ -1086,7 +1102,7 @@ mod tests {
             assert!(!dir.join(NEW_FILE_NAME).exists());
             j.id().to_string()
         };
-        let opened = Journal::open(&dir).unwrap();
+        let opened = open(&dir);
         assert_eq!(opened.header, Header { id, base_seq: 4, next: [103, 201, 301] });
         let seqs: Vec<u64> = opened.records.iter().map(|r| r.seq).collect();
         assert_eq!(seqs, [4, 4]);
@@ -1103,7 +1119,7 @@ mod tests {
         // A second rewrite of a file that already starts with snapshot records.
         j.rewrite(&[Event::AccountCreated(account(1))], [103, 201, 301]).unwrap();
         drop(j);
-        let opened = Journal::open(&dir).unwrap();
+        let opened = open(&dir);
         assert_eq!((opened.header.base_seq, opened.journal.seq(), opened.records.len()), (5, 5, 1));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1112,14 +1128,14 @@ mod tests {
     fn leftover_new_file_is_removed_at_open() {
         let dir = temp_folder("leftover");
         let journal = {
-            let mut j = Journal::open(&dir).unwrap().journal;
+            let mut j = open(&dir).journal;
             j.append(&Event::Registered(reg(101, Race::Half, "Ana", "Petrović", "a@example.rs"))).unwrap();
             drop(j);
             std::fs::read(dir.join(FILE_NAME)).unwrap()
         };
         // What a crash in the middle of step 2 leaves: half a new journal next to the old one.
         std::fs::write(dir.join(NEW_FILE_NAME), &journal[..30]).unwrap();
-        let opened = Journal::open(&dir).unwrap();
+        let opened = open(&dir);
         assert!(!dir.join(NEW_FILE_NAME).exists());
         assert_eq!((opened.records.len(), opened.journal.seq()), (1, 1));
         assert_eq!(std::fs::read(dir.join(FILE_NAME)).unwrap(), journal);
