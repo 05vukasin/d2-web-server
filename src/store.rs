@@ -68,7 +68,7 @@ impl App {
             state.regs.len()
         );
 
-        let published = Published::new(prepare(&state));
+        let published = Published::new(prepare(&state, journal.seq()));
         Ok(App { citizens, state: RwLock::new(state), published, journal: Mutex::new(journal) })
     }
 
@@ -77,6 +77,17 @@ impl App {
     fn log(&self, event: &Event) -> io::Result<u64> {
         // `append` never panics, so the mutex cannot be poisoned.
         self.journal.lock().unwrap().append(event)
+    }
+
+    /// Every accepted change takes this path: the journal, then `State::apply`, then the prepared
+    /// responses of the new version. The caller holds the state write lock, so two changes reach
+    /// all three in the order they happened, and a client that got its answer sees the new state
+    /// on its next request. If the journal write fails, nothing changes.
+    fn commit(&self, state: &mut State, event: &Event) -> io::Result<()> {
+        let version = self.log(event)?;
+        state.apply(event);
+        self.published.publish(prepare(state, version));
+        Ok(())
     }
 
     /// A new registration. Returns it together with the secret token, which the server does not keep.
@@ -131,14 +142,9 @@ impl App {
             pay_ref: pay_ref.to_uppercase(),
         };
 
-        let event = Event::Registered(reg.clone());
-        if self.log(&event).is_err() {
+        if self.commit(&mut state, &Event::Registered(reg.clone())).is_err() {
             return Err(Rejection(500, "storage"));
         }
-        state.apply(&event);
-        // Still under the state write lock: two changes publish in the order they happened, and
-        // a client that got its answer sees the new state on its next request.
-        self.published.publish(prepare(&state));
         Ok((reg, token))
     }
 
@@ -153,14 +159,9 @@ impl App {
         if !reg.race.is_open(date::now()) {
             return Err(Rejection(409, "cancel_closed"));
         }
-        let event = Event::Cancelled { num, at: date::now() };
-        if self.log(&event).is_err() {
+        if self.commit(&mut state, &Event::Cancelled { num, at: date::now() }).is_err() {
             return Err(Rejection(500, "storage"));
         }
-        state.apply(&event);
-        // Still under the state write lock: two changes publish in the order they happened, and
-        // a client that got its answer sees the new state on its next request.
-        self.published.publish(prepare(&state));
         Ok(())
     }
 
@@ -258,10 +259,12 @@ impl State {
 }
 
 /// Every prepared response that belongs to this state. Called once at start and after every
-/// change that reached the journal. Another topic that wants a response built once per state
-/// adds its one line here.
-fn prepare(state: &State) -> Set {
+/// change that reached the journal. `version` is the journal's sequence number after that change
+/// (`Journal::seq`), the one version number of the state; the set carries it. Another topic that
+/// wants a response built once per state adds its one line here.
+fn prepare(state: &State, version: u64) -> Set {
     let mut set = Set::new();
+    set.version = version;
     assets::add_prepared(&mut set);
 
     let (json, etag) = state.public_json();
@@ -351,6 +354,54 @@ mod tests {
         assert_eq!(state.next_number(Race::Half), 102);
         // The other races keep their own blocks.
         assert_eq!(state.next_number(Race::Ten), 201);
+    }
+
+    /// The version of the set every worker would serve right now.
+    fn published_version(app: &App) -> u64 {
+        let published = &app.published;
+        crate::prepared::Reader::new(published).current(published).version
+    }
+
+    /// Changes go through `commit`, the path `register` and `cancel` take, so the test does not
+    /// depend on today's date (both refuse once the races have closed).
+    #[test]
+    fn replay_reaches_the_same_version() {
+        let dir = std::env::temp_dir().join(format!("d2-store-{}-replay", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        crypto::init().unwrap(); // a new journal's id is random; every Linux has /dev/urandom
+        let path = dir.to_str().unwrap(); // temp_dir is valid UTF-8 here
+
+        let named = |num, race, first: &str| Registration { first: first.to_string(), ..reg(num, race) };
+        let (version, json, next) = {
+            let app = App::open(path).unwrap();
+            assert_eq!(published_version(&app), 0);
+            let mut state = app.state.write().unwrap();
+            for event in [
+                Event::Registered(named(101, Race::Half, "Ana")),
+                Event::Registered(named(102, Race::Half, "Bojan")),
+                Event::Registered(named(201, Race::Ten, "Vesna")),
+                Event::Cancelled { num: 102, at: 1_800_000_000 },
+            ] {
+                app.commit(&mut state, &event).unwrap();
+            }
+            let version = app.journal.lock().unwrap().seq();
+            assert_eq!(version, 4, "one version per accepted change");
+            let snapshot = (version, state.public_json().0, state.next);
+            drop(state);
+            assert_eq!(published_version(&app), version, "the published set carries the new version");
+            snapshot
+            // `app` is dropped here: the journal closes and the folder is free for the next open.
+        };
+
+        let app = App::open(path).unwrap();
+        assert_eq!(app.journal.lock().unwrap().seq(), version);
+        assert_eq!(published_version(&app), version);
+        let state = app.state.read().unwrap();
+        assert_eq!(state.public_json().0, json, "same list after the restart");
+        assert!(json.contains("Ana") && json.contains("Vesna") && !json.contains("Bojan"));
+        assert_eq!(state.next, next, "start numbers continue where they stopped");
+        drop(state);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
