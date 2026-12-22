@@ -105,7 +105,7 @@ python3 test/fill.py empty    # cancel what the script registered
 
 | Request | Answer |
 |---|---|
-| `GET /` | the page |
+| `GET /` | the page; gzip-compressed (compressed once at build time) when `Accept-Encoding` lists `gzip`, plain otherwise; `Vary: Accept-Encoding`, a weak `ETag` shared by both and `304` |
 | `GET /api/state` | races and the public start list; `ETag` and `304` when nothing changed; with `FAKE_NOW` it ends with `"skew":<seconds>` |
 | `POST /api/register` (`name, jmbg, email, race, shirt`) | `201` with the registration with its QR matrix (`qr`: 21 rows as 6 hex digits each), the cancellation code and the receipt; sets the cookie |
 | `GET /api/mine` | registrations this device holds a cookie for, each with its QR matrix (`qr`: 21 rows as 6 hex digits each) |

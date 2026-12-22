@@ -15,7 +15,9 @@ script block. An include line is a line whose trimmed text is exactly
 
 where `PATH` is relative to `static/`. The build replaces the whole line, including its newline,
 by the lines of that file, after the rule below. Every other line goes through the same rule. The output is written to
-`$OUT_DIR/page.html`, inside the cargo target directory, so git never sees it.
+`$OUT_DIR/page.html`, inside the cargo target directory, so git never sees it. Next to it `build.rs` writes
+`page.html.gz` (`gzip -9 -n`), which the server sends to browsers that accept gzip; without the
+`gzip` tool, or with `PAGE_GZIP=off`, that file is empty and only the plain page is served.
 
 Every module ends with a newline. Keep files in LF, not CRLF: the joined page is compared byte for
 byte (`./.bin/server --page | sha256sum`).
