@@ -2,11 +2,14 @@
 # Deploy a build of the server into the reference virtual machine (deploy/vm.sh), switch to it,
 # restart, verify, and roll back by itself if verification fails. See docs/DEPLOYMENT.md.
 #
-#   deploy/deploy.sh [push] [path to executable]   default path: .bin/server
+#   deploy/deploy.sh [push] [path to executable]   default path: .bin/server-static
 #   deploy/deploy.sh rollback                      switch back to the previous release
 #   deploy/deploy.sh status                        current release, service state, counters
 #
-# It never builds: the executable comes from ./scripts/dev.sh build.
+# It never builds: the executable comes from ./scripts/dev.sh build-static. Only a statically linked
+# executable is pushed: the laptop's default build needs the laptop's C library (glibc) and the
+# guest's may be older, while the static one carries its C library (musl) inside and needs nothing
+# from the guest. Step 1 checks this with `file` and `ldd` before anything is contacted.
 #
 # THE JOURNAL. /var/lib/d2/registrations.log holds every acknowledged registration and is written
 # only by the server. This script reads it (size, SHA-256), copies it into the backup folder, and
@@ -224,7 +227,7 @@ verify() {
 cmd_help() {
     cat <<EOF
 Usage:
-  deploy/deploy.sh [push] [path to executable]   deploy a build (default path: .bin/server)
+  deploy/deploy.sh [push] [path to executable]   deploy a static build (default: .bin/server-static)
   deploy/deploy.sh rollback                      switch back to the previous release
   deploy/deploy.sh status                        current release, service state, counters
   deploy/deploy.sh help                          this text
@@ -235,24 +238,32 @@ EOF
 }
 
 cmd_push() {
-    local exe="${1:-$ROOT/.bin/server}" description static=0 sha now release
+    local exe="${1:-$ROOT/.bin/server-static}" description libs sha now release
     local name src local_sha guest_sha changed=0 old_current old_previous fp
 
     step 1 "check the executable and the data on the laptop"
-    need "no such file: $exe (build it with ./scripts/dev.sh build)" test -f "$exe"
+    need "no such file: $exe (build it with ./scripts/dev.sh build-static)" test -f "$exe"
     if [[ -f "$exe" ]]; then
         description="$(file -b "$exe")"
         note "file: $description"
         if [[ "$description" != *"ELF 64-bit"* || "$description" != *"x86-64"* ]]; then
             die "$exe is not an x86-64 ELF executable"
         fi
-        # "static-pie linked" also counts: such a program needs no shared libraries either.
-        [[ "$description" == *static* ]] && static=1
+        # Two independent checks that the guest needs no library of its own. `file` reads the ELF
+        # headers ("static-pie linked" also counts: no interpreter, no shared library). `ldd` asks
+        # the laptop's loader; for a static file it prints "statically linked" (static-pie) or
+        # "not a dynamic executable" (and exits 1), and for anything else the libraries it needs.
+        libs="$(ldd "$exe" 2>&1 || true)"
+        note "ldd: $libs"
+        if [[ "$description" != *"statically linked"* && "$description" != *"static-pie linked"* ]] ||
+            [[ "$libs" != *"statically linked"* && "$libs" != *"not a dynamic executable"* ]]; then
+            die "$exe is not statically linked; build the static one with ./scripts/dev.sh build-static"
+        fi
+        note "statically linked: the guest needs no library for it"
         sha="$(sha256sum "$exe" | cut -c1-64)"
     else
         sha="000000000000<sha256 of the executable>"
     fi
-    if ((static)); then note "statically linked"; else note "dynamically linked: ldd checks it in the guest"; fi
     now="$(date -u +%Y%m%d-%H%M%S)"
     release="$now-${sha:0:12}"
     note "sha256 $sha"
@@ -287,14 +298,6 @@ cmd_push() {
     step 5 "upload the executable to $RELEASES/$release"
     run "${SCP[@]}" "$exe" "d2-vm:/tmp/d2-web-server.$release"
     remote "sudo install -D -o root -g root -m 0755 /tmp/d2-web-server.$release $RELEASES/$release/d2-web-server && rm -f /tmp/d2-web-server.$release"
-    if ((static == 0)); then
-        local libs
-        libs="$(remote_out "ldd $RELEASES/$release/d2-web-server" || true)"
-        [[ -n "$libs" ]] && printf '%s\n' "$libs" | sed 's/^/    /'
-        if [[ "$libs" == *"not found"* ]]; then
-            die "the guest lacks a library the executable needs (see 'not found' above); nothing was switched"
-        fi
-    fi
 
     step 6 "upload the reference data if it differs"
     # Exactly these two names, nothing else: the journal in the same folder is never touched.

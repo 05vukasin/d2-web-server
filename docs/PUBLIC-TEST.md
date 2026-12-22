@@ -151,7 +151,7 @@ deploy/btop.sh install    # into the running guest: scp, then sudo dpkg --instal
 deploy/vm.sh net-up          # only after a reboot: the tap device and the guard rules
 deploy/vm.sh start
 deploy/vm.sh wait
-./scripts/dev.sh build && deploy/deploy.sh     # if the guest does not have the build you want
+./scripts/dev.sh build-static && deploy/deploy.sh   # if the guest does not have the build you want
 curl -s -o /dev/null -w '%{http_code}\n' http://10.77.0.2:8080/          # 200
 curl -s -o /dev/null -w '%{http_code}\n' http://10.77.0.2:8080/metrics   # 404
 ```

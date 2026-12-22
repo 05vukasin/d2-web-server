@@ -13,6 +13,7 @@ command, so that every claim about memory in this project is a number anyone can
 ./scripts/dev.sh footprint small     # the rows of the smallest build (nightly, see "The smallest build")
 ./scripts/dev.sh footprint conn [N]  # memory per open connection (N = 10,000 by default)
 ./scripts/dev.sh footprint check     # the report, then fail if a number is over its budget
+./scripts/dev.sh footprint-static    # the same check for the static build (see "Static build")
 ```
 
 `footprint` (also `footprint report`) runs `scripts/footprint.py report .bin/server` under the
@@ -517,6 +518,129 @@ same page as `.bin/server --page`, byte for byte.
 The executable's resident pages fall by 400 kB and `libgcc_s` is no longer mapped; resident
 memory at start falls by 516 kB, the fair share (PSS) by 430 kB. Anonymous memory, the part that
 grows with load, is almost the same: the small build changes the code, not the data.
+
+## Static build
+
+A second executable of the same source, linked statically against musl instead of dynamically
+against the laptop's glibc (#48). The default build needs the C library of the machine it runs
+on: `.bin/server` asks the loader for `libc.so.6` and `libgcc_s.so.1`, requires symbol version
+`GLIBC_2.34`, and carries the ABI tag of the laptop's glibc (Linux 6.1.0 or newer). The static
+build carries its C library inside: no interpreter, no shared library, one file that runs on
+x86-64 Linux whatever C library the machine has, or none. It is what `deploy/deploy.sh` pushes
+to the virtual machine (docs/DEPLOYMENT.md, "Deploying"). `check`, CI and
+`scripts/footprint.budget` stay on the default build.
+
+```
+./scripts/dev.sh build-static        # to ./.bin/server-static
+./scripts/dev.sh test-static [args]  # the unit tests, built for musl
+./scripts/dev.sh e2e-static          # build both, then test/e2e.py and test/conns.py against .bin/server-static
+./scripts/dev.sh footprint-static    # the report of .bin/server-static, checked against scripts/footprint-static.budget
+./scripts/dev.sh counters-static     # the counters of docs/COUNTERS.md for .bin/server-static
+```
+
+All of them take the machine-wide build lock and build into their own target directory
+(`~/.cache/d2-web-server/target-static-<hash of the worktree>`). They need the Rust target
+`x86_64-unknown-linux-musl`, a one-time `rustup target add x86_64-unknown-linux-musl`; without it
+they print two lines saying so and exit with status 2, before building anything. The command is
+`cargo build --release --bin d2-web-server --target x86_64-unknown-linux-musl`, with the profile of
+`Cargo.toml` and no linker flags: the target links statically by default (`static-pie`, so address
+randomisation is kept) with the start-up files and `libc.a` that come with the target itself
+(`rustlib/x86_64-unknown-linux-musl/lib/self-contained`), driven by the C compiler that is already
+installed. No musl C compiler is needed.
+
+### The same server (measured)
+
+Both executables from commit `3cc6beb`, one run of each suite:
+
+| Check | default (`.bin/server`) | static (`.bin/server-static`) |
+|---|---|---|
+| `file` | `ELF 64-bit LSB pie executable, x86-64, dynamically linked, interpreter /lib64/ld-linux-x86-64.so.2, for GNU/Linux 6.1.0` | `ELF 64-bit LSB pie executable, x86-64, static-pie linked` |
+| `ldd` | `linux-vdso.so.1`, `libgcc_s.so.1`, `libc.so.6`, `ld-linux-x86-64.so.2` | `statically linked` |
+| `readelf -lW … \| grep -c INTERP`, `readelf -dW … \| grep -c NEEDED` | 1, 2 | 0, 0 |
+| unit tests (`test`, `test-static`) | 201 + 24 passed, 4 ignored | 201 + 24 passed, 4 ignored |
+| `test/e2e.py` (with `test/durability.py`) | 385 checks, `ALL PASSED` | 385 checks, `ALL PASSED` |
+| `test/conns.py` (`LOOPS=1` and `LOOPS=4`) | 62 checks, all passed | 62 checks, all passed |
+
+The unit tests of `src/sys.rs` call every hand-written C function (`epoll_*`, `accept4`,
+`listen`, `eventfd`, `getrlimit`/`setrlimit`, `sigemptyset`/`sigaddset`, `pthread_sigmask`,
+`signalfd`); built for musl they show that each declaration, structure and constant there matches
+musl too, not only glibc: musl also packs `struct epoll_event` on x86-64 (12 bytes), its
+`sigset_t` is also 128 bytes, `rlim_t` is 64 bits, and the flag values are the kernel's. The two
+logs list the same checks in the same order. The only differences are timings, the memory each
+`conns.py` run measured, and in the kill tests of `test/durability.py` how many registrations
+had been acknowledged when the kill landed (one more than the threshold for the default build,
+exactly the threshold for the static one in this run): when the kill arrives is a race in the
+test, not a property of the build, and every check passed in both. `.bin/server-static --page` prints the same page as
+`.bin/server --page`, byte for byte (50,205 B).
+
+### Side by side (measured)
+
+`python3 scripts/footprint.py report` and `python3 scripts/counters.py` on both executables of
+commit `3cc6beb`. The report was taken once for the default build and six times for the static
+one (the ranges are of those six runs); the counters once each.
+
+| | default, glibc 2.44, dynamic | static, musl |
+|---|---|---|
+| `exe.file` | 732,832 B | 861,448 B (+128,616 B: musl and the unwinder move inside) |
+| `exe.text` / `exe.rodata` / `exe.unwind` | 517,841 / 113,792 / 60,140 B | 625,196 / 129,804 / 63,560 B |
+| `proc.threads` | 3 | 3 |
+| `proc.rss` at start | 3,180 kB | 944 to 1,024 kB |
+| `proc.rss_anon` | 396 kB | 208 to 216 kB |
+| `proc.pss` (fair share) at start | 1,075 kB | 980 kB, about the same as its resident figure |
+| `proc.vm_size` | 136,012 kB | 1,836 kB |
+| `map.exe` | 652 kB | 744 to 828 kB |
+| `map.libc` / `map.other_files` | 1,596 / 604 kB | 0 / 4 kB (the vdso) |
+| `map.heap_main` / `map.heap_arenas` / reserved by arenas | 220 / 8 / 131,072 kB | 4 / 0 / 0 kB |
+| `map.other_anon` | 72 kB | 160 kB (musl's allocator maps small anonymous regions) |
+| `warm.proc.rss` after 1,024 requests | 3,180 kB | 984 kB |
+| system calls per request, `state-304` and `page` | 6: `accept4` 2, `close`, `epoll_wait`, `recvfrom`, `sendto` | 6: the same, with `epoll_pwait` in place of `epoll_wait` |
+| allocations per request, `state-304` and `page-200` | 0 and 0 | 0 and 0 |
+| `rss_idle_kb` / `rss_anon_idle_kb` (counters, full races) | 3,320 / 488 kB | 1,040 / 316 kB |
+| anonymous memory per open connection (1,000 idle) | 90 B | 94 B |
+| per connection that sent half a request | 94 B | 143 B |
+| file descriptors per open connection | 1.00 | 1.00 |
+| bytes and packets on the wire | the same | the same |
+| throughput | to be measured by the maintainer | to be measured by the maintainer |
+| runs on | glibc 2.34 or newer | any x86-64 Linux |
+
+Resident memory drops about three times, but the fair share barely moves: the 2.2 MB that
+disappear were `libc.so.6`, the loader and `libgcc_s`, pages that every other process on the
+machine shares, and the static executable is 92 to 176 kB more resident in their place. So the value of
+this build is deployment and predictability, not memory. The classification of the report holds
+as it is: there is no `map.libc` and no arena reservation, musl's allocator takes memory from
+`[heap]` and from small anonymous mappings (`map.heap_main`, `map.other_anon`), and the resident
+lines add up to `proc.rss` in every run. In a static executable every resident page is the
+process's own, so `scripts/footprint-static.budget` also limits `proc.rss`, the one key the
+default budget leaves out.
+
+Differences between the two C libraries that matter here:
+
+- **Allocator.** musl's allocator (mallocng) has no thread arenas: the 128 MB of reserved address
+  space of the default build disappear, and memory is steadier. It serialises allocation between
+  threads, so many threads allocating at once are slower. The hot requests make no allocation at
+  all (the counters above, both builds), so that cost lands only on the requests that a helper
+  thread answers. Connections that hold half a request cost 143 B of anonymous memory each
+  instead of 94 B in this one run: the read buffers are the same, the allocator rounds and places
+  them differently.
+- **System calls.** musl implements `epoll_wait` with the `epoll_pwait` system call and no signal
+  mask, which the kernel treats the same. That is the only difference `strace` showed per request.
+- **Name resolution.** `ADDR` is an address and a port, which the standard library parses without
+  a lookup. A host name there would be resolved by musl itself from `/etc/hosts` and
+  `/etc/resolv.conf`, without the name service modules glibc would load. `TRUSTED_PROXY` takes
+  addresses only (a name stops the server with exit code 2 on both builds).
+- **Threads.** The standard library gives every thread the stack size it asks for (256 KB for the
+  helpers and the loops after the first, `src/helpers.rs`, `src/main.rs`) on both C libraries, so
+  stacks do not change (`map.stacks` 28 kB on both).
+- **Copying.** musl's `memcpy` is plainer than glibc's, which picks a vector version for the
+  processor at start. Prepared responses are sent from buffers built once, so the hot path copies
+  little either way; the maintainer's throughput comparison will say whether it shows.
+
+**Smallest and static at once.** The smallest build of the previous section rebuilds the standard
+library with the nightly compiler. For the musl target that needs the nightly toolchain's own copy
+of the target (`rustup target add x86_64-unknown-linux-musl --toolchain nightly`): the start-up
+files and `libc.a` come with each toolchain's copy of the target, and the nightly toolchain on the
+laptop has only `x86_64-unknown-linux-gnu`. Not installed and not tried, so its size is not
+known.
 
 ## What is not worth doing, with the numbers
 

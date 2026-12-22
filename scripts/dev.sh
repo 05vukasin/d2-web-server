@@ -14,6 +14,11 @@
 #   ./scripts/dev.sh check            build + test + e2e + size + footprint check: run this before a pull request
 #   ./scripts/dev.sh run              build, then run the server (ADDR and DATA are respected)
 #   ./scripts/dev.sh build-small      optional smallest server, nightly + rebuilt std, to ./.bin/server-small
+#   ./scripts/dev.sh build-static     statically linked server (musl), one file for any x86-64 Linux, to ./.bin/server-static
+#   ./scripts/dev.sh test-static [args]   the unit tests, built for musl
+#   ./scripts/dev.sh e2e-static       build both, then the end-to-end tests against ./.bin/server-static
+#   ./scripts/dev.sh footprint-static    build, report and check ./.bin/server-static (scripts/footprint-static.budget)
+#   ./scripts/dev.sh counters-static [--check FILE] [--no-alloc]   the counters of ./.bin/server-static
 #   ./scripts/dev.sh shot URL OUT.png [WIDTH,HEIGHT]   screenshot with headless Chromium
 #   ./scripts/dev.sh front cost|shots|diff   client cost in headless Chromium (docs/CLIENT_COST.md)
 #   ./scripts/dev.sh size             page bytes on the wire, empty and full; fails over budget (docs/FRONTEND.md)
@@ -94,6 +99,37 @@ small_cargo() {
 }
 export -f small_cargo
 
+# The static build (docs/FOOTPRINT.md, "Static build"). The executable on this laptop is linked
+# against its C library (glibc) and starts only where a new enough glibc is installed. Built for
+# the target x86_64-unknown-linux-musl, the C library (musl) is copied into the executable: one
+# file with no loader and no shared library, for any x86-64 Linux. No linker flags and no
+# .cargo/config.toml: this target links statically by default, with the crt files and libc.a
+# that come with the target itself (rustlib/x86_64-unknown-linux-musl/lib/self-contained), so no
+# musl C compiler is needed. Its own target directory, like the smallest build; check, CI and the
+# budgets stay on the default build.
+STATIC_TARGET=x86_64-unknown-linux-musl
+export STATIC_TARGET_DIR="$SHARED/target-static-$(printf %s "$ROOT" | sha256sum | cut -c1-12)"
+
+# Exits with status 2 and the two lines below, instead of a cargo error. Asks rustc, not rustup,
+# whether the target's standard library is there.
+need_static() {
+  if [ ! -d "$(rustc --print target-libdir --target "$STATIC_TARGET" 2>/dev/null)" ]; then
+    echo "The static build needs the Rust target $STATIC_TARGET, which is not installed." >&2
+    echo "Install it once with:  rustup target add $STATIC_TARGET" >&2
+    exit 2
+  fi
+}
+
+# Only the server is built for musl: the load generator and the tests stay on the default build.
+build_static() {
+  need_static
+  locked bash -c '
+    set -euo pipefail
+    CARGO_TARGET_DIR="$STATIC_TARGET_DIR" nice cargo build --release --quiet --bin d2-web-server --target '"$STATIC_TARGET"'
+    cp "$STATIC_TARGET_DIR/'"$STATIC_TARGET"'/release/d2-web-server" "'"$ROOT"'/.bin/server-static"
+  '
+}
+
 case "${1:-}" in
   build) build ;;
   test)  shift; locked nice cargo test --release --quiet "$@" ;;
@@ -111,6 +147,25 @@ case "${1:-}" in
       echo "'"$ROOT"'/.bin/server-small $(stat -c %s "$exe") B"
     '
     ;;
+  build-static) build_static ;;
+  # The unit tests of src/sys.rs call every hand-written C function; built for musl they check
+  # that each declaration also matches musl, not only glibc.
+  test-static)
+    shift; need_static
+    locked env CARGO_TARGET_DIR="$STATIC_TARGET_DIR" nice cargo test --release --quiet --target "$STATIC_TARGET" "$@" ;;
+  # The same checks as `e2e`, against the static executable. `build` comes first because
+  # test/e2e.py runs the load generator it finds next to the server, ./.bin/loadgen.
+  e2e-static)
+    need_static; build; build_static
+    python3 test/e2e.py "$ROOT/.bin/server-static"; python3 test/conns.py "$ROOT/.bin/server-static" ;;
+  footprint-static)
+    build_static
+    locked python3 scripts/footprint.py check "$ROOT/.bin/server-static" scripts/footprint-static.budget ;;
+  # As `counters`, with the allocation rows taken from `test-static`. Not under the lock as a whole
+  # for the same reason as `counters`.
+  counters-static)
+    shift; need_static; build; build_static
+    COUNTERS_TEST=test-static python3 scripts/counters.py "$ROOT/.bin/server-static" "$ROOT/.bin/loadgen" "$@" ;;
   shot)
     url="${2:?URL}"; out="${3:?output.png}"; size="${4:-390,844}"
     locked timeout 90 chromium --headless=new --disable-gpu --hide-scrollbars \
@@ -218,5 +273,5 @@ case "${1:-}" in
       prof=(--prof "$ROOT/.bin/server.prof")
     fi
     locked python3 scripts/profile.py "$ROOT/.bin/server" "$ROOT/.bin/floor" "$ROOT/.bin/loadgen" "${prof[@]}" "$@" ;;
-  *) sed -n '2,30p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 1 ;;
+  *) sed -n '2,35p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac

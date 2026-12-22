@@ -1,0 +1,15 @@
+# Upper limits for the static build, checked by ./scripts/dev.sh footprint-static (not part of
+# ./scripts/dev.sh check, which stays on the default build). Same format and rules as
+# scripts/footprint.budget (docs/FOOTPRINT.md, "Budget" and "Static build").
+# Measured on the development laptop: rustc 1.100.1, target x86_64-unknown-linux-musl (the musl
+# that comes with that target), Linux 6.18, commit 3cc6beb, six runs of the report.
+# proc.rss is limited here and not in the default budget: in a static executable every resident
+# page belongs to this process (no shared library), so the total says something about us.
+#
+# key           limit     measured                 rule
+exe.file        880640  # measured 861448 B        x 1.02, rounded up to a multiple of 4096; musl and the unwinder are inside (+128616 B over the default build)
+exe.loaded      872448  # measured 851409 B        x 1.02, rounded up to a multiple of 4096; follows exe.file
+map.exe         884     # measured 744 to 828 kB   how much of the executable is resident; at most the whole file, so it follows the limit of exe.file (860 kB) + 24 kB
+proc.rss_anon   272     # measured 208 to 216 kB   x 1.25, rounded up to a multiple of 4 kB
+proc.rss        1128    # measured 944 to 1024 kB  x 1.10, rounded up to a multiple of 4 kB; the executable, the heap, the stacks, the vdso: nothing shared
+proc.threads    3       # measured 3               exactly, with LOOPS=1: the event loop and its two helpers; LOOPS + 2 in general
