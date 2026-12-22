@@ -110,7 +110,37 @@ shortest possible description, its Kolmogorov complexity, is therefore a few kil
 program itself. The bound above does not describe that; it describes the data *as if it were
 real*, a sample from a distribution with no hidden seed. Real citizens have no seed, so the bound
 is the honest target for a format meant for real data, and a format that exploited the seed would
-be cheating. Issue #85 adds the measurement of the seed-derived variant.
+be cheating. The next part measures the seed-derived variant.
+
+### The zero-byte variant
+
+Every made-up citizen is a pure function of the first 12 digits of the JMBG: three outputs of
+SplitMix64 seeded with 2027 decide whether the person exists and which two names they have. The
+test module of `src/citizens.rs` restates the generator as `derive(jmbg)`, about thirty lines of
+Rust that need **zero bytes** of data on disk. The ignored test `file_matches_the_seed` asks both
+the file and `derive` about 100 days spread over the file, every region code from 70 to 97 (70, 90
+and 97 have nobody) and every serial number: **2,800,000 lookups, 47,409 people found, 0
+disagreements**, on who exists as well as on both names. No other test can check misses on the real
+file, because without the generator nobody knows which numbers are supposed to be absent.
+
+The same test times both ways over the same numbers. One run on the development laptop, with the
+file in the page cache, printed **1,587 ns** per lookup from the file and **34 ns** from the seed.
+Take these as an indication only: they come from a shared laptop, not from a controlled benchmark.
+
+It stays a test and never becomes a way to run the server, for three reasons:
+
+1. It cannot exist for real data. Real citizens are not the output of a function; it works here
+   only because the data is synthetic.
+2. The assignment asks for a citizens database, and a formula is not one.
+3. The file-based reader is what would survive contact with real data, so it is the code worth
+   running, explaining and defending. A second path in production would prove nothing about it.
+
+The point for the defence is the difference between two notions of "smallest". Shannon's bound
+(20.357 MB, part 2) is about data drawn at random from a source: no encoding can do better on
+average for data of this kind. The shortest description of one specific file, its Kolmogorov
+complexity, can be far smaller when the file has a short recipe. Ours has one: `test/gen_citizens.py`
+is 11,055 bytes (4,993 bytes with `gzip -9`), and that script plus the seed regenerates all
+24,813,360 bytes of `citizens.bin`.
 
 ## 5. Where the bits go
 
@@ -183,7 +213,8 @@ block starts and ends), then the day block itself, at most 4,096 bytes.
 
 ```
 python3 test/gen_citizens.py        # writes data/citizens.bin, about 10 to 25 seconds
-python3 test/citizens_bound.py      # prints every number in this document, about 10 seconds
+python3 test/citizens_bound.py      # prints the numbers of parts 2 to 7, about 10 seconds
+./scripts/dev.sh test file_matches_the_seed -- --ignored --nocapture   # the zero-byte variant
 ```
 
 The generator is deterministic, so everybody gets the same file, with SHA-256
