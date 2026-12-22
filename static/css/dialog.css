@@ -53,10 +53,13 @@ dialog::backdrop{background:rgb(5 7 15/.6)}
 .tk p{margin:0;display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px}
 .tk i{width:10px;height:10px;background:var(--c);flex:none}
 .tk b{color:var(--c)}
-/* the action icons under an account registration: the list's .cx, in the text colour, tight */
-.tk .cx{margin:-8px 0 -10px;padding:0;justify-content:flex-start;color:var(--ink)}
-.tk .cx svg{width:14px;height:14px}
+/* the action icons of an account (registrations, log out): the list's .cx, in the text colour, tight */
+.tk .cx,.who .cx{margin:-8px 0 -10px;padding:0;justify-content:flex-start;color:var(--ink)}
+.who .cx{justify-content:center}
+.tk .cx svg,.who .cx svg{width:14px;height:14px}
 .tk .cx[aria-pressed=true]{color:var(--pink)}
+/* the log-out icon stays at the end of the line; a long name wraps beside it */
+#m-a .who{flex-wrap:nowrap}
 .st{font-size:11px;font-weight:700;padding:2px 6px;color:#121826;background:var(--grn)}
 .st.locked{background:var(--yel)}
 .st.finished{background:var(--line);color:var(--soft)}
