@@ -3,9 +3,6 @@
 //! A password is never stored. Each account keeps a random salt and the PBKDF2-HMAC-SHA256 of
 //! the password with that salt; logging in recomputes it and compares the two results.
 
-// Used from the next task (#19, accounts in the store and the endpoints); remove it then.
-#![allow(dead_code)]
-
 use crate::crypto;
 use crate::model::Registration;
 
@@ -88,10 +85,11 @@ impl Account {
         self.jmbg == r.jmbg && self.email.eq_ignore_ascii_case(&r.email)
     }
 
-    /// One journal line: `A`, then the ten fields in the order of the struct, separated by tabs.
-    pub fn to_journal(&self) -> String {
+    /// The ten fields in the order of the struct, separated by tabs. The journal writes them
+    /// after the letter `A` and the sequence number (`journal::encode_event`).
+    pub fn journal_fields(&self) -> String {
         format!(
-            "A\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             self.id,
             self.username,
             self.salt,
@@ -105,7 +103,7 @@ impl Account {
         )
     }
 
-    /// The reverse of `to_journal` (without the leading "A").
+    /// The reverse of `journal_fields`.
     pub fn from_journal(f: &[&str]) -> Option<Account> {
         if f.len() != 10 {
             return None;
@@ -188,13 +186,12 @@ mod tests {
     #[test]
     fn journal_round_trip() {
         let acc = sample("correct horse");
-        let line = acc.to_journal();
-        assert!(line.starts_with("A\t"));
+        let line = acc.journal_fields();
         let fields: Vec<&str> = line.split('\t').collect();
-        assert_eq!(fields.len(), 11);
-        let back = Account::from_journal(&fields[1..]).unwrap();
-        assert_eq!(back.to_journal(), line);
-        assert!(Account::from_journal(&fields[1..10]).is_none());
+        assert_eq!(fields.len(), 10);
+        let back = Account::from_journal(&fields).unwrap();
+        assert_eq!(back.journal_fields(), line);
+        assert!(Account::from_journal(&fields[..9]).is_none());
     }
 
     #[test]
