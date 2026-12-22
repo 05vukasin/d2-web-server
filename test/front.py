@@ -4,7 +4,7 @@
   ./scripts/dev.sh front cost [--check] [--json FILE]   numbers per viewport (docs/CLIENT_COST.md)
   ./scripts/dev.sh front shots DIR                      deterministic screenshots, one PNG per case
   ./scripts/dev.sh front diff DIR_A DIR_B [--max N]     compare two sets of screenshots pixel by pixel
-  ./scripts/dev.sh front sync                           the page's copy of the state against the server
+  ./scripts/dev.sh front sync                           the page's copy of the state, and when it asks
 
 How it sees inside the page without a debugging protocol: the real server runs on a free port with
 a temporary data folder, and a small proxy stands in front of it, the way a caching proxy would.
@@ -49,7 +49,7 @@ RUNS = 3  # loads per viewport; every key that does not end in _ms must repeat e
 # measured last (docs/CLIENT_COST.md, "Changes"). A change that improves a number
 # tightens its limit in the same pull request, so the improvement cannot be lost by accident.
 BUDGET = {
-    "page_bytes": 46995, "page_bytes_gz": 17447, "script_bytes": 31740, "script_bytes_gz": 12927,
+    "page_bytes": 47516, "page_bytes_gz": 17689, "script_bytes": 32261, "script_bytes_gz": 13167,
     "style_bytes": 10814, "style_bytes_gz": 3414,
     "nodes": 358, "svg_nodes": 75, "anims": 14, "raf_s": 0, "timer_s": 8, "put_s": 8, "put_s_covered": 0,
     "inner_load": 26846, "inner_click": 0, "inner_key": 0, "inner_dialog": 23739,
@@ -57,6 +57,8 @@ BUDGET = {
     "small_targets": 0, "unnamed": 0, "small_targets_own": 0, "unnamed_own": 0,
     "overflow_x": 0, "view_overflow_x": 0,
     "focus_after_coin": True, "focus_in_dialog": True, "focus_after_close": True, "row_kept": True,
+    "asks_h_active": 600, "asks_h_idle": 15, "asks_h_hidden": 0, "wakes_h_hidden": 0,
+    "ask_req_bytes": 457, "ask_req_headers": 12, "ask_resp_bytes": 60,
 }
 BUDGET_320 = {"overflow_x": 0, "view_overflow_x": 0}
 
@@ -65,7 +67,9 @@ KEYS = ["page_bytes", "page_bytes_gz", "script_bytes", "script_bytes_gz", "style
         "sync_ms", "ready_ms", "nodes", "svg_nodes", "anims", "raf_s", "timer_s", "put_s", "put_s_covered",
         "scene_ms", "inner_load", "inner_click", "inner_key", "row_kept", "inner_dialog", "focus_after_coin",
         "nodes_dialog", "anims_dialog", "raf_s_dialog", "timer_s_dialog", "focus_in_dialog", "focus_after_close", "overflow_x",
-        "view_overflow_x", "small_targets", "unnamed", "small_targets_own", "unnamed_own"]
+        "view_overflow_x", "small_targets", "unnamed", "small_targets_own", "unnamed_own",
+        "asks_h_active", "asks_h_idle", "asks_h_hidden", "wakes_h_hidden", "ask_req_bytes", "ask_req_headers",
+        "ask_resp_bytes"]
 
 SHOT_SIZES = ["320x568", "360x740", "390x844", "430x932", "844x390", "1280x800"]
 SCENES = ["page", "sel", "list", "dialog", "error", "own", "qr", "my"]
@@ -144,6 +148,10 @@ class Proxy:
         # `sync` mode: another script is injected, POST /__sync goes to on_sync, and every
         # request the page makes is logged as (method, path, status, body).
         self.inject, self.on_sync, self.log = (HEAD, TAIL), None, []
+        # raw_asks: every question (GET /s/<N>) exactly as the browser sent it, request line and
+        # headers, to weigh it. fake: if set, the body the next GET /s/<N> is answered with
+        # (200, no Cache-Control) instead of the server's answer, once.
+        self.raw_asks, self.fake = [], None
         self.got = threading.Event()
         proxy = self
 
@@ -175,6 +183,14 @@ class Proxy:
         if h.command == "POST" and path == "/__sync":
             self.answer(h, 200, [("Content-Type", "application/json")], json.dumps(self.on_sync(json.loads(body))).encode())
             return
+        if path.startswith("/s/"):
+            self.raw_asks.append(h.raw_requestline + b"".join(f"{k}: {v}\r\n".encode("latin-1")
+                                                              for k, v in h.headers.items()) + b"\r\n")
+            if self.fake is not None:
+                data, self.fake = self.fake, None
+                self.log.append((h.command, h.path, 200, data))
+                self.answer(h, 200, [], data)
+                return
         # Accept-Encoding is never forwarded, so the HTML arrives uncompressed and can be edited.
         sent = {k: h.headers[k] for k in ("Cookie", "Content-Type", "If-None-Match") if h.headers.get(k)}
         conn = http.client.HTTPConnection("127.0.0.1", self.upstream, timeout=10)
@@ -310,6 +326,8 @@ def cost(proxy, srv):
                 raise RuntimeError(f"{vp} {k} differs between loads: {values}")
             else:
                 row[k] = values[0]
+        if vp == "390x844":
+            row.update(rates(proxy, srv))
         results[vp] = row
     return results
 
@@ -361,18 +379,35 @@ def shots(proxy, out):
     print(f"{n} screenshots in {out}")
 
 
-# ---------- sync: the page's copy of the state against the server ----------
+# ---------- sync: the page's copy of the state against the server, and when it asks ----------
+
+def page_constants(srv):
+    """BASE, CAP and FRESH (ms) as the served page defines them (static/js/state.js)."""
+    page = srv.request("GET", "/")[2].decode()
+    m = re.search(r"const BASE=([\d.e]+),CAP=([\d.e]+),FRESH=([\d.e]+);", page)
+    if not m:
+        raise RuntimeError("the page defines no BASE, CAP and FRESH")
+    return [float(x) for x in m.groups()]
+
 
 def sync(proxy, srv):
-    """One page (390x844, owning registration 46 through its cookie) stays open while the server
-    changes. After every step the page asks (its own 15 s function, called now) and reports what it
-    shows; that must equal GET /api/state. The waits are longer than the 5 s the browser may keep
+    """Two pages, one after the other, both 390x844.
+
+    A: the copy of the state. The page (owning registration 46 through its cookie) stays open while
+    the server changes. After every step the page asks (its own `ask`, called now) and reports what
+    it shows; that must equal GET /api/state. The waits are longer than the 5 s the browser may keep
     an answer of /s/<N> (Cache-Control: max-age=5), so every question reaches the server, except
-    after the page's own cancel, which must go past the cache by itself. Returns the failures."""
+    after the page's own cancel, which must go past the cache by itself. The last step answers
+    with a format the page does not know: it must say so and never ask again.
+
+    B: when the page asks (docs/STATE-PROTOCOL.md, "When the page asks"), on the simulated clock
+    of test/front_sync.js: every transition of the schedule, checked from the timers the page
+    plans and the questions it asks. Returns the failures."""
     with open(ROOT / "data" / "citizens.csv", encoding="utf-8") as f:
         people = list(csv.DictReader(f))
     names = ["Polumaraton", "Trka na 10 km", "Maraton"]
     session = {}
+    BASE, CAP, FRESH = page_constants(srv)
 
     def register(i, race):
         c = people[i]
@@ -388,10 +423,11 @@ def sync(proxy, srv):
             session["s"] = h["set-cookie"].split(";")[0]
         return json.loads(body)
 
-    def sign_up():
-        c = people[47]
-        account("register", {"username": "sync_47", "password": "password 47", "jmbg": c["jmbg"],
-                             "name": f'{c["first_name"]} {c["last_name"]}', "email": "sync47@example.rs"})
+    def sign_up(i=47):
+        c = people[i]
+        session.pop("s", None)
+        account("register", {"username": f"sync_{i}", "password": f"password {i}", "jmbg": c["jmbg"],
+                             "name": f'{c["first_name"]} {c["last_name"]}', "email": f"sync{i}@example.rs"})
 
     def vip():
         session["num"] = account("reg", {"race": "21", "shirt": "M", "package": "vip"})["registration"]["num"]
@@ -408,20 +444,8 @@ def sync(proxy, srv):
         srv.stop()
         srv.start()
 
-    # (what the step does, the server change, what the page does next); the observation after
-    # step k is checked at the start of step k + 1.
-    steps = [
-        ("first load", lambda: register(46, "10"), "poll"),
-        ("a guest registers", sign_up, "poll"),
-        ("an account is opened (nothing public)", vip, "poll"),
-        ("a VIP registration", move, "poll"),
-        ("an edit to another race (remove + put)", None, "click"),
-        ("the page cancels its own registration", many, "poll"),
-        ("35 changes while the page did not ask", restart, "poll"),
-        ("the server restarted", lambda: register(83, "21"), "poll"),
-        ("a registration after the restart", None, None),
-    ]
-    bad, marks = [], [0]
+    def unknown():
+        proxy.fake = b"2\n"
 
     def expected():
         s = srv.request("GET", "/api/state")[2]
@@ -433,37 +457,255 @@ def sync(proxy, srv):
         coins = [f"{names[i]}, {free[i]} slobodnih mesta, {vfree[i]} VIP" for i in range(3)]
         return {"rows": rows, "info": f"3 TRKE · {sum(free)} SLOBODNIH MESTA · {sum(vfree)} VIP", "coins": coins}
 
-    def on_sync(report):
-        k = report["step"]
-        name, change, then = steps[k]
-        want, got = expected(), report["seen"]
-        asked = [(m, p, st, b) for m, p, st, b in proxy.log[marks[0]:] if p.startswith(("/s", "/api/state"))]
-        marks[0] = len(proxy.log)
-        ok = got == want
-        if not ok:
-            bad.append(name)
-        answers = "; ".join(f"{p} {st} {len(b)} B {b[:3].decode()!r}" for _, p, st, b in asked) or "no question"
-        print(f'  {"ok  " if ok else "FAIL"} {name}: {len(got["rows"])} rows  [{answers}]')
-        if not ok:
-            print(f"       page   {json.dumps(got, ensure_ascii=False)[:600]}\n       server {json.dumps(want, ensure_ascii=False)[:600]}")
-        if change:
-            change()
-        if then is None:
-            proxy.reports.append({"done": True})
-            proxy.got.set()
-            return {"done": True}
-        if then == "click":
-            return {"click": session["own"], "wait": 1500}
-        return {"poll": True, "wait": 5500}
+    # The page's own timer may have asked the same URL a moment before the first `poll`: the
+    # browser then answers from its 5 s cache and the page learns nothing. That is the staleness
+    # the protocol allows, so the step asks once more after the wait.
+    poll = [["poll"], ["sleep", 5500], ["poll"], ["sleep", 1500]]
+
+    def same(r):
+        want = expected()
+        return None if r["seen"] == want else \
+            f'page   {json.dumps(r["seen"], ensure_ascii=False)[:600]}\n       server {json.dumps(want, ensure_ascii=False)[:600]}'
+
+    def stopped(r):
+        if r["seen"]["info"] != "OSVEŽI STRANICU":
+            return f'the info line is {r["seen"]["info"]!r}, not OSVEŽI STRANICU'
+        if len(r["asks"]) != 1:
+            return f'{len(r["asks"])} questions, expected exactly 1 (the one answered "2")'
+        if r["pend"]:
+            return f'a question is still planned: {r["pend"]}'
+        return None
+
+    # (name, server change before the actions, actions, check of the report after them)
+    steps_a = [
+        ("first load", None, [], same),
+        ("a guest registers", lambda: register(46, "10"), poll, same),
+        ("an account is opened (nothing public)", sign_up, poll, same),
+        ("a VIP registration", vip, poll, same),
+        ("an edit to another race (remove + put)", move, poll, same),
+        ("the page cancels its own registration", None, [["click", None], ["sleep", 1500]], same),
+        ("35 changes while the page did not ask", many, poll, same),
+        ("the server restarted", restart, poll, same),
+        ("a registration after the restart", lambda: register(83, "21"), poll, same),
+        # wait out the browser's cache, so that the next question reaches the proxy
+        ("an unknown format: the page says so and never asks again", unknown,
+         [["sleep", 5500], ["poll"], ["sleep", 1000], ["touch"], ["hide"], ["show"], ["online"], ["pageshow"],
+          ["go"], ["close"], ["poll"], ["sleep", 1500]], stopped),
+    ]
+
+    # ---- B: the schedule, on the simulated clock ----
+    def near(ms, nominal):
+        """A planned wait within 0.5 to 1.5 times its nominal value (the jitter)."""
+        return 0.5 * nominal - 1 <= ms <= 1.5 * nominal + 1
+
+    def pending(r, nominal):
+        if len(r["pend"]) != 1:
+            return f'{len(r["pend"])} planned questions, expected 1'
+        if not near(r["pend"][0], nominal):
+            return f'the next question is planned in {r["pend"][0] / 1000:.1f} s, not 0.5 to 1.5 x {nominal / 1000:g} s'
+        return None
+
+    def now_ask(r, cache="default"):
+        """Exactly one question, asked at once (at the time of the report, by no timer)."""
+        mine = [a for a in r["asks"] if a["t"] == r["now"] and a["by"] is None]
+        if len(mine) != 1:
+            return f'{len(mine)} questions at once, expected 1 ({r["asks"]})'
+        if mine[0]["cache"] != cache:
+            return f'the question used cache {mine[0]["cache"]!r}, expected {cache!r}'
+        return None
+
+    def first(r):
+        a = r["asks"]
+        if [x["url"] for x in a] != ["/s"]:
+            return f'expected one GET /s, got {[x["url"] for x in a]}'
+        if a[0]["referrer"] != "":
+            return f'the question sends a Referer (referrer {a[0]["referrer"]!r})'
+        return pending(r, BASE)
+
+    times = []
+
+    def backoff(r):
+        a = r["asks"]
+        if len(a) != 8 or any(x["by"] is None for x in a):
+            return f'expected 8 questions by the timer, got {[(x["t"], x["by"]) for x in a]}'
+        nominal = [min(BASE * 2 ** i, CAP) for i in range(8)]
+        for x, n in zip(a, nominal):
+            if not near(x["by"], n):
+                return f'a wait of {x["by"] / 1000:.1f} s where 0.5 to 1.5 x {n / 1000:g} s was due'
+        factors = {round(x["by"] / n, 4) for x, n in zip(a, nominal)}
+        if len(factors) < 2:
+            return f"no jitter: every wait is {factors} times its nominal value"
+        times.extend(x["t"] / 1000 for x in a)
+        return pending(r, CAP)
+
+    def changed(r):
+        a = r["asks"]
+        if len(a) != 1 or a[0].get("status") != 200 or len(a[0]["body"].split("\n")) < 3:
+            return f'expected one answer with a change, got {[(x["url"], x.get("status"), x.get("body")) for x in a]}'
+        return same(r) or pending(r, BASE)
+
+    def header_only(r):
+        a = r["asks"]
+        if len(a) != 1 or a[0].get("status") != 200 or a[0]["body"].count("\n") != 1:
+            return f'expected one answer with the header alone, got {[(x["url"], x.get("status"), x.get("body")) for x in a]}'
+        return pending(r, 2 * BASE)
+
+    def hidden(r):
+        if r["asks"]:
+            return f'{len(r["asks"])} questions from a hidden tab'
+        return f'a question is planned while hidden: {r["pend"]}' if r["pend"] else None
+
+    def woken(r):
+        return now_ask(r) or pending(r, 2 * BASE)
+
+    def touch_fresh(r):
+        if r["asks"]:
+            return f'{len(r["asks"])} questions, expected none (the last answer is younger than FRESH)'
+        return pending(r, BASE)
+
+    def popup(r):
+        return now_ask(r) or pending(r, BASE)
+
+    def own(r):
+        return now_ask(r, "no-cache") or pending(r, BASE)
+
+    def closed(r):
+        a = r["asks"]
+        if not any(x.get("body", "").startswith("11") for x in a):
+            return "the faked state did not reach the page"
+        return pending(r, CAP)
+
+    def final(r):
+        if len(r["asks"]) != 1:
+            return f'{len(r["asks"])} questions, expected exactly 1 (the one answered FINAL)'
+        return f'a question is still planned: {r["pend"]}' if r["pend"] else None
+
+    def fake_closed():
+        """The real state, with every race's start moved to 1970: every race is closed."""
+        body = srv.request("GET", "/s")[2].decode().split("\n")
+        body[1] = " ".join(",".join([w.split(",")[0], "0"] + w.split(",")[2:]) if w[0].isdigit() else w
+                           for w in body[1].split(" "))
+        proxy.fake = "\n".join(body).encode()
+
+    def fake_final():
+        ver = srv.request("GET", "/s")[2].decode().split("\n")[0][2:]
+        proxy.fake = f"12{ver}\n".encode()
+
+    later = ["advance", FRESH + 1]
+    steps_b = [
+        ("first load: GET /s without Referer, the first question 5 to 15 s later", None, [], first),
+        ("a page left alone: 8 questions, every wait twice the last, up to CAP", None, [["until", 8]], backoff),
+        ("a change: the wait is BASE again", lambda: register(84, "10"), [["sleep", 5500], ["until", 1]], changed),
+        ("a message with the header alone counts as nothing new", lambda: sign_up(85),
+         [["sleep", 5500], ["until", 1]], header_only),
+        ("a hidden tab: no question and no timer for an hour", None, [["hide"], ["advance", 3600000]], hidden),
+        ("visible again: one question at once, then 2 x BASE", None, [["show"]], woken),
+        ("a touch right after a question: no question, the wait is BASE", None, [["touch"]], touch_fresh),
+        ("a touch after FRESH: one question at once", None, [later, ["touch"]], woken),
+        ("online: one question at once", None, [later, ["online"]], woken),
+        ("pageshow (back-forward cache): one question at once", None, [later, ["pageshow"]], woken),
+        ("opening the popup asks at once, closing it plans BASE", None, [later, ["go"], ["close"], ["sleep", 50]], popup),
+        ("logging in (an own action) asks past the cache", None,
+         [["until", 3], ["login", "sync_47", "password 47"]], own),
+        ("logging out after the wait grew: past the cache, the wait is BASE", None, [["until", 3], ["logout"]], own),
+        ("no open race with a free place: the wait is CAP at once", fake_closed,
+         [["sleep", 5500], later, ["touch"]], closed),
+        ("FINAL: one answer, then never a question or a timer again", fake_final,
+         [["sleep", 5500], later, ["touch"], ["hide"], ["show"], ["touch"], ["online"], ["pageshow"],
+          ["advance", 3600000]], final),
+    ]
+
+    bad = []
+
+    def runner(steps):
+        def on_sync(report):
+            k = report["step"]
+            name, _, _, check = steps[k]
+            error = check(report)
+            if error:
+                bad.append(name)
+            asked = "; ".join(f'{a["url"]} {a.get("status")}' for a in report["asks"][:6]) or "no question"
+            more = f' +{len(report["asks"]) - 6}' if len(report["asks"]) > 6 else ""
+            print(f'  {"FAIL" if error else "ok  "} {name}  [{asked}{more}]')
+            if error:
+                print("       " + error)
+            if k + 1 == len(steps):
+                proxy.reports.append({"done": True})
+                proxy.got.set()
+                return {"done": True}
+            _, change, actions, _ = steps[k + 1]
+            if change:
+                change()
+            return {"do": [[a[0], session["own"]] if a == ["click", None] else a for a in actions]}
+        return on_sync
 
     status, _, mine = srv.request("GET", "/api/mine", headers={"Cookie": proxy.cookie})
     session["own"] = json.loads(mine)[0]["num"]
-    proxy.inject, proxy.on_sync = (SYNC_HEAD, SYNC_TAIL), on_sync
-    chromium_cost(proxy, f"http://127.0.0.1:{proxy.port}/?own=1", "390x844", limit=120)
+    proxy.inject = (SYNC_HEAD, SYNC_TAIL)
+    print("A: the copy of the state")
+    proxy.on_sync = runner(steps_a)
+    chromium_cost(proxy, f"http://127.0.0.1:{proxy.port}/?own=1", "390x844", limit=150)
+    print(f"B: when the page asks (BASE {BASE / 1000:g} s, CAP {CAP / 1000:g} s, FRESH {FRESH / 1000:g} s, simulated clock)")
+    proxy.on_sync = runner(steps_b)
+    chromium_cost(proxy, f"http://127.0.0.1:{proxy.port}/#sim", "390x844", limit=150)
+    if times:
+        print("  the first 8 questions of a page left alone, seconds after loading: "
+              + ", ".join(f"{t:.1f}" for t in times))
     if any(p.startswith("/api/state") for _, p, _, _ in proxy.log):
         bad.append("the page requested /api/state")
         print("  FAIL the page requested /api/state")
     return bad
+
+
+# ---------- questions per hour and the weight of one question (part of `cost`) ----------
+
+def rates(proxy, srv):
+    """One more load at 390x844 on the simulated clock with the jitter fixed at 1.0
+    (test/front_sync.js, `#sim,half`): questions in one hour of a tab left alone (from loading),
+    of a hidden tab (and its timer callbacks, `wakes_h_hidden`), and of a tab touched every 2 s.
+    Then the last question that reached the proxy is sent again to the server over a raw socket:
+    its request bytes (request line and headers as Chromium sent them; Host is 127.0.0.1 and a
+    five-digit port, 15 characters), the names of its headers, and the bytes of the answer."""
+    hour = 3600000
+    out = {}
+    plan = [  # (key counted from the report after the previous actions, actions)
+        (None, [["advance", hour]]),
+        ("asks_h_idle", [["hide"], ["advance", hour]]),
+        ("asks_h_hidden", [["show"], ["touches", 2000, hour]]),
+        ("asks_h_active", None),
+    ]
+    fired = [0]
+
+    def on_sync(report):
+        k = report["step"]
+        key, actions = plan[k]
+        if key:
+            out[key] = len(report["asks"])
+        if key == "asks_h_hidden":
+            out["wakes_h_hidden"] = report["fired"] - fired[0]
+        fired[0] = report["fired"]
+        if actions is None:
+            proxy.reports.append({"done": True})
+            proxy.got.set()
+            return {"done": True}
+        return {"do": actions}
+
+    proxy.inject, proxy.on_sync = (SYNC_HEAD, SYNC_TAIL), on_sync
+    try:
+        chromium_cost(proxy, f"http://127.0.0.1:{proxy.port}/#sim,half", "390x844", limit=150)
+    finally:
+        proxy.inject, proxy.on_sync = (HEAD, TAIL), None
+    raw = proxy.raw_asks[-1]
+    out["ask_req_bytes"] = len(raw)
+    names = [line.split(b":")[0].decode() for line in raw.split(b"\r\n")[1:] if line]
+    out["ask_req_headers"] = [len(names), names]
+    with socket.create_connection(("127.0.0.1", srv.port), timeout=10) as c:
+        c.sendall(raw)
+        answer = b""
+        while chunk := c.recv(65536):
+            answer += chunk
+    out["ask_resp_bytes"] = len(answer)
+    return out
 
 
 # ---------- diff: a small PNG decoder ----------

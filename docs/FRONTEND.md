@@ -67,10 +67,10 @@ starts or ends with white space.
 |---|---|---|
 | `core.js` | `const $=id=>...` | `$`, `lcg`, `root`, `mq`, `isNight` |
 | `pixel.js` | banner "5x7 pixel font" | `G`, `cells`, `textCells`, `runs`, `shape`, `svgShape`, `pixelButton` |
-| `clock.js` | banner "one clock" | `BEAT`, `beats`, `t`, `timer`, `inView`, `calm`, `still`, `beat`, `sync` and its listeners |
+| `clock.js` | banner "one clock" | `BEAT`, `beats`, `t`, `timer`, `inView`, `calm`, `still`, `beat`, `sync` (which also calls `wake`, state.js) and its listeners |
 | `logo.js` | banner "logo" | `word`, `logo`, `lit`, `spark` and its beat function |
 | `races.js` | banner "races as coins" | `races`, `disc`, `COIN`, `makeCoin`, `drawRing`, `free`, `vfree`, `sum`, `closed`, `coins`, `twinkle` (a beat function), `tokens`, `info`, `sel`, `days`, `drawTop`, `burst`, the click handler on the coins |
-| `state.js` | banner "participants" | `people`, `ver`, `cfg`, `fin`, `entries`, `skew`, `hasMine`, `apply`, `ask`, `post` |
+| `state.js` | banner "participants" | `people`, `ver`, `cfg`, `fin`, `entries`, `skew`, `hasMine`, `apply`, `ask`, `post`, and when to ask: `BASE`, `CAP`, `FRESH`, `wait`, `poll`, `asked`, `later`, `plan`, `wake` |
 | `text.js` | the comment that starts `/* "2027-04-17T09:00" ->` | `DAYS`, `when`, `ERR`, `errText`, `norm`, `esc` |
 | `list.js` | `const list=$('people'),q=$('q');` | `list`, `q`, `fresh`, `rows`, `none`, `show`, `X`, the cancel click handler |
 | `form.js` | banner "popup form" | `dlg`, `form`, `done`, `qrv`, `pick`, `sizes`, `err`, `race`, `size`, `go`, `submit`, `mineList`, `setGo`, `drawPick`, `frame`, `views`, `openForm` |
@@ -80,7 +80,7 @@ starts or ends with white space.
 | `acct.js` | banner "account" | `flag`, `acct`, `acctRegs`, `mode`, `relog`, `auth`, `aErr`, `sw`, `aGo`, `fetchAcct`, `gone`, `drawMy`, `openAcct`, `logout`, click handler of the `data-a` chips, submit handler of `#acct` |
 | `scene.js` | banner "background scene" | `P`, `KEYS`, `toU32`, `pal`, `PAL`, `I`, `bg`, `bx`, `S`, `build`, `SPR`, `render` (a beat function), its theme listeners |
 | `edge.js` | banner "crumbling diagonal edge" | `edge` |
-| `boot.js` | `let lastW=0;` | `lastW`, the ResizeObserver on body, the four start-up calls, the IntersectionObserver on `.top` that starts and stops the clock, the 15 second timer, opening `#moje` |
+| `boot.js` | `let lastW=0;` | `lastW`, the ResizeObserver on body, the four start-up calls, the IntersectionObserver on `.top` that starts and stops the clock, the listeners that call `wake` (`pointerdown`, `keydown`, `online`, `pageshow`), opening `#moje` |
 
 `ticket.js` is named so on purpose: `static/qr.js` was the third-party QR library, served on its own
 until #78 deleted it.

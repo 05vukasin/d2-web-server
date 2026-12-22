@@ -42,18 +42,22 @@ function apply(t){
    device has some (or we do not know yet), and only after a change. `again`: right after the
    visitor's own action (register, cancel, log in or out). Then the question goes past the browser's
    cache, which may hold a 5 s old "nothing new", and the page redraws and refetches its own
-   registrations even if nothing public changed. */
+   registrations even if nothing public changed. Every answer plans the next question (plan).
+   No Referer: the server never reads it, and it is the one request header the page can drop. */
 async function ask(again){
   if(fin)return;
+  /* The next question is planned before this one is sent (CAP; the answer replaces it), so a
+     request that never returns cannot stop the page from asking. */
+  asked=Date.now();later(CAP);
   try{
-    const v=ver,e=$('s0'),get=u=>fetch(u,again?{cache:'no-cache'}:{}).then(r=>{if(!r.ok)throw r;return r.text()});
+    const v=ver,e=$('s0'),get=u=>fetch(u,{referrer:'',cache:again?'no-cache':'default'}).then(r=>{if(!r.ok)throw r;return r.text()});
     /* The state embedded in the page (#71), when there is one, else GET /s. */
     const t=v<0?e&&e.textContent||await get('/s'):await get('/s/'+v);
     /* Two questions can be under way at once (the timer and a registration). An answer of changes
        fits only the version it was asked from: if the other one moved the copy meanwhile, drop it. */
     const ch=ver===v?apply(t):false;
-    if(ch===null){info.textContent='OSVEŽI STRANICU';fin=true;return}
-    if(!ch&&!again)return;
+    if(ch===null){info.textContent='OSVEŽI STRANICU';fin=true;return later()}
+    if(!ch&&!again)return plan();
     const own=hasMine.get()?await fetch('/api/mine').then(r=>r.json()):[];
     hasMine.set(own.length>0);
     await fetchAcct();
@@ -65,6 +69,35 @@ async function ask(again){
     /* taken counts the regular places of a race, vtaken its VIP places (code bit 2) */
     people=[...entries.values()].map(p=>{races[p.r][p.v?'vtaken':'taken']++;const x=m.get(p.num);return x?{...p,mine:true,acct:x.acct,fee:x.fee,size:x.shirt,ref:x.ref,qr:x.qr}:p});
     drawTop();show();setGo();drawMy();if(dlg.open&&!form.hidden)drawPick();
-  }catch{info.textContent='NEMA VEZE SA SERVEROM'}
+    plan(1);
+  }catch{info.textContent='NEMA VEZE SA SERVEROM';plan()}
+}
+/* ---------- when to ask (docs/STATE-PROTOCOL.md, "When the page asks") ---------- */
+/* BASE: the wait after a change. Every answer with nothing new (or an error) doubles it, up to
+   CAP. FRESH: a question younger than this is fresh enough for a visitor who just came back. */
+const BASE=1e4,CAP=3e5,FRESH=5e3;
+/* wait: the current wait before the jitter; poll: the one pending timer; asked: when the last
+   question was sent (Date.now) */
+let wait=BASE,poll=0,asked=0;
+/* The only place that sets the timer: the old one is always cleared first, and nothing is
+   planned for a hidden tab or after fin. */
+function later(ms){clearTimeout(poll);poll=fin||document.hidden?0:setTimeout(ask,ms)}
+/* After an answer: BASE if it changed something (ch), otherwise twice the wait, at most CAP; CAP
+   at once while no open race has a free place. The jitter, 0.5 to 1.5 times the wait, keeps a
+   crowd of pages from asking in the same second. */
+function plan(ch){
+  wait=ch?BASE:Math.min(wait*2,CAP);
+  if(ver>=0&&!races.some(r=>free(r)>0&&!closed(r)))wait=CAP;
+  later(wait*(.5+Math.random()));
+}
+/* The visitor is here: the tab became visible, the popup opened or closed, the first screen came
+   or went (all three through sync in clock.js), the page was touched, came back from the
+   back-forward cache or the device came online (boot.js). The back-off starts again from BASE,
+   and the page asks now unless its last question is younger than FRESH. A hidden tab only
+   drops its timer. */
+function wake(){
+  if(document.hidden)return later();
+  wait=BASE;
+  Date.now()-asked>FRESH?ask():plan(1);
 }
 const post=(url,data)=>fetch(url,{method:'POST',body:new URLSearchParams(data)});

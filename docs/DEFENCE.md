@@ -44,7 +44,9 @@ curl -s $U/api/state | python3 -c 'import json,sys; s=json.load(sys.stdin); [pri
 
 prints `21 km: 30 free of 30`, `10 km: 40 free of 40`, `42 km: 20 free of 20`. *Say:* the page
 reads the same numbers from `GET /s` (the line format, docs/STATE-PROTOCOL.md) and then asks
-`GET /s/<version>` every 15 s; an unchanged state answers `204` without a body.
+`GET /s/<version>`: 5 to 15 s after loading, then less and less often while nothing changes (up
+to every 5 minutes), at once when the visitor comes back or touches the page, never from a hidden
+tab (docs/STATE-PROTOCOL.md, "When the page asks"); an unchanged state answers `204` without a body.
 
 **5. A registration and its text file.**
 
@@ -77,7 +79,8 @@ One line starts `{"registration":{"num":320,...`, the other is `{"error":"full"}
 varies). *Say:* 16 worker threads serve clients in parallel; the check for a free place and the
 write that takes it run under one write lock, so the last place goes to exactly one client. The
 test "exactly 19 succeed and 11 are told it is full" does it with 30 threads. Also open the page
-in two browser windows: a registration in one appears in the other within 15 s.
+in two browser windows: a registration in one appears in the other as soon as you click or tap
+the other (it asks at once when its last question is older than 5 s).
 
 **7. A second registration on the same day** (Ana asks for the 10 km, also on Saturday):
 `curl -s -i --data-urlencode "name=Ana Petrović" -d jmbg=0101990715557 -d email=ana@example.rs -d race=10 -d shirt=M $U/api/register`
@@ -204,7 +207,7 @@ shows the handshake, the request, the answer and the two `FIN` in Wireshark.
    synced, then the server's `FIN` and the client's `FIN`. About ten packets in all. The gap between
    request and answer is mostly the `fdatasync`.
 4. **Why no keep-alive?** An open idle connection would hold one of 16 workers doing nothing
-   between polls that come every 15 s. Closing after each answer frees the worker at once. The cost
+   between questions that come 10 s to 5 minutes apart. Closing after each answer frees the worker at once. The cost
    is a new handshake per request, which is small next to a page view.
 5. **Thread pool or a thread per client?** A thread per client lets a flood of connections create
    unbounded threads and memory. The pool is 16 threads made once; extra connections wait in the
@@ -250,9 +253,11 @@ shows the handshake, the request, the answer and the two `FIN` in Wireshark.
 17. **What does a slow or malicious client cost?** At most 3 seconds of one worker: the whole
     request must arrive within `REQUEST_DEADLINE`. Heads over 4 KB and bodies over 2 KB are refused
     before they are read. A panic while handling a request loses only that connection.
-18. **How does the page learn about other people's registrations?** It asks `GET /api/state` every
-    15 seconds with the `ETag` it has; an unchanged state answers `304` with no body. The server
-    builds that answer once per change, not per request.
+18. **How does the page learn about other people's registrations?** It asks `GET /s/<version>`,
+    "anything new since this version?"; an unchanged state answers `204` with no body. It asks 10 s
+    after a change, twice as long after every answer with nothing new (up to 5 minutes), at once
+    when the visitor comes back, and never from a hidden tab (docs/STATE-PROTOCOL.md). The server
+    builds every answer once per change, not per request.
 19. **Where are JMBG and e-mail visible?** Only in the journal (mode 0600), in the owner's answers
     and on the receipt. The public state has number, name and race only; no log line holds them.
 20. **What was written by hand instead of a library?** The HTTP parser, the thread pool, SHA-256,

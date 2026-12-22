@@ -27,20 +27,38 @@ harness never runs two browsers at once and never runs next to a build. It is no
 ./scripts/dev.sh front cost [--check] [--json FILE]   one line per key and viewport (about 2 minutes)
 ./scripts/dev.sh front shots DIR                      65 deterministic screenshots
 ./scripts/dev.sh front diff DIR_A DIR_B [--max N]     differing pixels per file; status 1 above N (default 0)
-./scripts/dev.sh front sync                           the page's copy of the state against the server (about 1 minute)
+./scripts/dev.sh front sync                           the page's copy of the state, and when it asks (about 2 minutes)
 ```
 
-`sync` opens one page (390x844, owning registration 46 through its cookie) with `test/front_sync.js`
-injected instead of the probe, and changes the server while the page stays open: a guest
+`sync` opens two pages, one after the other, with `test/front_sync.js` injected instead of the
+probe. Page A (390x844, owning registration 46 through its cookie) stays open while the server
+changes: a guest
 registration, a new account (a change with nothing public), a VIP registration, an edit to another
 race, the page's own cancel (two presses on its list button), 35 registrations while the page does
 not ask (more than the 32 changes `/s/<N>` can answer as a list, so the page gets the full state), a
-restart of the server, and a registration after it. After each step the page asks (its own 15 s
-function, called at once) and reports its rows (number, name, VIP mark), the info line and the
+restart of the server, a registration after it, and finally an answer in a format the page does not
+know (the proxy answers it instead of the server: the page must show `OSVEŽI STRANICU` and never ask
+again, whatever happens). After each step the page asks (its own `ask`, called at once) and reports its rows (number, name, VIP mark), the info line and the
 coins' labels; the proxy compares them with `GET /api/state` and prints one line per step with the
 `/s` answers the page received. The steps wait 5.5 s, longer than the 5 s a browser may keep an
 answer (`Cache-Control: max-age=5`), except the page's own cancel, which must get past the cache by
 itself. The run also fails if the page asked `/api/state` at all.
+
+Page B checks when the page asks (docs/STATE-PROTOCOL.md, "When the page asks"), every row of
+its state machine, one step per row. It runs on a simulated clock: the head part of
+`test/front_sync.js` replaces `Date.now` and every timer of 1 s or more (the page's questions, not
+the 8 Hz clock), and moves them only when the harness says so, so an hour passes in a moment and
+the waits of real minutes are not needed. It logs every question (`fetch` of `/s...`, with its
+cache mode and referrer and the planned wait of the timer that sent it) and every timer planned
+for `ask`, and replaces `document.hidden` by a flag, so that the tab can be hidden and shown
+(a headless tab is never hidden). The proxy can answer one question with a body of its own
+(`fake`): a state in which every race is closed, and FINAL. The steps print the first 8 questions
+of a page left alone, in seconds after loading.
+
+`cost` adds one more load at 390x844 on the same simulated clock with `Math.random` fixed at 0.5
+(the jitter always 1.0, so the counts are exact): one hour of a visible tab left alone, one hour
+hidden, one hour touched every 2 s. Then it weighs one question: the last `GET /s/<N>` the proxy
+received, exactly as Chromium sent it, is sent again to the server over a raw socket.
 
 `cost` loads the page at 320x568, 390x844 and 1280x800, three times each, plus once at 390x844
 with `?own=1`. Every key that does not end in `_ms` must be identical in the three loads, or the
@@ -89,6 +107,9 @@ their bounding box.
 | `unnamed` | controls a screen reader cannot name | every visible `button, a[href], input, [role=img]` with no `aria-label`, no text and no `<label>`, scanned the same way; a count and a list |
 | `small_targets_own`, `unnamed_own` | the same two scans when the browser owns a registration | one extra load at 390x844 with `?own=1`; the open popup shows the QR code |
 | `raf_s_dialog`, `timer_s_dialog` | `raf_s` and `timer_s` while the popup is open | in the `?own=1` load, after the two scans: a 4 s window with the popup open |
+| `asks_h_idle`, `asks_h_hidden`, `asks_h_active` | questions (`GET /s/<N>`) the page asks in one hour: visible and left alone from loading, hidden, touched every 2 s | the extra load on the simulated clock; questions the browser answers from its cache count too |
+| `wakes_h_hidden` | timer callbacks of the questions during the hidden hour | the same load |
+| `ask_req_bytes`, `ask_req_headers`, `ask_resp_bytes` | one question: the request (request line and headers), the names of its headers, the whole answer | the proxy keeps the request as received; Python sends it again to the server and counts what comes back |
 
 ## Baseline
 
@@ -441,3 +462,31 @@ The dim spot travels in the same direction at nearly the same speed. With reduce
 free dot is lit, as before, also when the setting changes while the page is open. Because the
 buttons are no longer rebuilt, their bobbing and a pressed coin's spinning ring no longer restart
 from the beginning on each tap and each refresh.
+
+### #40: ask only when it is worth it
+
+The 15 s `setInterval` is replaced by a chain of timers: 10 s after a change, twice as long after
+every answer with nothing new, up to 300 s, each wait 0.5 to 1.5 times its value; none for a
+hidden tab; at once when the visitor comes back or touches the page; and the question sends no
+Referer (docs/STATE-PROTOCOL.md, "When the page asks"). Measured with `./scripts/dev.sh front cost`
+on top of 1369967, before and after; the new keys were measured on the old page with the same
+harness:
+
+| Key | before | after |
+|---|---:|---:|
+| `asks_h_idle` | 240 | 15 |
+| `asks_h_hidden` | 0 | 0 |
+| `wakes_h_hidden` | 240 | 0 |
+| `asks_h_active` | 240 | 600 |
+| `ask_req_bytes` | 491 | 457 |
+| `ask_req_headers` | 13 (with `Referer`) | 12 |
+| `ask_resp_bytes` | 60 | 60 |
+| `page_bytes` | 46995 | 47516 |
+| `page_bytes_gz` | 17447 | 17689 |
+| `script_bytes` | 31740 | 32261 |
+| `script_bytes_gz` | 12927 | 13167 |
+
+All other keys are unchanged. A tab in constant use asks more than before (once per 5 s, the
+freshness the owner chose for a page in use); every other tab asks far less. `./scripts/dev.sh
+size`: the gzip page 17360 to 17601 B (+241), the plain page 46995 to 47516 B (+521).
+`front sync` passes every step of both pages.
