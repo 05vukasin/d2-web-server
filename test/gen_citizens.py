@@ -1,30 +1,42 @@
 #!/usr/bin/env python3
-"""Builds the big database of made-up citizens once: data/citizens.bin (+ data/sample.csv).
+"""Builds the big database of made-up citizens: citizens.bin and sample.csv.
 
-  python3 test/gen_citizens.py
+  python3 test/gen_citizens.py [OUT_DIR]        (OUT_DIR defaults to data/)
 
-Every day, in every region, a random number of people is born (19 on average).
-It covers everyone who is between 18 and 65 years old today. The file layout is described
-in src/citizens.rs. The same seed always produces the same file. Needs numpy.
+The file holds 8,104,195 made-up people born from 1962-01-01 to 2008-12-31 (everyone who is
+18 to 65 years old on the first race day, 2027-04-17), in 25 regions, stored in the GRD1 layout
+described in src/citizens.rs (40,592,540 bytes).
+
+Every person is a pure function of the first 12 digits of their JMBG and of the constants in
+this script: three outputs of the SplitMix64 generator seeded with SEED decide whether a person
+with that number exists and what they are called (see splitmix_np and main). Nothing depends on
+the date of generation, on numpy's random generator or on the order of generation, so the file
+always comes out identical:
+
+  SHA-256 of citizens.bin: 840acfd636cb1eacf0db3d2472f890acccc3c8d8840f9073c87be797537c28b2
+
+sample.csv lists 302 of those people (one every 57 days) to try the app and the tests with.
+Generating needs numpy; importing this module (for jmbg() and the constants) does not.
 """
+import hashlib
 import struct
+import sys
 import time
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
-import numpy as np
-
 DATA = Path(__file__).resolve().parent.parent / "data"
-MEAN_PER_REGION = 19
 SEED = 2027
+FIRST_DAY = date(1962, 1, 1)
+LAST_DAY = date(2008, 12, 31)
 
 MALE = """Marko Nikola Stefan Luka Aleksandar Miloš Nemanja Filip Lazar Petar Jovan Đorđe Dušan Uroš Vuk Ivan Milan
 Dragan Zoran Goran Nenad Bojan Vladimir Dejan Darko Igor Srđan Saša Predrag Nebojša Slobodan Miroslav Radovan
 Branislav Ljubomir Dragoslav Milorad Tomislav Živorad Radomir Vojislav Milutin Bogdan Ognjen Mihajlo Andrej Pavle
 Relja Veljko Strahinja Vukašin Aleksa Matija Mateja Konstantin Vasilije Dimitrije Teodor Viktor David Danilo
 Andrija Novak Rastko Uglješa Lav Vanja Sava Kosta Jakov Damjan Boris Vladan Zlatko Radoslav Milenko Časlav
-Dalibor Aleksej Ilija Stevan Todor Blagoje Velimir Svetozar Ratko Momčilo Borislav Dušко Živko Rade Mirko Janko
-Stanko Zdravko Nedeljko Radiša Miodrag Dobrivoje Živojin Obrad Bratislav Tihomir Gradimir Vidoje""".replace("Dušко", "Duško").split()
+Dalibor Aleksej Ilija Stevan Todor Blagoje Velimir Svetozar Ratko Momčilo Borislav Duško Živko Rade Mirko Janko
+Stanko Zdravko Nedeljko Radiša Miodrag Dobrivoje Živojin Obrad Bratislav Tihomir Gradimir Vidoje""".split()
 
 FEMALE = """Ana Milica Jelena Jovana Marija Teodora Sara Katarina Ivana Tamara Nina Mina Sofija Dragana Anja Maja
 Marina Snežana Tijana Kristina Aleksandra Ivona Nataša Vesna Biljana Lena Dunja Una Tara Isidora Emilija Nevena
@@ -46,13 +58,29 @@ Radosavljević Rajković Ranković Simonović Spasić Stefanović Stošić Tadi�
 Davidović Dinić Živić Zorić Jeremić Karić Lekić Ljubić Mandić Marinković Marjanović Mirković Mišić Nenadović
 Ninković Pajić Prodanović Radulović Rašić Sekulić Stamenković Subotić Tešić Ćurčić Cvijić Čolić""".split()
 
-# Regions of birth and how "large" they are (71 is Belgrade).
-REGIONS = {r: 1.0 for r in list(range(71, 80)) + list(range(80, 90)) + list(range(91, 97))}
-REGIONS[71] = 4.0
-REGIONS[80] = 2.0
-REGIONS[73] = 1.5
+# Regions of birth, ascending (71 is Belgrade).
+REGIONS = list(range(71, 80)) + list(range(80, 90)) + list(range(91, 97))
+# How many people exist per 1,000 serial numbers of a region and day.
+RATE = {r: 16 for r in REGIONS}
+RATE[71] = 64
+RATE[80] = 32
+RATE[73] = 24
 
-WEIGHTS = np.array([7, 6, 5, 4, 3, 2, 7, 6, 5, 4, 3, 2])
+# Weights of the JMBG control digit, one per digit of the first 12.
+WEIGHTS = (7, 6, 5, 4, 3, 2, 7, 6, 5, 4, 3, 2)
+MASK = 2**64 - 1
+
+
+def splitmix(n, seed=SEED):
+    """Output number n (counting from 1) of SplitMix64 seeded with `seed`, in plain Python.
+
+    The state of SplitMix64 is a counter that grows by a constant, so output n is computed
+    directly from n. The generator below (splitmix_np) is the same function on numpy arrays.
+    """
+    z = (seed + n * 0x9E3779B97F4A7C15) & MASK
+    z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & MASK
+    z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & MASK
+    return z ^ (z >> 31)
 
 
 def epoch_days(d):
@@ -60,56 +88,76 @@ def epoch_days(d):
 
 
 def jmbg(d, region, serial):
+    """The 13-digit JMBG of a person born on day d: the 12 digits plus the control digit."""
     base = f"{d.day:02d}{d.month:02d}{d.year % 1000:03d}{region}{serial:03d}"
-    k = 11 - int((np.array(list(base), dtype=int) * WEIGHTS).sum()) % 11
+    k = 11 - sum(int(c) * w for c, w in zip(base, WEIGHTS)) % 11
     return base + str(0 if k > 9 else k)
 
 
 def main():
-    assert len(MALE) <= 512 and len(FEMALE) <= 512 and len(LAST) <= 8192
-    t0 = time.time()
-    rng = np.random.default_rng(SEED)
-    today = date.today()
-    first_day = date(today.year - 65, today.month, today.day).toordinal() + 1   # the oldest: 65 years
-    last_day = date(today.year - 18, today.month, today.day).toordinal()        # the youngest: exactly 18
-    n_days = last_day - first_day + 1
+    # numpy is needed only here, so that other scripts can import jmbg() without it.
+    import numpy as np
 
-    regions = sorted(REGIONS)
-    scale = MEAN_PER_REGION * len(regions) / sum(REGIONS.values())
+    assert len(MALE) <= 512 and len(FEMALE) <= 512 and len(LAST) <= 8192
+    out = Path(sys.argv[1]) if len(sys.argv) > 1 else DATA
+    out.mkdir(parents=True, exist_ok=True)
+    t0 = time.time()
+
+    # Every constant is a np.uint64: mixing a bare Python int with uint64 can turn the result
+    # into float64 on older numpy and lose the low bits. uint64 products wrap modulo 2^64,
+    # which is exactly what SplitMix64 needs.
+    U = np.uint64
+
+    def splitmix_np(n):
+        z = U(SEED) + n * U(0x9E3779B97F4A7C15)
+        z = (z ^ (z >> U(30))) * U(0xBF58476D1CE4E5B9)
+        z = (z ^ (z >> U(27))) * U(0x94D049BB133111EB)
+        return z ^ (z >> U(31))
+
+    # All 25,000 (region, serial) pairs of one day, regions ascending, serials ascending:
+    # the order of the records in the file.
+    reg = np.repeat(np.array(REGIONS, dtype=np.uint64), 1000)
+    ser = np.tile(np.arange(1000, dtype=np.uint64), len(REGIONS))
+    rate = np.repeat(np.array([RATE[r] for r in REGIONS], dtype=np.uint64), 1000)
+    tail = reg * U(1000) + ser
+    n_first = np.where(ser < 500, len(MALE), len(FEMALE)).astype(np.uint64)  # serial < 500: male
+
+    n_days = (LAST_DAY - FIRST_DAY).days + 1
     index = np.zeros(n_days + 1, dtype="<u4")
     chunks, sample, total = [], [], 0
 
     for i in range(n_days):
-        day_keys, day_serials = [], []
-        for r in regions:
-            mean = scale * REGIONS[r]
-            n = int(rng.integers(round(mean * 0.5), round(mean * 1.5) + 1))
-            serials = np.sort(rng.choice(1000, size=n, replace=False))
-            day_keys.append(((r - 70) << 10) | serials)
-            day_serials.append(serials)
-        keys = np.concatenate(day_keys).astype(np.uint64)
-        serials = np.concatenate(day_serials)
+        d = FIRST_DAY + timedelta(days=i)
+        # p = DDMMYYYRRBBB as a number; each person uses outputs 4p+1, 4p+2 and 4p+3.
+        p4 = (U(d.day * 100000 + d.month * 1000 + d.year % 1000) * U(100000) + tail) * U(4)
+        # (u * 1000) >> 32 turns a uniform 32-bit number into 0..999 without division.
+        exists = (((splitmix_np(p4 + U(1)) >> U(32)) * U(1000)) >> U(32)) < rate
+        pe = p4[exists]
+        u1 = splitmix_np(pe + U(2)) >> U(32)
+        u2 = splitmix_np(pe + U(3)) >> U(32)
+        # (u*u) >> 32 is the square of a uniform fraction: names at the start of a list are
+        # more common, as in real life.
+        first = (((u1 * u1) >> U(32)) * n_first[exists]) >> U(32)
+        last = (((u2 * u2) >> U(32)) * U(len(LAST))) >> U(32)
+        regions, serials = reg[exists], ser[exists]
+        keys = ((regions - U(70)) << U(10)) | serials
+        chunks.append((keys << U(22)) | (first << U(13)) | last)
         n = len(keys)
-        # Common names are more common: squaring a uniform number pushes the choice toward the start of the list.
-        u = rng.random(n) ** 2
-        first = np.where(serials < 500, (u * len(MALE)).astype(np.uint64), (u * len(FEMALE)).astype(np.uint64))
-        last = ((rng.random(n) ** 2) * len(LAST)).astype(np.uint64)
-        chunks.append((keys << np.uint64(22)) | (first << np.uint64(13)) | last)
         total += n
         index[i + 1] = total
 
-        if i % 57 == 0:  # about 300 people for the sample
-            j = int(rng.integers(n))
-            k, s = int(keys[j]), int(serials[j])
-            d = date.fromordinal(first_day + i)
+        if i % 57 == 0:  # 302 people for the sample
+            j = (i * 7919) % n
+            s = int(serials[j])
             names = MALE if s < 500 else FEMALE
-            sample.append((jmbg(d, (k >> 10) + 70, s), names[int(first[j])], LAST[int(last[j])]))
+            sample.append((jmbg(d, int(regions[j]), s), names[int(first[j])], LAST[int(last[j])]))
 
+    # Each record is the low 5 bytes of the 64-bit value, big-endian.
     records = np.concatenate(chunks).astype(">u8").view(np.uint8).reshape(-1, 8)[:, 3:]
 
-    with open(DATA / "citizens.bin", "wb") as f:
+    with open(out / "citizens.bin", "wb") as f:
         f.write(b"GRD1")
-        f.write(struct.pack("<iI", first_day - date(1970, 1, 1).toordinal(), n_days))
+        f.write(struct.pack("<iI", epoch_days(FIRST_DAY), n_days))
         f.write(struct.pack("<HHH", len(MALE), len(FEMALE), len(LAST)))
         for names in (MALE, FEMALE, LAST):
             for name in names:
@@ -118,15 +166,17 @@ def main():
         f.write(index.tobytes())
         f.write(records.tobytes())
 
-    with open(DATA / "sample.csv", "w", encoding="utf-8") as f:
+    with open(out / "sample.csv", "w", encoding="utf-8") as f:
         f.write("jmbg,first_name,last_name\n")
         f.writelines(f"{j},{a},{b}\n" for j, a, b in sample)
 
-    size = (DATA / "citizens.bin").stat().st_size
+    content = (out / "citizens.bin").read_bytes()
+    size = len(content)
     print(f"Citizens: {total:,}")
-    print(f"Born from {date.fromordinal(first_day)} to {date.fromordinal(last_day)} ({n_days} days, "
-          f"{total / n_days / len(regions):.1f} per region per day)")
-    print(f"citizens.bin: {size / 1e6:.1f} MB ({size * 8 / total:.1f} bits per person)")
+    print(f"Born from {FIRST_DAY} to {LAST_DAY} ({n_days} days, "
+          f"{total / n_days / len(REGIONS):.1f} per region per day)")
+    print(f"citizens.bin: {size:,} bytes, {size / 1e6:.1f} MB ({size * 8 / total:.1f} bits per person)")
+    print(f"SHA-256: {hashlib.sha256(content).hexdigest()}")
     print(f"sample.csv: {len(sample)} people to try the app with")
     print(f"Took: {time.time() - t0:.1f} s")
 

@@ -90,8 +90,11 @@ into Serbian text. The user interface is in Serbian; code, comments and document
 
 ## Data
 
-`data/citizens.csv` is a small hand-made list and is checked first. `data/citizens.bin` holds about
-8.1 million made-up citizens in 40.6 MB; it is not in git, rebuild it with
-`python3 test/gen_citizens.py` (needs numpy). `data/registrations.log` is the journal.
+`data/citizens.csv` is a small hand-made list and is checked first. `data/citizens.bin` holds
+8,104,195 made-up citizens born 1962 to 2008, in 40.6 MB (40,592,540 bytes). It is not in git;
+rebuild it with `python3 test/gen_citizens.py` (needs numpy, about 10 to 25 seconds). Every person
+is a pure function of their JMBG and a fixed seed, so the file always comes out identical, with
+SHA-256 `840acfd636cb1eacf0db3d2472f890acccc3c8d8840f9073c87be797537c28b2`.
+`data/registrations.log` is the journal.
 
 Third-party code: see [THIRD_PARTY.md](THIRD_PARTY.md).
