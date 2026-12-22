@@ -31,5 +31,10 @@
     }
     if (r.poll) window.__poll();
     await wait(r.wait);
+    // The page's own 15 s timer may have asked the same URL a moment before this step: the
+    // browser then answers the question above from its 5 s cache and the page learns nothing.
+    // That is the staleness the protocol allows, not an error, so ask once more after the wait
+    // (which is longer than 5 s) before reporting what the page shows.
+    if (r.poll) { window.__poll(); await wait(1500); }
   }
 })();

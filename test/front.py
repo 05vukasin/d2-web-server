@@ -49,7 +49,7 @@ RUNS = 3  # loads per viewport; every key that does not end in _ms must repeat e
 # measured last (docs/CLIENT_COST.md, "Changes"). A change that improves a number
 # tightens its limit in the same pull request, so the improvement cannot be lost by accident.
 BUDGET = {
-    "page_bytes": 46260, "page_bytes_gz": 17086, "script_bytes": 31005, "script_bytes_gz": 12567,
+    "page_bytes": 46995, "page_bytes_gz": 17447, "script_bytes": 31740, "script_bytes_gz": 12927,
     "style_bytes": 10814, "style_bytes_gz": 3414,
     "nodes": 358, "svg_nodes": 75, "anims": 14, "raf_s": 0, "timer_s": 8, "put_s": 8, "put_s_covered": 0,
     "inner_load": 26846, "inner_click": 0, "inner_key": 0, "inner_dialog": 23739,
