@@ -8,8 +8,8 @@
 # Another machine (another C library) can name its own file in FOOTPRINT_BUDGET.
 #
 # key           limit     measured                 rule
-exe.file        675840  # measured 660640 B        x 1.02, rounded up to a multiple of 4096; raised by #12 (the salvage command: 11896 B larger than the 648744 B before it)
-exe.loaded      659456  # measured 642943 B        x 1.02, rounded up to a multiple of 4096; grew with the changes-since-N answers of #38 like exe.file
-map.exe         684     # measured 516 to 628 kB   how much of the executable is resident; at most the whole file, so it follows the limit of exe.file (660 kB) + 24 kB
+exe.file        684032  # measured 667296 B        x 1.02, rounded up to a multiple of 4096; +6416 B for the client identity of #59, +11896 B for the salvage command of #12
+exe.loaded      679936  # measured 663918 B        x 1.02, rounded up to a multiple of 4096; grew with #59 and #12 like exe.file
+map.exe         692     # measured 516 to 636 kB   how much of the executable is resident; at most the whole file, so it follows the limit of exe.file (668 kB) + 24 kB
 proc.rss_anon   740     # measured 592 kB          x 1.25, rounded up to a multiple of 4 kB; raised by #97: 16 per-worker request buffers of 6 KB, zeroed at start
 proc.threads    17      # measured 17              exactly: the main thread and 16 workers

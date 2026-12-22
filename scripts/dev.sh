@@ -197,5 +197,5 @@ case "${1:-}" in
   # Not under the lock as a whole: counters.py runs `dev.sh test` for the allocation rows, which
   # takes the lock itself and would otherwise wait for ever on its own parent.
   counters) shift; build; python3 scripts/counters.py "$ROOT/.bin/server" "$ROOT/.bin/loadgen" "$@" ;;
-  *) sed -n '2,28p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 1 ;;
+  *) sed -n '2,29p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac
