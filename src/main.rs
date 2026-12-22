@@ -36,6 +36,7 @@ mod sessions;
 mod store;
 #[allow(unsafe_code)]
 mod sys;
+mod wire;
 
 use std::net::TcpListener;
 use std::sync::Arc;

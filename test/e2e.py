@@ -138,6 +138,103 @@ def raw(port, payload, read=True):
         return s.recv(4096).split(b"\r\n")[0]
 
 
+# The head of a `GET /s` answer as the response writer produces it today: status line with its
+# reason phrase, `Connection: close`, `Cache-Control: max-age=5` and a two-digit Content-Length,
+# each header with a space after the colon. Only this constant changes when the head is shortened
+# (#99): the body bytes below are fixed by docs/STATE-PROTOCOL.md.
+S_HEAD_BYTES = len(b"HTTP/1.1 200 OK\r\nConnection: close\r\nCache-Control: max-age=5\r\nContent-Length: 64\r\n\r\n")
+S_EMPTY_BODY = b"110\n30,1807945200,120,5 40,1807977600,120,5 20,1808028000,120,5\n"
+
+
+def raw_answer(port, path):
+    """The whole answer to one GET, read off the socket until the server closes it."""
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+        s.sendall(f"GET {path} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+        data = b""
+        while chunk := s.recv(65536):
+            data += chunk
+    return data
+
+
+def decode_state(text, copy):
+    """The reference decoder of the state line format (docs/STATE-PROTOCOL.md): applies one
+    message to `copy`, a dict, and returns it. The list holds [number, name, race, vip]."""
+    if text == "":
+        return copy  # nothing new
+    lines = text.split("\n")
+    assert lines.pop() == "" and lines[0][0] == "1", "not format 1"
+    flags, copy["version"] = int(lines[0][1]), int(lines[0][2:])
+    if flags & 1:  # RESET: the config line follows and the records are the whole list
+        fields = lines[1].split(" ")
+        copy["races"] = [[int(x) for x in f.split(",")] for f in fields if f[0] != "t"]
+        copy["skew"] = next((int(f[1:]) for f in fields if f[0] == "t"), 0)
+        copy["list"], lines = [], lines[1:]
+    copy["final"] = bool(flags & 2)
+    for line in lines[1:]:
+        num = int(line[1:4] if line[0] == "-" else line[:3])
+        at = next((i for i, e in enumerate(copy["list"]) if e[0] == num), None)
+        if line[0] == "-":
+            copy["list"] = [e for e in copy["list"] if e[0] != num]
+        elif at is None:
+            copy["list"].append([num, line[4:], int(line[3]) & 3, int(line[3]) >> 2])
+        else:
+            copy["list"][at] = [num, line[4:], int(line[3]) & 3, int(line[3]) >> 2]
+    return copy
+
+
+def unescape(s):
+    """`\\n`, `\\t` and `\\\\` in test/state_vectors.txt stand for a line feed, a tab and a backslash."""
+    out, i = "", 0
+    while i < len(s):
+        if s[i] == "\\":
+            out, i = out + {"n": "\n", "t": "\t", "\\": "\\"}[s[i + 1]], i + 2
+        else:
+            out, i = out + s[i], i + 1
+    return out
+
+
+def vectors_pass():
+    """Every case of the shared vectors, decoded, gives the list its changes describe."""
+    wrong, cases, expected, skew, changes = [], 0, [], 0, 0
+    for line in (ROOT / "test" / "state_vectors.txt").read_text(encoding="utf-8").split("\n"):
+        word, _, rest = line.partition(" ")
+        if word == "skew":
+            skew = int(rest)
+        elif word == "put":
+            num, code, name = rest.split(" ", 2)
+            name = "".join(" " if ord(c) < 0x20 else c for c in unescape(name))
+            entry = [int(num), name, int(code) & 3, int(code) >> 2]
+            at = next((i for i, e in enumerate(expected) if e[0] == int(num)), None)
+            if at is None:
+                expected.append(entry)
+            else:
+                expected[at] = entry
+            changes += 1
+        elif word == "remove":
+            expected = [e for e in expected if e[0] != int(rest)]
+            changes += 1
+        elif word == "full":
+            copy = decode_state(unescape(rest), {"list": [[999, "stale", 0, 0]]})
+            races = [[30, 1807945200, 120, 5], [40, 1807977600, 120, 5], [20, 1808028000, 120, 5]]
+            got = (copy["version"], copy["list"], copy["races"], copy["skew"], copy["final"])
+            if got != (changes, expected, races, skew, False):
+                wrong.append((rest, copy))
+            cases, expected, skew, changes = cases + 1, [], 0, 0
+    return cases == 9 and not wrong, (cases, wrong)
+
+
+def same_runners(srv):
+    """(ok, detail): GET /s lists the same runners, races and skew as GET /api/state."""
+    s = srv.json("GET", "/api/state")[2]
+    answer = raw_answer(srv.port, "/s")
+    copy = decode_state(answer.split(b"\r\n\r\n", 1)[1].decode(), {})
+    want = [[e[0], e[1], e[2], e[3] if len(e) == 4 else 0] for e in s["list"]]
+    races = [[r["capacity"], r["start"], s["vip"]] for r in s["races"]]
+    ok = (copy["list"] == want and [[r[0], r[1], r[3]] for r in copy["races"]] == races
+          and copy["skew"] == s.get("skew", 0))
+    return ok, (copy, s)
+
+
 def main():
     binary = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / ".bin" / "server").resolve()
     if not binary.exists():
@@ -229,6 +326,17 @@ def run(srv):
     status, _, _ = srv.request("GET", "/api/state", headers={"If-None-Match": '"0000000000000000"'})
     check("another ETag answers 200", status == 200, status)
 
+    print("state lines (GET /s)")
+    answer = raw_answer(srv.port, "/s")
+    check(f"GET /s on an empty server is exactly {S_HEAD_BYTES + len(S_EMPTY_BODY)} bytes",
+          len(answer) == S_HEAD_BYTES + len(S_EMPTY_BODY) and answer.endswith(b"\r\n\r\n" + S_EMPTY_BODY)
+          and len(answer.split(b"\r\n\r\n", 1)[0]) + 4 == S_HEAD_BYTES, answer)
+    check("GET /s says max-age=5 and has no Content-Type", b"\r\nCache-Control: max-age=5\r\n" in answer
+          and b"content-type" not in answer.lower(), answer)
+    check("POST /s answers 405", srv.request("POST", "/s", {})[0] == 405)
+    ok, detail = vectors_pass()
+    check("the Python decoder passes the shared vectors", ok, detail)
+
     print("registration rules")
     status, _, d = srv.json("POST", "/api/register", {**ANA, "race": "21", "shirt": "M", "jmbg": "0101990715558"})
     check("wrong control digit is rejected", (status, d["error"]) == (400, "bad_jmbg"), (status, d))
@@ -286,6 +394,12 @@ def run(srv):
     check("the list shows number, name and race only", [101, "Ana Petrović", 0] in s["list"] and len(s["list"]) == 3, s["list"])
     check("no JMBG or e-mail leaks into the public state", ANA["jmbg"] not in json.dumps(s) and "example.rs" not in json.dumps(s))
     check("the public state has no QR data", b'"qr"' not in srv.request("GET", "/api/state")[2])
+    lines = raw_answer(srv.port, "/s").split(b"\r\n\r\n", 1)[1]
+    check("GET /s after three registrations", lines == S_EMPTY_BODY.replace(b"110", b"113", 1)
+          + "1010Ana Petrović\n3012Ana Petrović\n1020Petar Simić\n".encode(), lines)
+    check("GET /s lists the same runners as /api/state", *same_runners(srv))
+    check("no JMBG or e-mail in /s", all(x.encode() not in lines for x in
+          [ANA["jmbg"], PETAR["jmbg"], ANA["email"], PETAR["email"], "@"]), lines)
 
     print("own registrations")
     both = f"{ana_cookie}; {ana_cookie2}"
@@ -497,6 +611,8 @@ def section_clock(srv, petar_code, people):
     expected = calendar.timegm((2027, 4, 15, 7, 0, 0)) - time.time()
     s = srv.json("GET", "/api/state")[2]
     check("state carries the clock skew", abs(s.get("skew", 0) - expected) < 60, (s.get("skew"), expected))
+    ok, detail = same_runners(srv)
+    check("GET /s carries the same clock skew (t<seconds>)", ok and detail[0]["skew"] != 0, detail)
     status, _, d = srv.json("POST", "/api/register", {**people[44], "race": "21", "shirt": "M"})
     check("registration is refused from 48 hours before the start", (status, d.get("error")) == (409, "closed"), (status, d))
     status, _, d = srv.json("POST", "/api/register", {**people[45], "race": "10", "shirt": "M"})
@@ -780,6 +896,7 @@ def section_vip_edit_cancel(srv, people):
           all(len(e) == 4 and e[3] == 1 for e in s["list"] if e[0] in vip_42)
           and all(len(e) == 3 for e in s["list"] if e[0] not in vip_42),
           [e for e in s["list"] if e[2] == 2][-6:])
+    check("vip: GET /s marks the same VIP entries (bit 2 of the code)", *same_runners(srv))
     check("vip: the receipt names the package",
           "Startni paket:       VIP\n" in five[0][2].get("receipt", ""), five[0][2].get("receipt"))
 

@@ -12,7 +12,7 @@ use crate::journal::{Event, Journal, Opened};
 use crate::model::{Race, Registration, Shirt, VIP_PLACES};
 use crate::prepared::{Entry, Published, Set, Wire};
 use crate::sessions::Sessions;
-use crate::{assets, crypto, date, jmbg};
+use crate::{assets, crypto, date, jmbg, wire};
 
 /// A request refused by a business rule: HTTP status and a short code.
 /// The front end turns the code into a message for the visitor.
@@ -589,6 +589,19 @@ impl State {
         let etag = format!("\"{}\"", &crypto::sha256_hex(json.as_bytes())[..16]);
         (json, etag)
     }
+
+    /// The public state in the line format: header (RESET, `version`), config, then one line per
+    /// registration in the order of the list, as in `public_json`. No JMBG, no e-mail: only the
+    /// start number, a code for race and VIP, and the name.
+    fn public_lines(&self, version: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        wire::header(&mut out, wire::RESET, version);
+        wire::config(&mut out, date::shift());
+        for r in &self.regs {
+            wire::put(&mut out, r.num, wire::code(r.race, r.vip), &r.full_name());
+        }
+        out
+    }
 }
 
 /// Every prepared response that belongs to this state. Called once at start and after every
@@ -608,6 +621,12 @@ fn prepare(state: &State, version: u64) -> Set {
     );
     let not_modified = Wire::build(304, &[("ETag", &etag)], b"");
     set.add("/api/state", Entry::new(ok).with_validator(&etag, not_modified));
+
+    // `GET /s`: the same public state in the line format (docs/STATE-PROTOCOL.md), always as a
+    // full state (RESET). No Content-Type: the page reads it as text, and the body starts with
+    // `1`, so no browser sniffs it as HTML. No ETag: a later task puts the version in the URL.
+    let lines = Wire::build(200, &[("Cache-Control", wire::CACHE_CONTROL)], &state.public_lines(version));
+    set.add("/s", Entry::new(lines));
     set
 }
 
