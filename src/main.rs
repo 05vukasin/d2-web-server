@@ -7,6 +7,11 @@
 #![deny(unsafe_code)]
 
 mod accounts;
+// Test build only: a counting allocator. `unsafe impl GlobalAlloc` cannot be written without
+// `unsafe`, so this module is the second exception to the rule above (docs/COUNTERS.md).
+#[cfg(test)]
+#[allow(unsafe_code)]
+mod alloc_count;
 mod assets;
 mod citizens;
 // Used by the readiness loop (#28); until then only its unit tests use it.
@@ -34,6 +39,10 @@ use std::sync::Arc;
 
 use pool::ThreadPool;
 use store::App;
+
+#[cfg(test)]
+#[global_allocator]
+static COUNTING: alloc_count::Counting = alloc_count::Counting;
 
 const WORKERS: usize = 16;
 // How many finished handshakes the kernel queues before we accept them. `std` hard-codes 128;
