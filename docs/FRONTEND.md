@@ -99,3 +99,52 @@ until #78 deleted it.
 2. Add one include line to `static/index.html` in the place where it must run (for a script:
    after everything its top-level statements use, and before `boot.js`).
 3. `./scripts/dev.sh build`, then `./.bin/server --page` to see the joined document.
+
+## Size
+
+The page's transfer size is checked like a unit test. `./scripts/dev.sh size`, which is also the
+last step of `./scripts/dev.sh check`, runs `test/size.py`: it starts the server twice on a free
+port with a temporary data folder, once with no registrations and once with every place taken,
+and reads `GET /` over a raw socket with a browser's `Accept-Encoding` and without one, so header
+bytes count exactly as a client receives them. It also checks that the gzip body decodes to the
+plain body. Output today:
+
+```
+binary                                                       573096
+GET /           gzip   empty  headers  206  body  13486  total  13692   budget  13706  ok
+GET /           plain  empty  headers  182  body  35456  total  35638   budget  35700  ok
+GET /           gzip   full   headers  206  body  13486  total  13692   budget  13706  ok
+GET /           plain  full   headers  182  body  35456  total  35638   budget  35700  ok
+GET /api/state         full   headers  158  body   2623  total   2781
+first visit, full state: 2 requests, 16473 bytes
+first flight (10 x 1448 = 14480): page fits with 788 to spare
+```
+
+The line that matters is 14,480 B: ten segments of 1,448 B (RFC 6928's initial congestion window;
+1,448 B is the payload of an Ethernet segment with the TCP timestamp option). That is what a server
+may send on a fresh connection before the first acknowledgement comes back, so a page under it
+arrives one round trip after the handshake. Today the page is static, so empty and full give the
+same numbers; both are measured because a page that carries the state inside would not be.
+
+Where the ceilings live, and the rules:
+
+- The gzip page: `page_head_bytes` + `page_body_bytes` in `docs/budgets.tsv`. That is the same
+  table `./scripts/dev.sh counters --check docs/budgets.tsv` reads in CI (docs/COUNTERS.md), so
+  there is one number, checked by two commands: `size` on every local `check`, `counters` in CI.
+  `page_body_bytes` is the measured body rounded up to the next multiple of 100; the head is set
+  by the server's code, not by the page, and is kept exact.
+- The plain page (for clients without gzip, such as curl): `PLAIN_BUDGET` at the top of
+  `test/size.py`, also rounded up to the next 100. `counters` does not measure it.
+- A pull request that makes the page smaller lowers the ceiling in the same pull request. One that
+  must raise a ceiling states in its description how many bytes it added and why.
+- While the gzip page is under 14,480 B, its ceiling may not be raised above 14,480 B: `size`
+  fails and names the highest allowed `page_body_bytes`. If a later change cannot stay under, the
+  ceiling may follow it, and the last line says `exceeded by N` instead of `fits`.
+
+When `size` fails it prints which response is over, by how many bytes, and which number to change.
+Before raising a number, look for the bytes: `./.bin/server --page | gzip -9 | wc -c` after each
+module you touched, and the build rules above (comments and indentation already cost nothing).
+
+Ceilings for the executable and for memory are not checked here: they belong to the footprint
+topic (#47, docs/FOOTPRINT.md) and to `binary_bytes` in `docs/budgets.tsv`. `size` prints the
+executable's size only for reference.

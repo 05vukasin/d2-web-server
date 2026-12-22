@@ -11,11 +11,11 @@
 #   ./scripts/dev.sh build            compile (release) and copy the binary to ./.bin/server
 #   ./scripts/dev.sh test [args]      unit tests (release profile), e.g. `test jmbg`
 #   ./scripts/dev.sh e2e              build, then run the end-to-end API test
-#   ./scripts/dev.sh check            build + test + e2e: run this before opening a pull request
+#   ./scripts/dev.sh check            build + test + e2e + size: run this before opening a pull request
 #   ./scripts/dev.sh run              build, then run the server (ADDR and DATA are respected)
 #   ./scripts/dev.sh shot URL OUT.png [WIDTH,HEIGHT]   screenshot with headless Chromium
 #   ./scripts/dev.sh front cost|shots|diff   client cost in headless Chromium (docs/CLIENT_COST.md)
-#   ./scripts/dev.sh size             sizes that matter: binary, page, page gzipped
+#   ./scripts/dev.sh size             page bytes on the wire, empty and full; fails over budget (docs/FRONTEND.md)
 #   ./scripts/dev.sh footprint        build, then break down the executable and resident memory
 #   ./scripts/dev.sh footprint symbols   code and data per part of the program (docs/FOOTPRINT.md)
 #   ./scripts/dev.sh footprint matrix    build eight release profiles, print bytes and seconds of each
@@ -49,7 +49,7 @@ case "${1:-}" in
   build) build ;;
   test)  shift; locked nice cargo test --release --quiet "$@" ;;
   e2e)   build; python3 test/e2e.py "$ROOT/.bin/server" ;;
-  check) build; locked nice cargo test --release --quiet; python3 test/e2e.py "$ROOT/.bin/server" ;;
+  check) build; locked nice cargo test --release --quiet; python3 test/e2e.py "$ROOT/.bin/server"; python3 test/size.py "$ROOT/.bin/server" ;;
   run)   build; exec "$ROOT/.bin/server" ;;
   shot)
     url="${2:?URL}"; out="${3:?output.png}"; size="${4:-390,844}"
@@ -58,12 +58,7 @@ case "${1:-}" in
     echo "$out"
     ;;
   front) shift; build; python3 test/front.py "$ROOT/.bin/server" "$@" ;;
-  size)
-    build
-    printf 'binary            %8d bytes\n' "$(stat -c %s .bin/server)"
-    printf 'page              %8d bytes\n' "$(.bin/server --page | wc -c)"
-    printf 'page, gzip -9     %8d bytes\n' "$(.bin/server --page | gzip -9c | wc -c)"
-    ;;
+  size)  build; python3 test/size.py "$ROOT/.bin/server" ;;
   footprint)
     case "${2:-report}" in
       report) build; locked python3 scripts/footprint.py report .bin/server ;;
