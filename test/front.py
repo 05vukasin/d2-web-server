@@ -47,14 +47,14 @@ RUNS = 3  # loads per viewport; every key that does not end in _ms must repeat e
 # measured last (docs/CLIENT_COST.md, "Changes"). A change that improves a number
 # tightens its limit in the same pull request, so the improvement cannot be lost by accident.
 BUDGET = {
-    "page_bytes": 45829, "page_bytes_gz": 16923, "script_bytes": 30525, "script_bytes_gz": 12390,
-    "style_bytes": 10863, "style_bytes_gz": 3428,
-    "nodes": 2935, "svg_nodes": 2652, "anims": 73, "raf_s": 0, "timer_s": 8, "put_s": 8, "put_s_covered": 0,
-    "inner_load": 267148, "inner_click": 129302, "inner_key": 0, "inner_dialog": 144391,
-    "nodes_dialog": 5556, "anims_dialog": 144, "raf_s_dialog": 0, "timer_s_dialog": 8,
+    "page_bytes": 46260, "page_bytes_gz": 17086, "script_bytes": 31005, "script_bytes_gz": 12567,
+    "style_bytes": 10814, "style_bytes_gz": 3414,
+    "nodes": 358, "svg_nodes": 75, "anims": 14, "raf_s": 0, "timer_s": 8, "put_s": 8, "put_s_covered": 0,
+    "inner_load": 26846, "inner_click": 0, "inner_key": 0, "inner_dialog": 23739,
+    "nodes_dialog": 402, "anims_dialog": 26, "raf_s_dialog": 0, "timer_s_dialog": 8,
     "small_targets": 0, "unnamed": 0, "small_targets_own": 0, "unnamed_own": 0,
     "overflow_x": 0, "view_overflow_x": 0,
-    "focus_after_coin": False, "focus_in_dialog": True, "focus_after_close": True, "row_kept": True,
+    "focus_after_coin": True, "focus_in_dialog": True, "focus_after_close": True, "row_kept": True,
 }
 BUDGET_320 = {"overflow_x": 0, "view_overflow_x": 0}
 

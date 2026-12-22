@@ -23,7 +23,7 @@ const day=i=>races[i]?.day.slice(0,14);
    any place when logged in. */
 const usable=(r,i)=>fixed?i===at(editing)||!closed(r)&&(editing.vip?vfree(r):free(r)):!closed(r)&&(free(r)||acct&&vfree(r));
 function drawPick(){
-  pick.innerHTML=coins(race,usable);pick.classList.toggle('has',race>=0);
+  coins(pick,race,usable);pick.classList.toggle('has',race>=0);
   /* a package chip is disabled while the race has no free place in that pool; the choice moves
      to the other one, so a missing choice cannot happen */
   const r=races[race];if(r&&!(vip?vfree(r):free(r)))vip=+!vip;
