@@ -12,7 +12,8 @@
 4. Each read may wait only for what is left of the 3-second deadline of the whole request.
 5. `parse` returns a `Request` whose fields are slices of the buffer: nothing is copied, and
    headers the server does not look at are not stored. Or it returns a status to refuse with.
-6. A `GET` or `HEAD` for a prepared target (`/`, `/api/state`, `/s`) is answered by
+6. A `GET` or `HEAD` for a prepared target (`/`, `/api/state`, `/s`, `/s/<N>` for the current
+   version and the recent ones) is answered by
    `http::answer_prepared` with bytes built in advance: it reads only the request and the current
    set of prepared responses, so it never blocks, never allocates and takes no lock. A `HEAD` gets
    the first `head_len` bytes of the `GET` answer: the same status line and headers, including
@@ -46,6 +47,7 @@ nothing, so these are the allocations of the worker for one request.
 | `HEAD /api/state`, 200 | answered 405, not counted | answered 405, not counted | 0 |
 | `GET /`, 200 | 33 | 0 | 0 |
 | `GET /`, 304 | 34 | 0 | 0 |
+| `GET /s/<current>`, 204 | did not exist | did not exist | 0 |
 | `POST /api/register`, rejected (400) | 76 | 42 | 42 |
 
 For reference, the request reader before the epic, counted from its source: a minimal request

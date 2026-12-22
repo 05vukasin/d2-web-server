@@ -14,6 +14,8 @@
 //! into one buffer. The HTTP head around the message is not built here: every response is built
 //! by `Wire::build` in `src/prepared.rs`.
 
+use std::collections::VecDeque;
+
 use crate::date;
 use crate::model::{Race, VIP_PLACES};
 
@@ -86,10 +88,35 @@ pub fn put(out: &mut Vec<u8>, num: u16, code: u8, name: &str) {
 }
 
 /// The entry with this start number is gone: `-`, the number in three digits, LF.
-// Only a list of changes (#38) has removals; a full state lists only what exists.
-#[allow(dead_code)]
+/// Only a list of changes has removals; a full state lists only what exists.
 pub fn remove(out: &mut Vec<u8>, num: u16) {
     out.extend_from_slice(format!("-{:03}\n", num).as_bytes());
+}
+
+/// The bodies of the answers to "what changed since version `version - d`?", for d = 1, 2, ...
+///
+/// `recent` holds the records of the last changes, one entry per change, oldest first; the last
+/// entry is the change that made `version`. An entry is empty when its change touched nothing
+/// public (a new account, an edit of the shirt only). Body d is a header without flags (not a
+/// RESET: the client keeps its copy) followed by the last d entries in order.
+///
+/// The list stops before the first body that is not shorter than `full_len`, the body of the
+/// full state: from there on the full state is the shorter answer, and it stays so, because each
+/// further body only adds entries. So `result.len()` is how far back a client can get changes.
+pub fn changes(version: u64, recent: &VecDeque<Vec<u8>>, full_len: usize) -> Vec<Vec<u8>> {
+    let mut bodies = Vec::new();
+    for d in 1..=recent.len() {
+        let mut body = Vec::new();
+        header(&mut body, 0, version);
+        for entry in recent.range(recent.len() - d..) {
+            body.extend_from_slice(entry);
+        }
+        if body.len() >= full_len {
+            break;
+        }
+        bodies.push(body);
+    }
+    bodies
 }
 
 #[cfg(test)]
@@ -118,53 +145,104 @@ mod tests {
         out
     }
 
-    /// Every case of the vectors file is replayed into a list, encoded as a full state with the
-    /// functions above, and compared byte for byte with the message the file expects.
+    /// Every case of the vectors file is replayed into a list, encoded with the functions above,
+    /// and compared byte for byte with the messages the file expects: the full state (`full`) and
+    /// the answer to "what changed since N?" (`since`), chosen as `prepare` in src/store.rs
+    /// chooses it.
     #[test]
     fn vectors_match_the_encoder() {
         let mut list: Vec<(u16, u8, String)> = Vec::new();
-        let (mut version, mut skew, mut cases) = (0u64, 0i64, 0);
+        // The records of every change of the case, one entry per change, as `State::apply` keeps them.
+        let mut recent: VecDeque<Vec<u8>> = VecDeque::new();
+        let (mut version, mut skew, mut cases, mut sinces) = (0u64, 0i64, 0, 0);
         for (n, line) in VECTORS.lines().enumerate() {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
             let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
+            let mut change = Vec::new();
             match word {
                 "skew" => skew = rest.parse().unwrap(),
-                "put" => {
-                    let mut parts = rest.splitn(3, ' ');
+                "put" | "edit" => {
+                    let mut parts = rest.splitn(if word == "put" { 3 } else { 4 }, ' ');
+                    if word == "edit" {
+                        // An edit to another start number: the old entry goes, the new one is
+                        // added at the end (docs/STATE-PROTOCOL.md, "Records").
+                        let old: u16 = parts.next().unwrap().parse().unwrap();
+                        list.retain(|e| e.0 != old);
+                        remove(&mut change, old);
+                    }
                     let num: u16 = parts.next().unwrap().parse().unwrap();
                     let code: u8 = parts.next().unwrap().parse().unwrap();
                     let name = unescape(parts.next().unwrap_or(""));
+                    put(&mut change, num, code, &name);
                     // A put on a number that exists replaces it in place; otherwise it is added.
                     match list.iter_mut().find(|e| e.0 == num) {
                         Some(entry) => *entry = (num, code, name),
                         None => list.push((num, code, name)),
                     }
-                    version += 1;
                 }
                 "remove" => {
                     let num: u16 = rest.parse().unwrap();
                     list.retain(|e| e.0 != num);
-                    version += 1;
+                    remove(&mut change, num);
                 }
-                "full" => {
-                    let mut out = Vec::new();
-                    header(&mut out, RESET, version);
-                    config(&mut out, skew);
+                "full" | "since" => {
+                    let mut full = Vec::new();
+                    header(&mut full, RESET, version);
+                    config(&mut full, skew);
                     for (num, code, name) in &list {
-                        put(&mut out, *num, *code, name);
+                        put(&mut full, *num, *code, name);
                     }
-                    let expected = unescape(rest);
-                    assert_eq!(String::from_utf8(out).unwrap(), expected, "case ending on line {}", n + 1);
-                    // The next case starts from an empty server.
-                    list.clear();
-                    (version, skew, cases) = (0, 0, cases + 1);
+                    let (got, expected) = if word == "full" {
+                        (full, unescape(rest))
+                    } else {
+                        let (since, message) = rest.split_once(' ').unwrap();
+                        let since: u64 = since.parse().unwrap();
+                        let bodies = changes(version, &recent, full.len());
+                        let got = if since == version {
+                            b"(nothing)".to_vec()
+                        } else if since < version && ((version - since) as usize) <= bodies.len() {
+                            bodies[(version - since - 1) as usize].clone()
+                        } else {
+                            full
+                        };
+                        sinces += 1;
+                        (got, unescape(message))
+                    };
+                    assert_eq!(String::from_utf8(got).unwrap(), expected, "line {}", n + 1);
+                    if word == "full" {
+                        // The next case starts from an empty server.
+                        list.clear();
+                        recent.clear();
+                        (version, skew, cases) = (0, 0, cases + 1);
+                    }
                 }
                 _ => panic!("line {}: unknown word {:?}", n + 1, word),
             }
+            if matches!(word, "put" | "edit" | "remove") {
+                recent.push_back(change);
+                version += 1;
+            }
         }
-        assert!(cases >= 9, "only {} cases were read", cases);
+        assert!(cases >= 11 && sinces >= 8, "only {} cases and {} since lines were read", cases, sinces);
+    }
+
+    /// The changes since N are never longer than the full state: the list stops before the
+    /// first body that would not be shorter, and an empty record still counts as a change.
+    #[test]
+    fn changes_stop_before_the_full_state() {
+        let mut recent = VecDeque::new();
+        recent.push_back(b"-101\n".to_vec());
+        recent.push_back(Vec::new()); // an account: nothing public
+        recent.push_back(b"1020Petar Simi\xc4\x87\n".to_vec());
+        let bodies = changes(7, &recent, 100);
+        assert_eq!(bodies, [b"107\n1020Petar Simi\xc4\x87\n".to_vec(), b"107\n1020Petar Simi\xc4\x87\n".to_vec(),
+            b"107\n-101\n1020Petar Simi\xc4\x87\n".to_vec()]);
+        // A full body of 22 bytes: the first two bodies (21 bytes) are shorter, the third (26) is not.
+        assert_eq!(changes(7, &recent, 22).len(), 2);
+        assert_eq!(changes(7, &recent, 21).len(), 0);
+        assert!(changes(7, &VecDeque::new(), 100).is_empty());
     }
 
     #[test]

@@ -5,13 +5,15 @@
 
 use crate::http::{Body, Response};
 use crate::model::{Race, Registration, Shirt};
+use crate::prepared::{Set, Wire};
 use crate::request::{Method, Request};
 use crate::store::{json_escape, valid_email, App, NewRegistration, Rejection};
 use crate::{account_api, date, jmbg, qr, receipt};
 
 /// Answers one request that is not a prepared answer, built for this request alone. The
-/// prepared targets (`/`, `/api/state`, `/s`) are answered before this, by
-/// `http::answer_prepared`; a HEAD arrives here as a GET (`http::answer_dynamic`).
+/// prepared targets (`/`, `/api/state`, `/s`, `/s/<N>`) are answered before this, by
+/// `http::answer_prepared`, and any other well-formed `/s/<N>` by `state_since`; a HEAD arrives
+/// here as a GET (`http::answer_dynamic`).
 pub fn route(req: &Request, app: &App) -> Response {
     match (req.method, req.path) {
         // Everything about user accounts lives in its own module.
@@ -27,6 +29,23 @@ pub fn route(req: &Request, app: &App) -> Response {
         }
         _ => Response::text(404, "not found\n"),
     }
+}
+
+/// `GET /s/<N>` for an N that has no prepared answer: `prepare` publishes `/s/<V>` and the
+/// versions just before it that have a list of changes shorter than the full state. Every other
+/// well-formed N (too old, from the future, above `u32::MAX`, with leading zeros) gets the full
+/// state, the same bytes as `GET /s`; a client then simply starts again from that version.
+///
+/// Well-formed is 1 to 10 ASCII digits, checked byte by byte: no `parse` on what a client sent
+/// and no allocation. Anything else (`/s/`, `/s/abc`, `/s/-1`, eleven digits) is `None`, and
+/// `route` answers it 404 like any unknown path.
+pub fn state_since<'a>(path: &str, set: &'a Set) -> Option<&'a Wire> {
+    let digits = path.strip_prefix("/s/")?.as_bytes();
+    if digits.is_empty() || digits.len() > 10 || !digits.iter().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    // `/s` is in every set `prepare` builds; `None` only for a set without it (a test's).
+    Some(set.find(b"/s")?.pick(None, None))
 }
 
 pub(crate) fn fail(rejection: Rejection) -> Response {

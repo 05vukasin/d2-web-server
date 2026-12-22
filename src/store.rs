@@ -1,6 +1,7 @@
 //! Application state: everything lives in memory, and every change is first written
 //! to a journal on disk.
 
+use std::collections::VecDeque;
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -23,6 +24,11 @@ pub struct Rejection(pub u16, pub &'static str);
 /// and the header; at start it is rewritten after any dead record at all.
 const COMPACT_AFTER: usize = 256;
 
+/// How many changes back a client can be answered with only what changed (`GET /s/<N>`). A page
+/// asks every few seconds, so it is rarely more than a few changes behind; one further back gets
+/// the full state, which is never longer than the changes it replaces.
+const LOG: usize = 32;
+
 struct State {
     regs: Vec<Registration>,
     /// Where the search for the next start number begins, per race. Numbers go up inside the
@@ -30,6 +36,11 @@ struct State {
     next: [u16; 3],
     /// User accounts, in the order they were made; ids go up by one. Never in the public state.
     accounts: Vec<Account>,
+    /// The public records (`wire::put`, `wire::remove`) of the last `LOG` changes, oldest first,
+    /// one entry per journal record; the last is the change that made the current version. An
+    /// entry is empty when its change touched nothing public (an account, a shirt-only edit).
+    /// `prepare` answers "what changed since N?" from it.
+    recent: VecDeque<Vec<u8>>,
 }
 
 pub struct App {
@@ -70,7 +81,8 @@ impl App {
         let citizens = Citizens::open(dir)?;
 
         let Opened { mut journal, header, records } = Journal::open(dir)?;
-        let mut state = State { regs: Vec::new(), next: header.next, accounts: Vec::new() };
+        let mut state =
+            State { regs: Vec::new(), next: header.next, accounts: Vec::new(), recent: VecDeque::new() };
         for record in &records {
             state.apply(&record.event);
             // A snapshot record (written by a rewrite, seq == base_seq) moved a counter as a new
@@ -79,6 +91,10 @@ impl App {
             // the header holds where they stood.
             if record.seq == header.base_seq {
                 state.next = header.next;
+                // Nor is it a change: it is the state of version base_seq, without the history
+                // that led to it. Only the records after the snapshot are changes a client can be
+                // told about, so a version before base_seq gets the full state.
+                state.recent.clear();
             }
         }
         // After any restart the file holds only the header and the live content. An error before
@@ -575,13 +591,37 @@ impl State {
 
     /// The only function that changes the state, for the replay at start and for live requests
     /// alike: the state after a restart is therefore exactly the state before it.
+    ///
+    /// It also keeps the public records of the change in `recent` (docs/STATE-PROTOCOL.md): a
+    /// registration is a put, a cancellation a remove, an edit to another start number a remove
+    /// and a put (the entry goes to the end of the list, see `apply_edit`).
     fn apply(&mut self, event: &Event) {
+        let mut lines = Vec::new();
         match event {
-            Event::Registered(reg) => self.apply_add(reg.clone()),
-            Event::Cancelled { num, .. } => self.regs.retain(|r| r.num != *num),
+            Event::Registered(reg) => {
+                wire::put(&mut lines, reg.num, wire::code(reg.race, reg.vip), &reg.full_name());
+                self.apply_add(reg.clone());
+            }
+            Event::Cancelled { num, .. } => {
+                wire::remove(&mut lines, *num);
+                self.regs.retain(|r| r.num != *num);
+            }
             // Nothing public changes; the account only becomes known to `login`.
             Event::AccountCreated(account) => self.accounts.push(account.clone()),
-            Event::Edited { old, new, race, shirt } => self.apply_edit(*old, *new, *race, *shirt),
+            Event::Edited { old, new, race, shirt } => {
+                self.apply_edit(*old, *new, *race, *shirt);
+                // A shirt-only edit keeps the number and changes nothing public.
+                if new != old {
+                    if let Some(reg) = self.regs.iter().find(|r| r.num == *new) {
+                        wire::remove(&mut lines, *old);
+                        wire::put(&mut lines, reg.num, wire::code(reg.race, reg.vip), &reg.full_name());
+                    }
+                }
+            }
+        }
+        self.recent.push_back(lines);
+        if self.recent.len() > LOG {
+            self.recent.pop_front();
         }
     }
 
@@ -589,15 +629,24 @@ impl State {
     /// `shirt`; the place in its old race is free from this moment. When the number changed, the
     /// new race's counter moves on as in `apply_add`, so a replay leaves it where it was. A record
     /// whose registration does not exist changes nothing (`edit` never writes one).
+    ///
+    /// A registration whose number changed also moves to the end of the list. A client learns of
+    /// the edit as "remove the old number, put the new one" (`GET /s/<N>`), and a put of a number
+    /// it does not have goes to the end of its copy; the server's list does the same, so both
+    /// stay in the same order without a record type of its own for edits.
     fn apply_edit(&mut self, old: u16, new: u16, race: Race, shirt: Shirt) {
-        let Some(reg) = self.regs.iter_mut().find(|r| r.num == old) else {
+        let Some(at) = self.regs.iter().position(|r| r.num == old) else {
             return;
         };
+        let mut reg = self.regs.remove(at);
         reg.num = new;
         reg.race = race;
         reg.shirt = shirt;
-        if new != old {
+        if new == old {
+            self.regs.insert(at, reg);
+        } else {
             self.next[race.idx()] = after(race, new);
+            self.regs.push(reg);
         }
     }
 
@@ -688,9 +737,23 @@ fn prepare(state: &State, version: u64) -> Set {
 
     // `GET /s`: the same public state in the line format (docs/STATE-PROTOCOL.md), always as a
     // full state (RESET). No Content-Type: the page reads it as text, and the body starts with
-    // `1`, so no browser sniffs it as HTML. No ETag: a later task puts the version in the URL.
-    let lines = Wire::build(200, &[("Cache-Control", wire::CACHE_CONTROL)], &state.public_lines(version));
-    set.add("/s", Entry::new(lines));
+    // `1`, so no browser sniffs it as HTML. No ETag: the version is in the URL of the questions.
+    let cache = [("Cache-Control", wire::CACHE_CONTROL)];
+    let full = state.public_lines(version);
+    set.add("/s", Entry::new(Wire::build(200, &cache, &full)));
+
+    // `GET /s/<N>`, "what changed since version N?". One prepared answer per N that has a short
+    // one: N = version is "nothing new", a 204 with no body; N = version - d is the changes of
+    // the last d records, as long as they are shorter than the full state. Every other N (older,
+    // from the future, with leading zeros) is not here and gets the full state
+    // (`router::state_since`).
+    set.add(&format!("/s/{}", version), Entry::new(Wire::build(204, &cache, b"")));
+    for (i, body) in wire::changes(version, &state.recent, full.len()).iter().enumerate() {
+        // `changes` gives at most one body per record in `recent`, and every record has its own
+        // version from 1 up to `version`, so this never goes below 0; `checked_sub` makes sure.
+        let Some(since) = version.checked_sub(1 + i as u64) else { break };
+        set.add(&format!("/s/{}", since), Entry::new(Wire::build(200, &cache, body)));
+    }
     set
 }
 
@@ -758,7 +821,7 @@ mod tests {
     }
 
     fn empty_state() -> State {
-        State { regs: Vec::new(), next: Race::ALL.map(Race::first_number), accounts: Vec::new() }
+        State { regs: Vec::new(), next: Race::ALL.map(Race::first_number), accounts: Vec::new(), recent: VecDeque::new() }
     }
 
     /// Regular and VIP places of a race are two counters that never mix, and the public state
@@ -796,6 +859,95 @@ mod tests {
         state.apply(&Event::Edited { old: 150, new: 301, race: Race::Full, shirt: Shirt::S });
         assert_eq!(state.regs.len(), 1);
         assert_eq!(state.regs[0].num, 201);
+    }
+
+    /// The body of the prepared answer to `target`, if there is one, and its status.
+    fn answer(set: &Set, target: &str) -> Option<(u16, Vec<u8>)> {
+        let wire = set.find(target.as_bytes())?.pick(None, None);
+        let status = std::str::from_utf8(&wire.bytes()[9..12]).unwrap().parse().unwrap(); // "HTTP/1.1 204"
+        Some((status, wire.bytes()[wire.head_len()..].to_vec()))
+    }
+
+    /// Every prepared "changes since N" is shorter than the full state, there are at most `LOG`
+    /// of them, `/s/<V>` is the empty 204, and an older N or one from the future has no entry
+    /// (the router then answers the full state).
+    #[test]
+    fn changes_never_exceed_the_full_state() {
+        let mut state = empty_state();
+        let mut version = 0;
+        // 30 registrations, then 30 cancellations of the same numbers, then an edit: at every
+        // step the changes grow while the full state first grows and then shrinks to nothing.
+        let mut events: Vec<Event> = (101..=130).map(|n| Event::Registered(reg(n, Race::Half))).collect();
+        events.extend((101..=130).map(|num| Event::Cancelled { num, at: 1_800_000_000 }));
+        events.push(Event::Registered(reg(131, Race::Half)));
+        events.push(Event::Edited { old: 131, new: 201, race: Race::Ten, shirt: Shirt::M });
+        for event in &events {
+            state.apply(event);
+            version += 1;
+            let set = prepare(&state, version);
+            let (_, full) = answer(&set, "/s").unwrap();
+            assert_eq!(answer(&set, &format!("/s/{}", version)), Some((204, Vec::new())));
+            assert_eq!(answer(&set, &format!("/s/{}", version + 1)), None);
+            let (mut answered, mut gap) = (0, false);
+            for d in 1..=version {
+                if let Some((status, body)) = answer(&set, &format!("/s/{}", version - d)) {
+                    // The answerable versions are the newest ones, with no gap.
+                    assert!(!gap, "version {}: an answer for {} after a gap", version, version - d);
+                    assert_eq!(status, 200);
+                    assert!(body.len() < full.len(), "version {} since {}: {} >= {}", version, version - d, body.len(), full.len());
+                    assert!(body.starts_with(format!("10{}\n", version).as_bytes()));
+                    answered += 1;
+                } else {
+                    gap = true;
+                }
+            }
+            assert!(answered <= LOG, "{} answers", answered);
+        }
+        // The last change is the edit: a remove and a put, and the entry is at the end of the list.
+        let set = prepare(&state, version);
+        let expected = format!("10{}\n-131\n2011 \n", version);
+        assert_eq!(answer(&set, &format!("/s/{}", version - 1)), Some((200, expected.into_bytes())));
+        assert_eq!(state.regs.last().map(|r| r.num), Some(201));
+    }
+
+    /// The memory the answers to `/s/<N>` take at full state, counted, not measured: every place
+    /// taken (90) by a name of 22 bytes, the longest in data/citizens.csv, so the last 32 changes
+    /// are the longest records there can be and every one of the 32 lists is published.
+    #[test]
+    fn changes_memory_at_full_state() {
+        let mut state = empty_state();
+        let mut version = 0;
+        for race in Race::ALL {
+            for num in race.first_number()..race.first_number() + race.capacity() as u16 {
+                let reg = Registration { first: "Aleksandra".into(), last: "Mladenović".into(), ..reg(num, race) };
+                state.apply(&Event::Registered(reg));
+                version += 1;
+            }
+        }
+        let set = prepare(&state, version);
+        // Each published target costs its response bytes, the target, one slot of the sorted list
+        // and the two counters in front of the bytes of an `Arc`.
+        let slot = std::mem::size_of::<(Vec<u8>, Entry)>() + 2 * std::mem::size_of::<usize>();
+        let (mut responses, mut entries) = (0, 0);
+        for n in 0..=version {
+            let target = format!("/s/{}", n);
+            if let Some(entry) = set.find(target.as_bytes()) {
+                responses += entry.pick(None, None).bytes().len();
+                entries += target.len() + slot;
+            }
+        }
+        let recent: usize =
+            state.recent.iter().map(|r| r.len()).sum::<usize>() + LOG * std::mem::size_of::<Vec<u8>>();
+        println!(
+            "since-entries count={} responses={} B overhead={} B recent={} B total={} B",
+            LOG + 1,
+            responses,
+            entries,
+            recent,
+            responses + entries + recent
+        );
+        assert!(answer(&set, &format!("/s/{}", version - LOG as u64)).is_some(), "all 32 lists are published");
+        assert!(responses + entries + recent < 24 * 1024);
     }
 
     #[test]

@@ -144,6 +144,9 @@ def raw(port, payload, read=True):
 # (#99): the body bytes below are fixed by docs/STATE-PROTOCOL.md.
 S_HEAD_BYTES = len(b"HTTP/1.1 200 OK\r\nConnection: close\r\nCache-Control: max-age=5\r\nContent-Length: 64\r\n\r\n")
 S_EMPTY_BODY = b"110\n30,1807945200,120,5 40,1807977600,120,5 20,1808028000,120,5\n"
+# "Nothing new" (`GET /s/<current version>`), the whole answer: a 204 has neither a body nor a
+# Content-Length. Like S_HEAD_BYTES it is what the response writer produces today; #99 shortens it.
+S_NOTHING_NEW = b"HTTP/1.1 204 No Content\r\nConnection: close\r\nCache-Control: max-age=5\r\n\r\n"
 
 
 def raw_answer(port, path, method="GET"):
@@ -154,6 +157,31 @@ def raw_answer(port, path, method="GET"):
         while chunk := s.recv(65536):
             data += chunk
     return data
+
+
+def since(port, n):
+    """`GET /s/<n>`: (status, head, body) off a raw socket."""
+    answer = raw_answer(port, f"/s/{n}")
+    head, _, body = answer.partition(b"\r\n\r\n")
+    parts = head.split(b" ")
+    return (int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0), head + b"\r\n\r\n", body
+
+
+def state_copy(srv):
+    """The decoded full state of `GET /s`: the copy a page keeps."""
+    return decode_state(raw_answer(srv.port, "/s").split(b"\r\n\r\n", 1)[1].decode(), {})
+
+
+def api_list(srv):
+    """The list of `GET /api/state` in the shape `decode_state` gives: [number, name, race, vip]."""
+    return [[e[0], e[1], e[2], e[3] if len(e) == 4 else 0] for e in srv.json("GET", "/api/state")[2]["list"]]
+
+
+def catch_up(srv, copy):
+    """What a page with `copy` does: asks `GET /s/<its version>` and applies the answer.
+    Returns (the new copy, the raw body)."""
+    status, _, body = since(srv.port, copy["version"])
+    return decode_state(body.decode(), json.loads(json.dumps(copy))), body
 
 
 def raw_head(port, path, headers=""):
@@ -212,33 +240,53 @@ def unescape(s):
 
 
 def vectors_pass():
-    """Every case of the shared vectors, decoded, gives the list its changes describe."""
-    wrong, cases, expected, skew, changes = [], 0, [], 0, 0
+    """Every case of the shared vectors, decoded, gives the list its changes describe. A `since N`
+    message, applied to the list as it was at version N, gives the list of now."""
+    wrong, cases, expected, skew, changes, history = [], 0, [], 0, 0, [[]]
+
+    def put(entry):
+        at = next((i for i, e in enumerate(expected) if e[0] == entry[0]), None)
+        if at is None:
+            expected.append(entry)
+        else:
+            expected[at] = entry
+
     for line in (ROOT / "test" / "state_vectors.txt").read_text(encoding="utf-8").split("\n"):
         word, _, rest = line.partition(" ")
         if word == "skew":
             skew = int(rest)
-        elif word == "put":
+        elif word in ("put", "edit"):
+            if word == "edit":
+                old, rest = rest.split(" ", 1)
+                expected = [e for e in expected if e[0] != int(old)]
             num, code, name = rest.split(" ", 2)
             name = "".join(" " if ord(c) < 0x20 else c for c in unescape(name))
-            entry = [int(num), name, int(code) & 3, int(code) >> 2]
-            at = next((i for i, e in enumerate(expected) if e[0] == int(num)), None)
-            if at is None:
-                expected.append(entry)
-            else:
-                expected[at] = entry
-            changes += 1
+            put([int(num), name, int(code) & 3, int(code) >> 2])
         elif word == "remove":
             expected = [e for e in expected if e[0] != int(rest)]
-            changes += 1
+        elif word == "since":
+            n, message = rest.split(" ", 1)
+            n = int(n)
+            if message == "(nothing)":
+                if n != changes:
+                    wrong.append((line, changes))
+                continue
+            # A copy at version N (or a stale one for a version that never was), and the races.
+            old = [list(e) for e in history[n]] if n < len(history) else [[999, "stale", 0, 0]]
+            copy = decode_state(unescape(message), {"list": old, "races": "kept", "skew": skew})
+            if (copy["version"], copy["list"], copy["skew"], copy["final"]) != (changes, expected, skew, False):
+                wrong.append((line, copy))
         elif word == "full":
             copy = decode_state(unescape(rest), {"list": [[999, "stale", 0, 0]]})
             races = [[30, 1807945200, 120, 5], [40, 1807977600, 120, 5], [20, 1808028000, 120, 5]]
             got = (copy["version"], copy["list"], copy["races"], copy["skew"], copy["final"])
             if got != (changes, expected, races, skew, False):
                 wrong.append((rest, copy))
-            cases, expected, skew, changes = cases + 1, [], 0, 0
-    return cases == 9 and not wrong, (cases, wrong)
+            cases, expected, skew, changes, history = cases + 1, [], 0, 0, [[]]
+        if word in ("put", "edit", "remove"):
+            changes += 1
+            history.append([list(e) for e in expected])
+    return cases == 11 and not wrong, (cases, wrong)
 
 
 def same_runners(srv):
@@ -369,6 +417,18 @@ def run(srv):
     check("GET /s says max-age=5 and has no Content-Type", b"\r\nCache-Control: max-age=5\r\n" in answer
           and b"content-type" not in answer.lower(), answer)
     check("POST /s answers 405", srv.request("POST", "/s", {})[0] == 405)
+
+    print("changes since a version (GET /s/<N>)")
+    copy0 = state_copy(srv)
+    check(f"GET /s/<current> is exactly the {len(S_NOTHING_NEW)}-byte 204",
+          raw_answer(srv.port, f"/s/{copy0['version']}") == S_NOTHING_NEW, raw_answer(srv.port, "/s/0"))
+    check("HEAD /s/<current> is the same 204", raw_answer(srv.port, "/s/0", "HEAD") == S_NOTHING_NEW)
+    malformed = {p: raw(srv.port, f"GET {p} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+                 for p in ["/s/", "/s/abc", "/s/-1", "/s/12345678901", "/s/1x", "/s/1/"]}
+    check("malformed versions answer 404",
+          all(first.startswith(b"HTTP/1.1 404") for first in malformed.values()), malformed)
+    check("a version above u32::MAX gets the full state",
+          raw_answer(srv.port, "/s/4294967296") == raw_answer(srv.port, "/s"), raw_answer(srv.port, "/s/4294967296"))
     ok, detail = vectors_pass()
     check("the Python decoder passes the shared vectors", ok, detail)
 
@@ -435,6 +495,21 @@ def run(srv):
     check("GET /s lists the same runners as /api/state", *same_runners(srv))
     check("no JMBG or e-mail in /s", all(x.encode() not in lines for x in
           [ANA["jmbg"], PETAR["jmbg"], ANA["email"], PETAR["email"], "@"]), lines)
+    copy3 = state_copy(srv)
+    v = copy3["version"]
+    status, head, body = since(srv.port, v - 1)
+    check("GET /s/<older> answers only the changes",
+          (status, body) == (200, f"10{v}\n1020Petar Simić\n".encode()) and len(head) == S_HEAD_BYTES, (status, head, body))
+    caught, body = catch_up(srv, copy0)
+    check("changes applied to an older copy give the list of /api/state",
+          not body.startswith(b"11") and caught["list"] == api_list(srv) and caught["version"] == v, (body, caught))
+    check("a version from the future gets the full state",
+          raw_answer(srv.port, f"/s/{v + 1}") == raw_answer(srv.port, "/s"), raw_answer(srv.port, f"/s/{v + 1}"))
+    answers = [raw_answer(srv.port, p) for p in [f"/s/{v}", f"/s/{v - 1}", f"/s/{v + 1}", "/s"]]
+    check("state answers have max-age=5 and no ETag",
+          all(b"\r\nCache-Control: max-age=5\r\n" in a.split(b"\r\n\r\n")[0] + b"\r\n"
+              and not any(h in a.split(b"\r\n\r\n")[0].lower() for h in [b"etag", b"content-type", b"\r\ndate"])
+              for a in answers), answers)
 
     print("own registrations")
     both = f"{ana_cookie}; {ana_cookie2}"
@@ -475,12 +550,22 @@ def run(srv):
     check("cancel with the code from the receipt succeeds", status == 200, (status, d))
     s = srv.json("GET", "/api/state")[2]
     check("cancelled places are free again", s["races"][0]["taken"] == 0 and [r[0] for r in s["list"]] == [301], s)
+    status, _, body = since(srv.port, v)
+    v_cancelled = state_copy(srv)["version"]
+    check("a cancellation is a remove record",
+          (status, body) == (200, f"10{v_cancelled}\n-101\n-102\n".encode()), (status, body))
 
     print("persistence")
     srv.stop()
     srv.start()
     s = srv.json("GET", "/api/state")[2]
     check("state survives a restart", [r[0] for r in s["list"]] == [301] and s["races"][2]["taken"] == 1, s)
+    # The journal is rewritten at start (it held cancelled registrations), so the changes before
+    # the restart may be gone: an older copy gets the changes or the full state, never a wrong list.
+    caught, body = catch_up(srv, copy3)
+    check("version and recent changes survive a restart",
+          raw_answer(srv.port, f"/s/{v_cancelled}") == S_NOTHING_NEW
+          and caught["list"] == api_list(srv) and caught["version"] == v_cancelled, (body, caught))
     status, _, d = srv.json("POST", "/api/register", {**PETAR, "race": "21", "shirt": "S"})
     check("start numbers are not reused after a restart", status == 201 and d["registration"]["num"] == 103, (status, d))
     code_103 = d.get("code", "")
@@ -552,6 +637,8 @@ def run(srv):
     [c.close() for c in silent]
 
     section_number_range(srv, people)
+
+    section_since_far(srv, people)
 
     section_clock(srv, code_103, people)
 
@@ -671,6 +758,30 @@ def section_number_range(srv, people):
     status, _, d = srv.json("POST", "/api/mine/cancel", {"num": num, "code": d.get("code", "")},
                             headers={"Cookie": f"p{num}=" + "0" * 32})
     check("a typed code works even with a stale cookie", status == 200, (status, d))
+
+
+def section_since_far(srv, people):
+    """A copy more than 32 versions behind gets the full state: 17 register and cancel pairs are
+    34 changes. They are in the half marathon, whose numbers `section_number_range` has already
+    moved on; the clock section still expects the 10 km race's first number."""
+    print("changes since a version far behind")
+    old = state_copy(srv)
+    person = people[62]
+    ok = True
+    for _ in range(17):
+        status, _, d = srv.json("POST", "/api/register", {**person, "race": "21", "shirt": "M"})
+        num = d.get("registration", {}).get("num")
+        ok = ok and status == 201 and srv.json("POST", "/api/mine/cancel", {"num": num, "code": d.get("code", "")})[0] == 200
+    v = state_copy(srv)["version"]
+    full = raw_answer(srv.port, "/s")
+    status, _, body = since(srv.port, v - 1)
+    check("a version more than 32 behind gets the full state",
+          ok and v == old["version"] + 34 and raw_answer(srv.port, f"/s/{old['version']}") == full
+          and raw_answer(srv.port, f"/s/{v - 33}") == full
+          and (status, body) == (200, f"10{v}\n-{num}\n".encode()), (ok, v, old["version"], status, body))
+    caught, body = catch_up(srv, old)
+    check("the full state brings a copy far behind to the list of /api/state",
+          body.startswith(b"11") and caught["list"] == api_list(srv) and caught["version"] == v, body[:40])
 
 
 def section_clock(srv, petar_code, people):

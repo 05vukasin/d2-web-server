@@ -81,6 +81,7 @@ fn reason(code: u16) -> &'static str {
     match code {
         200 => "OK",
         201 => "Created",
+        204 => "No Content",
         304 => "Not Modified",
         400 => "Bad Request",
         401 => "Unauthorized",
@@ -283,8 +284,9 @@ fn trim(mut s: &[u8]) -> &[u8] {
 /// a change of state builds a whole new `Set` and publishes it, it never edits this one.
 pub struct Set {
     /// The version of the state these responses were built from: the journal's sequence number
-    /// (`Journal::seq`). `prepare` in the store sets it; a new set starts at 0.
-    // The answer to "anything new since N?" (#38) reads it; until then only the tests do.
+    /// (`Journal::seq`). `prepare` in the store sets it; a new set starts at 0. The answers to
+    /// "anything new since N?" are published under `/s/<N>`, so serving needs no other copy.
+    // Only the tests read it.
     #[allow(dead_code)]
     pub version: u64,
     /// Sorted by target, so `find` is a binary search.
@@ -426,7 +428,7 @@ Content-Type: text/plain\r\nCache-Control: no-cache\r\nContent-Length: 5\r\n\r\n
 
         begin(&mut o, 204);
         let head = end(&mut o, 204, b"");
-        assert_eq!(o, b"HTTP/1.1 204 Unknown\r\nConnection: close\r\n\r\n".to_vec());
+        assert_eq!(o, b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_vec());
         assert_eq!(head, o.len());
         assert!(!o.windows(14).any(|w| w == b"Content-Length"));
     }
