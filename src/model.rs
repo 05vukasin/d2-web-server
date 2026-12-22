@@ -1,0 +1,226 @@
+//! The domain: races, shirts and a registration, with the rules that do not depend on the server.
+
+use crate::{date, jmbg};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Race {
+    Half,
+    Ten,
+    Full,
+}
+
+impl Race {
+    pub const ALL: [Race; 3] = [Race::Half, Race::Ten, Race::Full];
+
+    pub fn idx(self) -> usize {
+        self as usize
+    }
+
+    pub fn from_idx(i: usize) -> Option<Race> {
+        Race::ALL.get(i).copied()
+    }
+
+    /// The front end and the API name a race by its length: "21", "10", "42".
+    pub fn km(self) -> &'static str {
+        match self {
+            Race::Half => "21",
+            Race::Ten => "10",
+            Race::Full => "42",
+        }
+    }
+
+    pub fn from_km(km: &str) -> Option<Race> {
+        Race::ALL.into_iter().find(|r| r.km() == km)
+    }
+
+    pub fn capacity(self) -> usize {
+        match self {
+            Race::Half => 30,
+            Race::Ten => 40,
+            Race::Full => 20,
+        }
+    }
+
+    /// Start in Belgrade local time: (year, month, day, hour, minute).
+    pub fn start_local(self) -> (i32, u32, u32, u32, u32) {
+        match self {
+            Race::Half => (2027, 4, 17, 9, 0),
+            Race::Ten => (2027, 4, 17, 18, 0),
+            Race::Full => (2027, 4, 18, 8, 0),
+        }
+    }
+
+    /// Start as Unix seconds.
+    pub fn start(self) -> i64 {
+        let (y, m, d, h, min) = self.start_local();
+        date::local_to_unix(y, m, d, h, min)
+    }
+
+    /// Registering (and changing or cancelling) closes 48 hours before the start.
+    pub fn is_open(self, now: i64) -> bool {
+        now < self.start() - 48 * 3600
+    }
+
+    /// The day of the race, for the rule "one registration per day".
+    pub fn day(self) -> (i32, u32, u32) {
+        let (y, m, d, _, _) = self.start_local();
+        (y, m, d)
+    }
+
+    /// Start numbers: half marathon from 101, 10 km from 201, marathon from 301.
+    pub fn first_number(self) -> u16 {
+        (self.idx() as u16 + 1) * 100 + 1
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Shirt {
+    S,
+    M,
+    L,
+    XL,
+}
+
+impl Shirt {
+    pub fn parse(s: &str) -> Option<Shirt> {
+        match s {
+            "S" => Some(Shirt::S),
+            "M" => Some(Shirt::M),
+            "L" => Some(Shirt::L),
+            "XL" => Some(Shirt::XL),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Shirt::S => "S",
+            Shirt::M => "M",
+            Shirt::L => "L",
+            Shirt::XL => "XL",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Registration {
+    /// Start number.
+    pub num: u16,
+    pub race: Race,
+    pub shirt: Shirt,
+    pub jmbg: String,
+    pub first: String,
+    pub last: String,
+    pub email: String,
+    /// When the registration was made, in Unix seconds.
+    pub created: i64,
+    /// SHA-256 of the cancellation token. Only the runner holds the token itself.
+    pub token_hash: String,
+    /// Payment reference for the cash desk (it goes into the QR code).
+    pub pay_ref: String,
+}
+
+impl Registration {
+    pub fn full_name(&self) -> String {
+        format!("{} {}", self.first, self.last)
+    }
+
+    /// The entry fee is paid by runners aged 18 to 70, counted on the day of the race.
+    pub fn pays_fee(&self) -> bool {
+        match jmbg::birth_date(&self.jmbg) {
+            Some(birth) => (18..=70).contains(&jmbg::age_on(birth, self.race.day())),
+            None => true,
+        }
+    }
+
+    /// `open` while it can still be changed, `locked` in the last 48 hours, `finished` after the start.
+    pub fn status(&self, now: i64) -> &'static str {
+        if self.race.is_open(now) {
+            "open"
+        } else if now < self.race.start() {
+            "locked"
+        } else {
+            "finished"
+        }
+    }
+
+    /// One journal line: fields separated by tabs.
+    pub fn to_journal(&self) -> String {
+        format!(
+            "R\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            self.num,
+            self.race.idx(),
+            self.shirt.as_str(),
+            self.jmbg,
+            self.first,
+            self.last,
+            self.email,
+            self.created,
+            self.token_hash,
+            self.pay_ref
+        )
+    }
+
+    /// The reverse of `to_journal` (without the leading "R").
+    pub fn from_journal(f: &[&str]) -> Option<Registration> {
+        if f.len() != 10 {
+            return None;
+        }
+        Some(Registration {
+            num: f[0].parse().ok()?,
+            race: Race::from_idx(f[1].parse().ok()?)?,
+            shirt: Shirt::parse(f[2])?,
+            jmbg: f[3].to_string(),
+            first: f[4].to_string(),
+            last: f[5].to_string(),
+            email: f[6].to_string(),
+            created: f[7].parse().ok()?,
+            token_hash: f[8].to_string(),
+            pay_ref: f[9].to_string(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(jmbg: &str, race: Race) -> Registration {
+        Registration {
+            num: 101,
+            race,
+            shirt: Shirt::M,
+            jmbg: jmbg.to_string(),
+            first: "Ana".to_string(),
+            last: "Petrović".to_string(),
+            email: "ana@example.rs".to_string(),
+            created: 1_800_000_000,
+            token_hash: "h".repeat(64),
+            pay_ref: "ABCD1234".to_string(),
+        }
+    }
+
+    #[test]
+    fn journal_round_trip() {
+        let reg = sample("0101990715557", Race::Full);
+        let line = reg.to_journal();
+        let fields: Vec<&str> = line.split('\t').collect();
+        let back = Registration::from_journal(&fields[1..]).unwrap();
+        assert_eq!(back.to_journal(), line);
+    }
+
+    #[test]
+    fn fee_depends_on_age_on_race_day() {
+        assert!(sample("0101990715557", Race::Half).pays_fee()); // born 1990
+        assert!(!sample("1503950712045", Race::Half).pays_fee()); // born 1950: 77 on race day
+    }
+
+    #[test]
+    fn status_follows_the_48_hour_rule() {
+        let reg = sample("0101990715557", Race::Half);
+        let start = Race::Half.start();
+        assert_eq!(reg.status(start - 49 * 3600), "open");
+        assert_eq!(reg.status(start - 47 * 3600), "locked");
+        assert_eq!(reg.status(start + 1), "finished");
+    }
+}

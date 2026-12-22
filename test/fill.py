@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+"""Fills and empties registrations through the real API of a running server.
+
+  python3 test/fill.py half      fill every race to one half
+  python3 test/fill.py all       fill every place
+  python3 test/fill.py empty     cancel everything this script registered
+  python3 test/fill.py status    only show how full the races are
+
+Another server:               python3 test/fill.py all --url http://127.0.0.1:8080
+People from the big database: python3 test/fill.py all --citizens data/sample.csv
+"""
+import csv
+import json
+import random
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+CITIZENS = ROOT / "data" / "citizens.csv"
+TOKENS = Path(__file__).resolve().parent / "tokens.json"
+SATURDAY = {"21", "10"}  # these two races share a day: one person may enter only one of them
+
+
+def call(url, data=None):
+    """Returns (status, json). POST when there is data, GET otherwise."""
+    body = urllib.parse.urlencode(data).encode() if data else None
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, data=body), timeout=10) as r:
+            return r.status, json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read() or b"{}")
+
+
+def state(base):
+    return call(base + "/api/state")[1]
+
+
+def show(base):
+    s = state(base)
+    for r in s["races"]:
+        bar = "#" * r["taken"] + "." * (r["capacity"] - r["taken"])
+        print(f'  {r["km"]:>2} km  {r["taken"]:>2}/{r["capacity"]:<2}  {bar}')
+    print(f'  on the start list: {len(s["list"])}')
+
+
+def load_tokens():
+    return json.loads(TOKENS.read_text()) if TOKENS.exists() else {}
+
+
+def fill(base, share, citizens_file):
+    with open(citizens_file, encoding="utf-8") as f:
+        citizens = list(csv.DictReader(f))
+    random.Random(2027).shuffle(citizens)
+    tokens = load_tokens()
+    tried = {"sat": set(), "sun": set()}  # who has already been tried for which day
+    registered = 0
+
+    for r in state(base)["races"]:
+        km, day = r["km"], "sat" if r["km"] in SATURDAY else "sun"
+        need = int(r["capacity"] * share) - r["taken"]
+        for c in citizens:
+            if need <= 0:
+                break
+            if c["jmbg"] in tried[day]:
+                continue
+            tried[day].add(c["jmbg"])
+            status, d = call(base + "/api/register", {
+                "name": f'{c["first_name"]} {c["last_name"]}',
+                "jmbg": c["jmbg"],
+                "email": f'runner{c["jmbg"][-5:]}@example.rs',
+                "race": km,
+                "shirt": random.choice(["S", "M", "L", "XL"]),
+            })
+            if status == 201:
+                tokens[str(d["registration"]["num"])] = d["code"]
+                need -= 1
+                registered += 1
+            elif status != 409:  # 409 = already registered that day, or full: try the next person
+                print(f'  {c["first_name"]} {c["last_name"]}: {status} {d.get("error", "")}')
+        if need > 0:
+            print(f"  {km} km: {need} more needed (not enough citizens in {citizens_file.name})")
+
+    TOKENS.write_text(json.dumps(tokens, indent=1))
+    print(f"Newly registered: {registered}")
+
+
+def empty(base):
+    tokens = load_tokens()
+    left = {}
+    for num, code in tokens.items():
+        status, d = call(base + "/api/mine/cancel", {"num": num, "code": code})
+        # 403 = the registration no longer exists (already cancelled, or the journal was deleted)
+        if status not in (200, 403):
+            left[num] = code
+            print(f'  {num}: {status} {d.get("error", "")}')
+    if left:
+        TOKENS.write_text(json.dumps(left, indent=1))
+    elif TOKENS.exists():
+        TOKENS.unlink()
+    print(f"Cancelled: {len(tokens) - len(left)}")
+
+
+def option(args, name, default):
+    if name in args:
+        i = args.index(name)
+        value = args[i + 1]
+        del args[i:i + 2]
+        return value
+    return default
+
+
+def main():
+    args = sys.argv[1:]
+    base = option(args, "--url", "http://127.0.0.1:7878").rstrip("/")
+    citizens_file = Path(option(args, "--citizens", CITIZENS))
+    mode = args[0] if args else ""
+    if mode not in ("half", "all", "empty", "status"):
+        sys.exit(__doc__)
+    try:
+        if mode == "half":
+            fill(base, 0.5, citizens_file)
+        elif mode == "all":
+            fill(base, 1.0, citizens_file)
+        elif mode == "empty":
+            empty(base)
+        show(base)
+    except urllib.error.URLError as e:
+        sys.exit(f"The server at {base} is not answering ({e.reason}). Start it with: ./scripts/dev.sh run")
+
+
+if __name__ == "__main__":
+    main()

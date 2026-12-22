@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+"""End-to-end test: starts the real server on a free port with a temporary data folder
+and checks the whole API over HTTP.
+
+  ./scripts/dev.sh e2e                      (builds first, then runs this)
+  python3 test/e2e.py path/to/server-binary
+
+Every check prints one line. The exit code is 0 only if all of them pass.
+It needs nothing but the Python standard library.
+"""
+import http.client
+import json
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+ANA = {"name": "Ana Petrović", "jmbg": "0101990715557", "email": "ana@example.rs"}   # born 1990: pays the fee
+PETAR = {"name": "Petar Simić", "jmbg": "1503950712045", "email": "petar@example.rs"}  # born 1950: no fee
+
+failures = []
+
+
+def check(name, ok, detail=""):
+    print(f'  {"ok  " if ok else "FAIL"} {name}{"" if ok else "  -> " + str(detail)}')
+    if not ok:
+        failures.append(name)
+
+
+class Server:
+    def __init__(self, binary, data):
+        self.binary, self.data = binary, data
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            self.port = s.getsockname()[1]
+        self.proc = None
+
+    def start(self):
+        env = {"ADDR": f"127.0.0.1:{self.port}", "DATA": str(self.data), "PATH": "/usr/bin:/bin"}
+        self.proc = subprocess.Popen([str(self.binary)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for _ in range(100):
+            try:
+                socket.create_connection(("127.0.0.1", self.port), timeout=0.2).close()
+                return
+            except OSError:
+                time.sleep(0.05)
+        raise RuntimeError("the server did not start")
+
+    def stop(self):
+        self.proc.terminate()
+        self.proc.wait(timeout=5)
+
+    def request(self, method, path, form=None, headers=None):
+        """Returns (status, headers dict with lower-case names, body bytes)."""
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        body = urllib.parse.urlencode(form) if form is not None else None
+        conn.request(method, path, body=body, headers=headers or {})
+        r = conn.getresponse()
+        data = r.read()
+        conn.close()
+        return r.status, {k.lower(): v for k, v in r.getheaders()}, data
+
+    def json(self, method, path, form=None, headers=None):
+        status, hdrs, data = self.request(method, path, form, headers)
+        return status, hdrs, (json.loads(data) if data else None)
+
+
+def cookie_of(headers):
+    """`p101=<token>; HttpOnly; ...` -> `p101=<token>`"""
+    return headers.get("set-cookie", "").split(";")[0]
+
+
+def raw(port, payload, read=True):
+    """Sends raw bytes and returns the first line of the answer."""
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+        s.sendall(payload)
+        if not read:
+            return b""
+        return s.recv(4096).split(b"\r\n")[0]
+
+
+def main():
+    binary = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / ".bin" / "server").resolve()
+    if not binary.exists():
+        sys.exit(f"{binary} does not exist. Run ./scripts/dev.sh e2e, which builds it first.")
+    data = Path(tempfile.mkdtemp(prefix="marathon-e2e-"))
+    shutil.copy(ROOT / "data" / "citizens.csv", data / "citizens.csv")
+    srv = Server(binary, data)
+    srv.start()
+    try:
+        run(srv)
+    finally:
+        srv.stop()
+        shutil.rmtree(data, ignore_errors=True)
+    print(f"\n{'ALL PASSED' if not failures else 'FAILED: ' + ', '.join(failures)}")
+    sys.exit(1 if failures else 0)
+
+
+def run(srv):
+    print("static files")
+    status, h, body = srv.request("GET", "/")
+    check("GET / is the HTML page", status == 200 and b"<!doctype html>" in body[:200].lower(), status)
+    check("the page has an ETag", "etag" in h, h)
+    status, _, _ = srv.request("GET", "/", headers={"If-None-Match": h.get("etag", "")})
+    check("GET / with its ETag answers 304", status == 304, status)
+    status, h, body = srv.request("GET", "/qr.js")
+    check("GET /qr.js is cacheable for a long time", status == 200 and "immutable" in h.get("cache-control", ""), h)
+    check("unknown path answers 404", srv.request("GET", "/nope")[0] == 404)
+    check("wrong method answers 405", srv.request("POST", "/api/state", {})[0] == 405)
+
+    print("state")
+    status, h, s = srv.json("GET", "/api/state")
+    check("three races with their capacities", [(r["km"], r["capacity"]) for r in s["races"]] == [("21", 30), ("10", 40), ("42", 20)], s["races"])
+    check("races start empty", all(r["taken"] == 0 for r in s["races"]) and s["list"] == [])
+    check("local start time is given", s["races"][0]["local"] == "2027-04-17T09:00", s["races"][0])
+    etag = h["etag"]
+    status, h304, body = srv.request("GET", "/api/state", headers={"If-None-Match": etag})
+    check("unchanged state answers 304 with no body", status == 304 and body == b"", (status, body))
+
+    print("registration rules")
+    status, _, d = srv.json("POST", "/api/register", {**ANA, "race": "21", "shirt": "M", "jmbg": "0101990715558"})
+    check("wrong control digit is rejected", (status, d["error"]) == (400, "bad_jmbg"), (status, d))
+    status, _, d = srv.json("POST", "/api/register", {**ANA, "race": "21", "shirt": "M", "email": "ana@example"})
+    check("bad e-mail is rejected", (status, d["error"]) == (400, "bad_email"), (status, d))
+    status, _, d = srv.json("POST", "/api/register", {**ANA, "race": "21", "shirt": "M", "name": "Ana Petrovic"})
+    check("name must match the citizens database", (status, d["error"]) == (403, "name_mismatch"), (status, d))
+    status, _, d = srv.json("POST", "/api/register", {**ANA, "race": "21", "shirt": "M", "jmbg": "0101990715549"})
+    check("valid JMBG that is not in the database", (status, d.get("error")) in [(403, "unknown_citizen"), (400, "bad_jmbg")], (status, d))
+    status, _, d = srv.json("POST", "/api/register", {**ANA, "race": "5", "shirt": "M"})
+    check("unknown race is rejected", (status, d["error"]) == (400, "bad_race"), (status, d))
+    status, _, d = srv.json("POST", "/api/register", {**ANA, "race": "21", "shirt": "XXL"})
+    check("unknown shirt size is rejected", (status, d["error"]) == (400, "bad_shirt"), (status, d))
+
+    status, h, d = srv.json("POST", "/api/register", {**ANA, "name": "  ana   PETROVIĆ ", "race": "21", "shirt": "M"})
+    reg = d.get("registration", {})
+    check("registration succeeds (name case and spacing do not matter)", status == 201 and reg.get("num") == 101, (status, d))
+    check("runner born 1990 pays the fee", reg.get("fee") is True, reg)
+    check("status is open", reg.get("status") == "open", reg)
+    check("receipt lists the required fields", all(x in d.get("receipt", "") for x in ["Startni broj", "101", "Petrović", ANA["jmbg"], ANA["email"], "17.04.2027. 09:00", "Startnina"]), d.get("receipt"))
+    ana_cookie, ana_code = cookie_of(h), d.get("code", "")
+    check("cookie is HttpOnly and limited to /api/mine", "httponly" in h.get("set-cookie", "").lower() and "Path=/api/mine" in h.get("set-cookie", ""), h.get("set-cookie"))
+
+    status, _, d = srv.json("POST", "/api/register", {**ANA, "race": "10", "shirt": "M"})
+    check("second registration on the same day is rejected", (status, d["error"]) == (409, "day_taken"), (status, d))
+    status, h, d = srv.json("POST", "/api/register", {**ANA, "race": "42", "shirt": "L"})
+    check("registration on the other day succeeds", status == 201 and d["registration"]["num"] == 301, (status, d))
+    ana_cookie2 = cookie_of(h)
+    status, _, d = srv.json("POST", "/api/register", {**PETAR, "race": "21", "shirt": "S"})
+    check("runner aged 77 on race day pays no fee", status == 201 and d["registration"]["fee"] is False, (status, d))
+    petar_code = d.get("code", "")
+
+    print("state after registrations")
+    status, h2, s = srv.json("GET", "/api/state", headers={"If-None-Match": etag})
+    check("changed state answers 200 with a new ETag", status == 200 and h2["etag"] != etag, (status, h2.get("etag")))
+    check("the list shows number, name and race only", [101, "Ana Petrović", 0] in s["list"] and len(s["list"]) == 3, s["list"])
+    check("no JMBG or e-mail leaks into the public state", ANA["jmbg"] not in json.dumps(s) and "example.rs" not in json.dumps(s))
+
+    print("own registrations")
+    both = f"{ana_cookie}; {ana_cookie2}"
+    status, _, mine = srv.json("GET", "/api/mine", headers={"Cookie": both})
+    check("cookies give access to own registrations", status == 200 and sorted(m["num"] for m in mine) == [101, 301], mine)
+    check("without a cookie the list is empty", srv.json("GET", "/api/mine")[2] == [])
+    check("a forged cookie gives nothing", srv.json("GET", "/api/mine", headers={"Cookie": "p101=" + "0" * 32})[2] == [])
+    status, h, body = srv.request("GET", "/api/mine/receipt/101", headers={"Cookie": both})
+    check("receipt downloads as a text file", status == 200 and "attachment" in h.get("content-disposition", "") and b"Kod za otkazivanje" in body, (status, h))
+    check("receipt is refused without the cookie", srv.request("GET", "/api/mine/receipt/101")[0] == 403)
+    status, _, found = srv.json("POST", "/api/lookup", {"jmbg": ANA["jmbg"], "email": ANA["email"]})
+    check("lookup by JMBG and e-mail finds both", status == 200 and len(found) == 2, found)
+    check("lookup with the wrong e-mail finds nothing", srv.json("POST", "/api/lookup", {"jmbg": ANA["jmbg"], "email": "x@example.rs"})[2] == [])
+
+    print("cancelling")
+    status, _, d = srv.json("POST", "/api/mine/cancel", {"num": 101})
+    check("cancel without cookie or code is refused", (status, d["error"]) == (403, "missing_code"), (status, d))
+    status, _, d = srv.json("POST", "/api/mine/cancel", {"num": 101, "code": petar_code})
+    check("cancel with somebody else's code is refused", (status, d["error"]) == (403, "bad_code"), (status, d))
+    status, h, d = srv.json("POST", "/api/mine/cancel", {"num": 101}, headers={"Cookie": both})
+    check("cancel with the cookie succeeds", status == 200 and "Max-Age=0" in h.get("set-cookie", ""), (status, h.get("set-cookie")))
+    status, _, d = srv.json("POST", "/api/mine/cancel", {"num": 102, "code": petar_code})
+    check("cancel with the code from the receipt succeeds", status == 200, (status, d))
+    s = srv.json("GET", "/api/state")[2]
+    check("cancelled places are free again", s["races"][0]["taken"] == 0 and [r[0] for r in s["list"]] == [301], s)
+
+    print("persistence")
+    srv.stop()
+    srv.start()
+    s = srv.json("GET", "/api/state")[2]
+    check("state survives a restart", [r[0] for r in s["list"]] == [301] and s["races"][2]["taken"] == 1, s)
+    status, _, d = srv.json("POST", "/api/register", {**PETAR, "race": "21", "shirt": "S"})
+    check("start numbers are not reused after a restart", status == 201 and d["registration"]["num"] == 103, (status, d))
+
+    print("race for the last places (30 people at once, 19 places left)")
+    people = []
+    with open(ROOT / "data" / "citizens.csv", encoding="utf-8") as f:
+        for line in list(f)[1:]:
+            j, first, last = line.strip().split(",")
+            if j != ANA["jmbg"]:
+                people.append({"name": f"{first} {last}", "jmbg": j, "email": "x@example.rs"})
+    results = []
+
+    def go(p):
+        results.append(srv.json("POST", "/api/register", {**p, "race": "42", "shirt": "M"})[0])
+
+    threads = [threading.Thread(target=go, args=(p,)) for p in people[:30]]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    check("exactly 19 succeed and 11 are told it is full", (results.count(201), results.count(409)) == (19, 11), (results.count(201), results.count(409)))
+    s = srv.json("GET", "/api/state")[2]
+    nums = [r[0] for r in s["list"] if r[2] == 2]
+    check("the marathon is exactly full with unique numbers", s["races"][2]["taken"] == 20 and len(set(nums)) == 20, s["races"][2])
+    status, _, d = srv.json("POST", "/api/register", {**people[40], "race": "42", "shirt": "M"})
+    check("one more is rejected as full", (status, d["error"]) == (409, "full"), (status, d))
+
+    print("protocol limits")
+    check("garbage request line answers 400", raw(srv.port, b"GARBAGE\r\n\r\n").startswith(b"HTTP/1.1 400"))
+    check("oversized header answers 431", raw(srv.port, b"GET / HTTP/1.1\r\nX: " + b"a" * 9000 + b"\r\n\r\n").startswith(b"HTTP/1.1 431"))
+    check("oversized body answers 413", raw(srv.port, b"POST /api/register HTTP/1.1\r\nContent-Length: 999999\r\n\r\n").startswith(b"HTTP/1.1 413"))
+    check("header names are case-insensitive", raw(srv.port, b"POST /api/lookup HTTP/1.1\r\ncontent-length: 3\r\n\r\na=b").startswith(b"HTTP/1.1 200"))
+    silent = [socket.create_connection(("127.0.0.1", srv.port)) for _ in range(4)]
+    t = time.time()
+    ok = srv.request("GET", "/api/state")[0] == 200
+    check("a few silent connections do not block other clients", ok and time.time() - t < 1.0, time.time() - t)
+    [c.close() for c in silent]
+
+
+if __name__ == "__main__":
+    main()

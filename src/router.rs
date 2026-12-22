@@ -1,0 +1,142 @@
+//! Routing: (method, path) -> response. This is where HTTP meets the marathon rules.
+//!
+//! The API speaks in codes (`"error":"full"`, `"status":"open"`); the front end turns
+//! them into Serbian text for the visitor.
+
+use crate::http::{self, Body, Request, Response};
+use crate::model::{Race, Registration, Shirt};
+use crate::store::{json_escape, App, NewRegistration, Rejection};
+use crate::{assets, date, receipt};
+
+pub fn route(req: &Request, app: &App) -> Response {
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/") => assets::page(req),
+        ("GET", "/qr.js") => assets::qr_js(),
+        ("GET", "/api/state") => {
+            let (json, etag) = app.snapshot();
+            http::revalidated(req, &etag, "application/json; charset=utf-8", Body::Shared(json))
+        }
+        ("POST", "/api/register") => register(req, app),
+        ("POST", "/api/lookup") => lookup(req, app),
+        ("GET", "/api/mine") => mine(req, app),
+        ("POST", "/api/mine/cancel") => cancel(req, app),
+        ("GET", path) if path.starts_with("/api/mine/receipt/") => receipt_file(req, app, path),
+        (_, "/" | "/api/state" | "/api/register" | "/api/lookup" | "/api/mine" | "/api/mine/cancel") => {
+            Response::text(405, "method not allowed\n")
+        }
+        _ => Response::text(404, "not found\n"),
+    }
+}
+
+fn fail(rejection: Rejection) -> Response {
+    Response::json(rejection.0, format!(r#"{{"error":"{}"}}"#, rejection.1))
+}
+
+fn registration_json(r: &Registration, now: i64) -> String {
+    format!(
+        r#"{{"num":{},"name":"{}","race":"{}","shirt":"{}","fee":{},"ref":"{}","status":"{}"}}"#,
+        r.num,
+        json_escape(&r.full_name()),
+        r.race.km(),
+        r.shirt.as_str(),
+        r.pays_fee(),
+        r.pay_ref,
+        r.status(now)
+    )
+}
+
+fn list_json(regs: &[Registration]) -> String {
+    let now = date::now();
+    let items: Vec<String> = regs.iter().map(|r| registration_json(r, now)).collect();
+    format!("[{}]", items.join(","))
+}
+
+/// Cancellation tokens from cookies named `p<start number>`, e.g. `p104=<token>`.
+fn tokens(req: &Request) -> Vec<(u16, &str)> {
+    req.cookies()
+        .into_iter()
+        .filter_map(|(k, v)| Some((k.strip_prefix('p')?.parse().ok()?, v)))
+        .collect()
+}
+
+/// The cookie is sent only to /api/mine, and JavaScript cannot read it.
+fn cookie(req: &Request, num: u16, token: &str, max_age: i64) -> String {
+    let secure = if req.header("X-Forwarded-Proto") == Some("https") { "; Secure" } else { "" };
+    format!("p{}={}; HttpOnly; SameSite=Strict; Path=/api/mine; Max-Age={}{}", num, token, max_age, secure)
+}
+
+/// `POST /api/register` with form fields name, jmbg, email, race, shirt.
+fn register(req: &Request, app: &App) -> Response {
+    let Some(race) = Race::from_km(&req.form_value("race")) else {
+        return fail(Rejection(400, "bad_race"));
+    };
+    let Some(shirt) = Shirt::parse(&req.form_value("shirt")) else {
+        return fail(Rejection(400, "bad_shirt"));
+    };
+    let (name, jmbg, email) = (req.form_value("name"), req.form_value("jmbg"), req.form_value("email"));
+
+    match app.register(NewRegistration { name: &name, jmbg: &jmbg, email: &email, race, shirt }) {
+        Err(rejection) => fail(rejection),
+        Ok((reg, token)) => {
+            let now = date::now();
+            let json = format!(
+                r#"{{"registration":{},"code":"{}","receipt":"{}"}}"#,
+                registration_json(&reg, now),
+                token,
+                json_escape(&receipt::text(&reg, Some(&token)))
+            );
+            // The cookie lives until the day after the race.
+            let max_age = (reg.race.start() + 86400 - now).max(0);
+            Response::json(201, json).with_header("Set-Cookie", cookie(req, reg.num, &token, max_age))
+        }
+    }
+}
+
+/// `GET /api/mine`: the registrations this device holds a valid cookie for.
+fn mine(req: &Request, app: &App) -> Response {
+    Response::json(200, list_json(&app.mine(&tokens(req)))).with_header("Cache-Control", "no-store".to_string())
+}
+
+/// `POST /api/lookup` with form fields jmbg, email: all registrations of one person.
+fn lookup(req: &Request, app: &App) -> Response {
+    let regs = app.by_person(req.form_value("jmbg").trim(), req.form_value("email").trim());
+    Response::json(200, list_json(&regs)).with_header("Cache-Control", "no-store".to_string())
+}
+
+/// `POST /api/mine/cancel` with form field num, and optionally code.
+fn cancel(req: &Request, app: &App) -> Response {
+    let Ok(num) = req.form_value("num").parse::<u16>() else {
+        return fail(Rejection(400, "missing_num"));
+    };
+    // The token comes from the cookie (same device) or is typed in from the receipt (another device).
+    let typed = req.form_value("code");
+    let from_cookie = tokens(req).into_iter().find(|(n, _)| *n == num).map(|(_, t)| t);
+    let Some(token) = from_cookie.or(if typed.is_empty() { None } else { Some(typed.as_str()) }) else {
+        return fail(Rejection(403, "missing_code"));
+    };
+
+    match app.cancel(num, token.trim()) {
+        Err(rejection) => fail(rejection),
+        Ok(()) => Response::json(200, r#"{"ok":true}"#.to_string())
+            .with_header("Set-Cookie", cookie(req, num, "", 0)),
+    }
+}
+
+/// `GET /api/mine/receipt/<num>`: the text receipt as a file download.
+fn receipt_file(req: &Request, app: &App, path: &str) -> Response {
+    let num: Option<u16> = path.rsplit('/').next().and_then(|n| n.parse().ok());
+    let owned = tokens(req);
+    let Some((num, token)) = owned.iter().find(|(n, _)| Some(*n) == num) else {
+        return Response::text(403, "no access to this receipt\n");
+    };
+    match app.mine(&[(*num, token)]).first() {
+        None => Response::text(404, "no such registration\n"),
+        Some(reg) => Response::new(
+            200,
+            "text/plain; charset=utf-8",
+            Body::Owned(receipt::text(reg, Some(token)).into_bytes()),
+        )
+        .with_header("Content-Disposition", format!("attachment; filename=\"potvrda-{}.txt\"", reg.num))
+        .with_header("Cache-Control", "no-store".to_string()),
+    }
+}

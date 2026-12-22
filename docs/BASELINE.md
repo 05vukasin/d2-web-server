@@ -1,0 +1,67 @@
+# Baseline
+
+The measured starting point, taken on the commit that introduced this file. Every optimisation is
+judged against these numbers. "Measured" means it was observed on the development laptop
+(16 logical cores, 14 GB RAM, Linux 6.18, loopback). "Estimate" means it was reasoned, not counted.
+
+## Size on disk
+
+| What | Value | How |
+|---|---|---|
+| Server executable (release, with the front end inside) | 819,392 B | measured |
+| Rust source | 1,605 lines in 12 files | measured |
+| Citizens database, 8,112,577 people | 40.6 MB, exactly 5 bytes per person | measured |
+| Journal with 90 registrations | 13,379 B (about 149 B per registration) | measured |
+
+## Memory
+
+| What | Value | How |
+|---|---|---|
+| Resident memory right after start | 3.0 MB, of which 0.4 MB anonymous (the program's own data) | measured |
+| Resident memory after 90 registrations and about 1.1 million requests | 4.1 MB | measured |
+| Threads | 17 (main + 16 workers) | measured |
+
+The rest of the resident memory is file-backed: the executable and the C library.
+
+## Bytes on the wire
+
+| Response | Body | Headers | Notes |
+|---|---|---|---|
+| `GET /` | 35,125 B | 152 B | not compressed today; gzip -9 gives 13,751 B, brotli 11 gives 12,389 B (measured) |
+| `GET /qr.js` | 20,387 B | | fetched only when a QR code is first opened; gzip 7,365 B, brotli 6,434 B |
+| `GET /api/state`, all 90 places taken | 2,646 B | 158 B | gzip -9 of the body gives 910 B |
+| `GET /api/state` unchanged (`304`) | 0 B | 74 B | the whole message is 74 bytes |
+
+A first visit is two requests (`/`, `/api/state`), plus one `/api/mine` the first time a device
+ever opens the site. After that the page asks `/api/state` every 15 seconds while the tab is visible.
+A browser's request is typically 400 to 600 bytes of headers (estimate), so the request is larger
+than the `304` it gets back.
+
+## Throughput and latency (loopback, load generator on the same machine)
+
+64 client threads, each opening a new connection per request, 5 seconds:
+
+| Request | Requests per second | p50 | p99 |
+|---|---|---|---|
+| `GET /api/state` unchanged (`304`) | about 117,000 | 0.50 ms | 1.35 ms |
+| `GET /api/state` full (`200`, 2.8 KB) | about 113,000 | 0.52 ms | 1.42 ms |
+
+An earlier run of the same test on the same day gave about 70,000 requests per second. Numbers on
+this laptop move by tens of percent with whatever else is running, and the load generator competes
+with the server for the same cores. Treat them as an order of magnitude until the measurement
+topic delivers a repeatable method.
+
+## Known limits of the current design
+
+| Limit | Value | How |
+|---|---|---|
+| Connections handled at the same moment | 16 (one per worker) | by design |
+| 16 connections that send nothing, then one real client | the client waits 2.6 s (until the 3 s read timeout frees a worker) | measured |
+| Allocations per request | about 30 to 40 (buffer, strings for the method, path and every header, response headers, output buffer) | estimate |
+| System calls per request | about 7 (accept, two socket options, read, write, close, plus waking a worker) | estimate |
+| One lookup in the 8-million-citizen file | 1.3 microseconds: one 2 KB read and a binary search | measured |
+
+## Correctness
+
+`./scripts/dev.sh check`: 13 unit tests and 49 end-to-end checks pass, including 30 simultaneous
+registrations for 19 remaining places (exactly 19 succeed) and a restart in the middle.

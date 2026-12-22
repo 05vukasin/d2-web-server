@@ -1,0 +1,87 @@
+# d2-web-server
+
+A registration site for a three-race running event ("Maraton 2027"), written from scratch in Rust
+as a university networking project. One small executable is the HTTP server, the API, the front end
+and the storage. It has **no external Rust dependencies**: HTTP parsing, the thread pool, SHA-256,
+dates and the on-disk formats are all in `src/`.
+
+The goal beyond the assignment is to serve as many visitors as possible with as little memory,
+CPU and bandwidth as possible, and to prove each claim with a measurement. See
+[docs/BASELINE.md](docs/BASELINE.md) for where it stands and [docs/PLANNING.md](docs/PLANNING.md)
+for where it is going.
+
+All data in this repository is synthetic. This is a school project, not an official registration.
+
+## Run it
+
+```
+./scripts/dev.sh run          # builds, then serves http://127.0.0.1:7878
+./scripts/dev.sh check        # build + unit tests + end-to-end API test
+```
+
+`ADDR` and `DATA` change the listening address and the data folder:
+`ADDR=127.0.0.1:8080 DATA=/tmp/try ./scripts/dev.sh run`.
+
+To try the form, use a person from `data/citizens.csv`, for example `Ana Petrović`,
+JMBG `0101990715557`, any valid e-mail address.
+
+```
+python3 test/fill.py half     # fill every race to one half through the real API
+python3 test/fill.py all      # fill every place
+python3 test/fill.py empty    # cancel what the script registered
+```
+
+## What it does
+
+- Three races with limited places; the page shows free places and the start list live.
+- Registration with name, JMBG (13-digit Serbian personal number), e-mail, race and shirt size.
+  The name must match the JMBG in the citizens database; JMBG and e-mail are validated.
+- Rules: one registration per day per person, registering closes 48 hours before the start,
+  the entry fee applies to runners aged 18 to 70 on race day.
+- After registering, the runner gets a text receipt and a QR code for the cash desk.
+- A registration can be cancelled from the same device (HttpOnly cookie) or with the code
+  printed on the receipt, until 48 hours before the start.
+- Everything survives a restart: each change is appended to a journal and fsynced before
+  the client gets its answer.
+
+## Layout
+
+| Path | What it is |
+|---|---|
+| `src/main.rs` | start-up: load data, listen, hand connections to the pool |
+| `src/pool.rs` | fixed thread pool |
+| `src/http.rs` | HTTP/1.1 over TCP: request parsing with limits, responses |
+| `src/router.rs` | routes and the JSON API |
+| `src/assets.rs` | the front end, compiled into the binary |
+| `src/store.rs` | in-memory state, journal, the rules that need a lock |
+| `src/citizens.rs` | citizens database: small CSV plus a 5-bytes-per-person binary file |
+| `src/model.rs` | races, shirts, a registration |
+| `src/receipt.rs` | the text receipt (Serbian) |
+| `src/jmbg.rs`, `src/date.rs`, `src/crypto.rs` | control digit, calendar and Belgrade time, SHA-256 and random tokens |
+| `static/index.html` | the whole front end: one document, no framework, no web fonts |
+| `test/e2e.py` | end-to-end test of the API against the real binary |
+| `test/fill.py`, `test/gen_citizens.py` | fill the races; generate the 8-million-citizen test database |
+| `scripts/dev.sh` | the only way to build and test (one build at a time, shared target directory) |
+
+## API
+
+| Request | Answer |
+|---|---|
+| `GET /` | the page |
+| `GET /api/state` | races and the public start list; `ETag` and `304` when nothing changed |
+| `POST /api/register` (`name, jmbg, email, race, shirt`) | `201` with the registration, the cancellation code and the receipt; sets the cookie |
+| `GET /api/mine` | registrations this device holds a cookie for |
+| `POST /api/mine/cancel` (`num`, optional `code`) | cancels a registration |
+| `GET /api/mine/receipt/<num>` | the receipt as a text file |
+| `POST /api/lookup` (`jmbg, email`) | all registrations of one person, with status |
+
+Errors are JSON with a short code, for example `{"error":"day_taken"}`; the front end turns codes
+into Serbian text. The user interface is in Serbian; code, comments and documentation are in English.
+
+## Data
+
+`data/citizens.csv` is a small hand-made list and is checked first. `data/citizens.bin` holds about
+8.1 million made-up citizens in 40.6 MB; it is not in git, rebuild it with
+`python3 test/gen_citizens.py` (needs numpy). `data/registrations.log` is the journal.
+
+Third-party code: see [THIRD_PARTY.md](THIRD_PARTY.md).

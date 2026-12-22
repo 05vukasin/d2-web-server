@@ -1,0 +1,561 @@
+<!doctype html>
+<html lang="sr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Maraton 2027</title>
+<link rel="icon" href="data:,">
+<meta name="description" content="Prijava na trke: polumaraton, 10 km i maraton. Školski projekat.">
+<style>
+:root{
+  color-scheme:light dark;
+  --pink:#ff2e88;--cyan:#00a8ff;--yel:#ffd400;--grn:#00c16e;
+  --sky:light-dark(#00a8ff,#0b1030);
+  --ink:light-dark(#121826,#eef1f8);
+  --card:light-dark(#ffffff,#0f1426);
+  --soft:light-dark(#6a7387,#8f98b2);
+  --line:light-dark(#e6e9f0,#212943);
+  --shade:light-dark(#121826,#05070f);
+  --mono:ui-monospace,"JetBrains Mono","SFMono-Regular",Menlo,Consolas,monospace;
+  --p:4px;--cell:3px;
+}
+@media (min-width:700px){:root{--cell:4px}}
+:root[data-theme=light]{color-scheme:light}
+:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--sky);color:var(--ink);font:14px/1.5 var(--mono);overflow-x:clip}
+#bg{position:fixed;inset:0;width:100%;height:100lvh;image-rendering:pixelated;object-fit:cover;z-index:0}
+.gut{padding-left:max(5vw,16px,env(safe-area-inset-left,0px));padding-right:max(5vw,16px,env(safe-area-inset-right,0px))}
+svg{display:block;overflow:visible}
+
+/* ---------- first screen ---------- */
+.top{position:relative;z-index:1;min-height:calc(100svh - 300px);display:flex;flex-direction:column;align-items:center;justify-content:flex-start;
+  gap:clamp(10px,2vh,18px);padding-top:calc(env(safe-area-inset-top,0px) + clamp(14px,4vh,40px));padding-bottom:12px;color:#fff;text-align:center}
+#logo{width:min(84vw,560px);height:auto}
+#logo g{animation:hop 2.4s steps(2) infinite}
+#logo .f{fill:var(--pink)}
+.tokens{display:flex;gap:clamp(6px,3vw,30px)}
+.tok{all:unset;cursor:pointer;width:clamp(84px,25vw,120px);aspect-ratio:1;display:block;position:relative;
+  animation:bob 2s steps(3) infinite;transition:transform .15s steps(2),opacity .15s steps(2)}
+.tok:nth-child(2){animation-delay:-.7s}.tok:nth-child(3){animation-delay:-1.3s}
+.tok svg{width:100%;height:100%}
+.tok .ring{transform-box:view-box;transform-origin:50% 50%}
+.tok:hover .ring,.tok[aria-pressed=true] .ring{animation:spin 2.4s steps(20) infinite}
+.tok:hover{transform:scale(1.06)}
+.tok:active{transform:scale(.94)}
+.tok:focus-visible,.pbtn:focus-visible,.x:focus-visible{outline:var(--p) solid var(--yel);outline-offset:2px}
+.tokens.sel .tok[aria-pressed=false],.pick.has .tok[aria-pressed=false],.tok:disabled{opacity:.5}
+dialog:focus{outline:none}
+.tok:disabled{cursor:not-allowed}
+.tok .free{animation:twk 1.8s steps(1) infinite}
+#info{margin:0;font-size:12px;letter-spacing:.06em;padding:6px 10px;background:var(--shade);color:#fff}
+
+/* floating pixel button: drawn as cells, like the coins */
+.pbtn{all:unset;cursor:pointer;display:inline-block;animation:bob 2.2s steps(3) infinite -.4s;transition:transform .12s steps(2)}
+.pbtn:hover{transform:scale(1.06)}
+.pbtn:active{transform:scale(.94) translateY(2px)}
+
+/* ---------- popup ---------- */
+dialog{border:0;padding:0;background:transparent;color:var(--ink);width:min(92vw,420px);max-width:none;overflow:visible}
+dialog[open]{animation:pop .3s steps(4)}
+dialog::backdrop{background:rgb(5 7 15/.6)}
+.shape{position:absolute;pointer-events:none;z-index:0}
+.view{position:relative;z-index:1;padding:30px 24px 24px;max-height:90svh;overflow:auto}
+.x{all:unset;cursor:pointer;position:absolute;top:10px;right:10px;width:44px;height:44px;display:grid;place-items:center;z-index:2;color:var(--ink)}
+.x svg{width:20px;height:20px;transition:transform .15s steps(2)}
+.x:hover svg{transform:rotate(90deg)}
+.pick{display:flex;justify-content:center;gap:10px;margin:4px 0 14px}
+.pick .tok{width:76px;animation-duration:2.4s}
+.sizes{display:flex;justify-content:center;gap:4px;margin-bottom:6px}
+.px{--f:var(--card);--o:var(--ink);--d:var(--cyan);position:relative;background:var(--f);margin:calc(2*var(--p));
+  box-shadow:0 calc(-1*var(--p)) 0 0 var(--f),0 var(--p) 0 0 var(--f),calc(-1*var(--p)) 0 0 0 var(--f),var(--p) 0 0 0 var(--f),
+  0 calc(-2*var(--p)) 0 0 var(--o),0 calc(2*var(--p)) 0 0 var(--o),calc(-2*var(--p)) 0 0 0 var(--o),calc(2*var(--p)) 0 0 0 var(--o),
+  calc(-1*var(--p)) calc(-1*var(--p)) 0 0 var(--o),var(--p) calc(-1*var(--p)) 0 0 var(--o),calc(-1*var(--p)) var(--p) 0 0 var(--o),var(--p) var(--p) 0 0 var(--o)}
+.px::before,.px::after{content:"";position:absolute;width:var(--p);height:var(--p);pointer-events:none;color:var(--d);
+  animation:twk 3.2s steps(1) infinite;transition:transform .16s steps(2)}
+.px::before{left:0;top:0;box-shadow:-16px 8px,-12px 20px,12px -16px,28px -12px,-20px -4px}
+.px::after{right:0;bottom:0;animation-delay:-1.6s;box-shadow:16px -8px,12px -24px,-12px 16px,-32px 12px,20px 4px}
+.chip{border:0;text-decoration:none;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;font:700 14px/1 var(--mono);color:var(--ink);min-width:44px;min-height:36px;padding:0 10px;transition:transform .12s steps(2)}
+.chip:nth-child(2)::before{box-shadow:-12px 12px,-20px 4px,16px -12px,4px -20px}
+.chip:nth-child(3)::after{box-shadow:12px -16px,20px -4px,-16px 12px,24px -12px}
+.chip:hover::before{transform:translate(-4px,-4px)}.chip:hover::after{transform:translate(4px,4px)}
+.chip:active{transform:translateY(var(--p))}
+.chip[aria-pressed=true]{--f:var(--yel);--d:var(--pink);color:#121826}
+.chip:focus-visible{outline:var(--p) solid var(--pink);outline-offset:10px}
+.field{display:block;font-size:11px;letter-spacing:.12em;color:var(--soft);margin:14px 0 0}
+.field input{all:unset;display:block;width:100%;font:16px/1.4 var(--mono);letter-spacing:0;color:var(--ink);padding:6px 0 9px;
+  background:linear-gradient(90deg,var(--soft) 50%,transparent 0) 0 100%/8px 3px repeat-x}
+.field input:focus{background-image:linear-gradient(90deg,var(--pink) 50%,transparent 0);animation:march .5s steps(2) infinite}
+.field.bad{color:var(--pink)}
+.field.bad input{background-image:linear-gradient(90deg,var(--pink) 50%,transparent 0)}
+.err{color:var(--pink);font-size:12px;min-height:1.5em;margin:10px 0 4px;text-align:center}
+.center{display:flex;justify-content:center}
+#done{text-align:center}
+#done svg{width:min(70%,240px);margin:6px auto 14px}
+#done p{margin:4px 0}
+#done .code{display:inline-block;margin:10px 0 2px;padding:6px 10px;background:var(--shade);color:var(--yel);letter-spacing:.12em}
+#done .small,#qrv .small{color:var(--soft);font-size:12px;margin-top:12px}
+#qrv{text-align:center}
+#qrv p{margin:4px 0}
+#qrv .sizes{margin-bottom:10px}
+.qr{width:min(72%,240px);margin:4px auto 12px;animation:pop .3s steps(4)}
+
+/* ---------- list panel ---------- */
+.panel{position:relative;z-index:1}
+.cut{display:block;line-height:0;overflow:hidden;color:var(--card)}
+.cut svg{fill:currentColor}
+.sheet{background:var(--card);padding-bottom:max(32px,env(safe-area-inset-bottom,0px));min-height:60vh}
+.search{display:flex;align-items:center;gap:10px;max-width:520px;padding:2px 12px;margin:8px 8px 18px}
+.search:focus-within{--o:var(--pink);--d:var(--pink)}
+.search svg{width:18px;height:18px;flex:none}
+.search input{all:unset;flex:1;font:16px/1 var(--mono);padding:11px 0;color:var(--ink)}
+.search input::placeholder{color:var(--soft)}
+ul{list-style:none;margin:0;padding:0;display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,260px),1fr));column-gap:28px}
+li{display:flex;align-items:center;gap:12px;padding:10px 0;border-bottom:2px dashed var(--line);text-transform:uppercase;letter-spacing:.04em;
+  animation:pin .24s steps(3) both;transition:transform .12s steps(2)}
+li:hover{transform:translateX(var(--p))}
+li::before{content:">";color:var(--pink);font-weight:700;width:1ch;opacity:0}
+li:hover::before,li.new::before{opacity:1;animation:blink .6s steps(1) infinite}
+li i{width:10px;height:10px;background:var(--c);flex:none}
+li b{width:3ch}
+li span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.none{color:var(--soft);text-transform:none}
+li.mine b{color:var(--pink)}
+.cx{all:unset;cursor:pointer;display:flex;align-items:center;gap:6px;min-height:36px;padding:0 6px;font:700 12px/1 var(--mono);color:var(--pink);letter-spacing:.08em;transition:transform .12s steps(2)}
+.cx svg{width:12px;height:12px}
+.cx:hover{transform:scale(1.1)}
+.cx[aria-pressed=true]{animation:blink .5s steps(1) infinite}
+.cx:focus-visible{outline:var(--p) solid var(--pink)}
+.note{color:var(--soft);font-size:12px;margin:22px 0 0}
+.spark{position:fixed;width:6px;height:6px;pointer-events:none;z-index:9;animation:spark .45s steps(5) forwards}
+
+@keyframes bob{50%{transform:translateY(-6px)}}
+@keyframes hop{50%{transform:translateY(-.5px)}}
+@keyframes spin{to{transform:rotate(360deg)}}
+@keyframes blink{50%{opacity:0}}
+@keyframes twk{0%,62%{opacity:1}63%,80%{opacity:.3}81%{opacity:1}}
+@keyframes pin{from{opacity:0;transform:translateY(6px)}}
+@keyframes pop{from{opacity:0;transform:scale(.86)}}
+@keyframes march{to{background-position:8px 100%}}
+@keyframes spark{to{transform:translate(var(--x),var(--y));opacity:0}}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+
+<canvas id="bg" aria-hidden="true"></canvas>
+
+<div class="top gut">
+  <svg id="logo" role="img" aria-label="Maraton"></svg>
+  <div class="tokens" id="tokens" role="group" aria-label="Trke"></div>
+  <p id="info"></p>
+  <button class="pbtn" id="go" type="button" aria-label="Prijava"></button>
+</div>
+
+<section class="panel" aria-label="Spisak učesnika">
+  <div class="cut" id="edge"></div>
+  <div class="sheet gut">
+    <label class="search px" for="q">
+      <svg viewBox="0 0 5 5" aria-hidden="true" shape-rendering="crispEdges"><path fill="currentColor" d="M1 0h2v1H1zM0 1h1v2H0zM3 1h1v2H3zM1 3h2v1H1zM3.5 3.5h1v1h-1z"/></svg>
+      <input id="q" type="search" placeholder="ime ili broj" autocomplete="off" aria-label="Pretraga učesnika">
+    </label>
+    <ul id="people"></ul>
+    <p class="note">Školski projekat (RMiT, FON) · nije zvanična prijava</p>
+  </div>
+</section>
+
+<dialog id="dlg" aria-label="Prijava na trku" tabindex="-1" autofocus>
+  <div class="shape" id="shape" aria-hidden="true"></div>
+  <button class="x" id="close" type="button" aria-label="Zatvori">
+    <svg viewBox="0 0 7 7" shape-rendering="crispEdges" aria-hidden="true"><path fill="currentColor" d="M0 0h2v1H0zM1 1h2v1H1zM2 2h3v1H2zM3 3h1v1H3zM2 4h3v1H2zM1 5h2v1H1zM0 6h2v1H0zM5 0h2v1H5zM4 1h2v1H4zM4 5h2v1H4zM5 6h2v1H5z"/></svg>
+  </button>
+  <form class="view" id="form" novalidate>
+    <div class="pick" id="pick" role="group" aria-label="Trka"></div>
+    <div class="sizes" id="sizes" role="group" aria-label="Veličina majice"></div>
+    <label class="field" id="l-name">IME I PREZIME<input id="f-name" autocomplete="name"></label>
+    <label class="field" id="l-jmbg">JMBG<input id="f-jmbg" inputmode="numeric" maxlength="13" autocomplete="off"></label>
+    <label class="field" id="l-mail">E-MAIL<input id="f-mail" type="email" autocomplete="email"></label>
+    <p class="err" id="err" role="alert"></p>
+    <div class="center"><button class="pbtn" id="submit" type="submit" aria-label="Potvrdi prijavu"></button></div>
+  </form>
+  <div class="view" id="done" hidden></div>
+  <div class="view" id="qrv" hidden></div>
+</dialog>
+
+<script>
+{
+const $=id=>document.getElementById(id);
+const lcg=s=>()=>{s=(s*1103515245+12345)&0x7fffffff;return s/0x7fffffff};
+const root=document.documentElement,mq=matchMedia('(prefers-color-scheme: dark)');
+const isNight=()=>root.dataset.theme==='dark'||(root.dataset.theme!=='light'&&mq.matches);
+const still=matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+/* ---------- 5x7 pixel font, only the glyphs we draw ---------- */
+const G={
+M:'X...XXX.XXX.X.XX...XX...XX...XX...X',A:'.XXX.X...XX...XXXXXXX...XX...XX...X',R:'XXXX.X...XX...XXXXX.X.X..X..X.X...X',
+T:'XXXXX..X....X....X....X....X....X..',O:'.XXX.X...XX...XX...XX...XX...X.XXX.',N:'X...XXX..XX.X.XX..XXX...XX...XX...X',
+P:'XXXX.X...XX...XXXXX.X....X....X....',I:'.XXX...X....X....X....X....X...XXX.',J:'..XXX...X....X....X..X.X..X.X..XX..',
+V:'X...XX...XX...XX...XX...X.X.X...X..',D:'XXXX.X...XX...XX...XX...XX...XXXXX.',
+Q:'.XXX.X...XX...XX...XX.X.XX..X..XX.X',' ':'...................................',
+0:'.XXX.X...XX..XXX.X.XXX..XX...X.XXX.',1:'..X...XX....X....X....X....X...XXX.',2:'.XXX.X...X....X...X...X...X...XXXXX',
+3:'XXXXX...X...X.....X....XX...X.XXX.',4:'...X...XX..X.X.X..X.XXXXX...X....X.',5:'XXXXXX....XXXX.....X....XX...X.XXX.',
+6:'..XX..X...X....XXXX.X...XX...X.XXX.',7:'XXXXX....X...X...X...X....X....X...',8:'.XXX.X...XX...X.XXX.X...XX...X.XXX.',
+9:'.XXX.X...XX...X.XXXX....X...X..XX..'};
+const cells=(ch,ox,oy)=>{const out=[];[...G[ch]].forEach((v,i)=>{if(v==='X')out.push([ox+i%5,oy+(i/5|0)])});return out};
+const rect=([x,y],c)=>`<rect x="${x}" y="${y}" width="1.02" height="1.02"${c?` fill="${c}"`:''}/>`;
+const textCells=(s,ox,oy)=>[...s].flatMap((ch,i)=>cells(ch,ox+i*6,oy));
+const runs=(set,W,H,ox,oy)=>{let d='';for(let y=0;y<H;y++){let x=0;while(x<W){if(set[y*W+x]){let s=x;while(x<W&&set[y*W+x])x++;d+=`M${s+ox} ${y+oy}h${x-s}v1h${s-x}z`}else x++}}return d};
+
+/* pixel shape: a mask, a few bites out of the border, a stepped outline, loose pixels around */
+function shape(wc,hc,seed,inside,erode=.14){
+  const r=lcg(seed),m=3,W=wc+2*m,H=hc+2*m,fill=new Uint8Array(W*H),line=new Uint8Array(W*H),deb=new Uint8Array(W*H);
+  const at=(x,y)=>(y+m)*W+x+m,ok=(x,y)=>x>=-m&&y>=-m&&x<wc+m&&y<hc+m;
+  for(let y=0;y<hc;y++)for(let x=0;x<wc;x++)if(inside(x,y))fill[at(x,y)]=1;
+  const N=[[1,0],[-1,0],[0,1],[0,-1]];
+  for(const p of [erode,erode*.4]){
+    const edge=[];
+    for(let y=0;y<hc;y++)for(let x=0;x<wc;x++)if(fill[at(x,y)]&&N.some(([dx,dy])=>!fill[at(x+dx,y+dy)]))edge.push([x,y]);
+    edge.forEach(([x,y])=>{if(r()<p)fill[at(x,y)]=0});
+  }
+  const outl=[];
+  for(let y=-1;y<=hc;y++)for(let x=-1;x<=wc;x++)if(!fill[at(x,y)]&&N.some(([dx,dy])=>ok(x+dx,y+dy)&&fill[at(x+dx,y+dy)])){line[at(x,y)]=1;outl.push([x,y])}
+  const n=Math.max(5,Math.round((wc+hc)/7));
+  for(let i=0;i<n;i++){
+    const [x,y]=outl[r()*outl.length|0],dirs=N.filter(([dx,dy])=>ok(x+dx,y+dy)&&!fill[at(x+dx,y+dy)]&&!line[at(x+dx,y+dy)]);
+    if(!dirs.length)continue;const [dx,dy]=dirs[r()*dirs.length|0],k=2+(r()*2|0),X=x+dx*k,Y=y+dy*k;
+    if(ok(X,Y)&&!fill[at(X,Y)]&&!line[at(X,Y)])deb[at(X,Y)]=1;
+  }
+  const both=fill.map((v,i)=>v|line[i]);
+  return {m,W,H,fill:runs(fill,W,H,-m,-m),line:runs(line,W,H,-m,-m),both:runs(both,W,H,-m,-m),deb:runs(deb,W,H,-m,-m)};
+}
+const svgShape=(s,o)=>`<svg viewBox="${-s.m} ${-s.m} ${s.W} ${s.H}" shape-rendering="crispEdges" ${o.size||''} aria-hidden="true">
+  <path d="${s.both}" fill="${o.shadow}" transform="translate(1 1)"/><path d="${s.line}" fill="${o.line}"/><path d="${s.fill}" fill="${o.fill}"/>${o.inner||''}
+  <path d="${s.deb}" fill="${o.deb}" class="free"/></svg>`;
+
+/* capsule button with pixel text */
+function pixelButton(label,fill,seed){
+  const tw=label.length*6-1,wc=tw+10,hc=13,rad=6.5;
+  const inside=(x,y)=>{const cx=x+.5<rad?rad:x+.5>wc-rad?wc-rad:x+.5;return (x+.5-cx)**2+(y+.5-hc/2)**2<=rad*rad};
+  const s=shape(wc,hc,seed,inside,.1);
+  const shine=Array.from({length:wc-12},(_,i)=>rect([6+i,2],'#fff')).join('');
+  const txt=textCells(label,Math.round((wc-tw)/2),3).map(c=>rect(c)).join('');
+  return svgShape(s,{fill,line:'var(--shade)',shadow:'var(--shade)',deb:'var(--yel)',size:`style="width:calc(${s.W}*var(--cell))"`,
+    inner:`<g opacity=".4">${shine}</g><g fill="#121826">${txt}</g>`});
+}
+
+/* ---------- logo ---------- */
+const word='MARATON',logo=$('logo');
+logo.setAttribute('viewBox',`0 0 ${word.length*6} 8`);
+logo.setAttribute('shape-rendering','crispEdges');
+logo.innerHTML=[...word].map((ch,i)=>{const cs=cells(ch,i*6,0);
+  return `<g style="animation-delay:${(-i*.17).toFixed(2)}s">${cs.map(([x,y])=>rect([x+1,y+1],'var(--shade)')).join('')}${cs.map(c=>rect(c,'#fff')).join('')}</g>`}).join('');
+const lit=[...logo.querySelectorAll('rect[fill="#fff"]')];
+if(!still)setInterval(()=>{const r=lit[Math.random()*lit.length|0];r.classList.add('f');setTimeout(()=>r.classList.remove('f'),260)},450);
+
+/* ---------- races as coins; the ring shows every place, lit = free ---------- */
+const races=[
+  {km:'21',name:'Polumaraton',c:'#ff2e88'},
+  {km:'10',name:'Trka na 10 km',c:'#00c16e'},
+  {km:'42',name:'Maraton',c:'#00a8ff'}
+].map(r=>({...r,day:'',start:new Date(2027,3,17),taken:0,cap:0}));
+function coin(r){
+  let body='',edge='',shine='';
+  for(let y=0;y<32;y++)for(let x=0;x<32;x++){
+    const d=Math.hypot(x+.5-16,y+.5-16);
+    if(d<=10)body+=rect([x,y]);else if(d<=11.3)edge+=rect([x,y]);
+    if(d>7.6&&d<=9.4&&x<15&&y<13)shine+=rect([x,y]);
+  }
+  const digits=textCells(r.km,10,12).map(c=>rect(c)).join('');
+  let ring='';
+  for(let i=0;i<r.cap;i++){
+    const a=i/r.cap*Math.PI*2-Math.PI/2,x=16+14*Math.cos(a)-.6,y=16+14*Math.sin(a)-.6,free=i>=r.taken;
+    ring+=`<rect x="${x.toFixed(2)}" y="${y.toFixed(2)}" width="1.2" height="1.2" fill="${free?'#fff':'var(--shade)'}"${free?` class="free" style="animation-delay:${(-i*.13).toFixed(2)}s"`:''}/>`;
+  }
+  return `<svg viewBox="0 0 32 32" shape-rendering="crispEdges" aria-hidden="true">
+    <g fill="var(--shade)" transform="translate(1 1)">${body}${edge}</g>
+    <g fill="#121826">${edge}</g><g fill="${r.c}">${body}</g><g fill="#fff" opacity=".45">${shine}</g>
+    <g fill="#121826">${digits}</g><g class="ring">${ring}</g></svg>`;
+}
+const free=r=>r.cap-r.taken;
+const closed=r=>days(r.start)<=0;
+const coins=(cur)=>races.map((r,i)=>`<button class="tok" type="button" data-i="${i}" aria-pressed="${i===cur}" ${free(r)&&!closed(r)?'':'disabled'} aria-label="${r.name}, ${free(r)} slobodnih mesta">${coin(r)}</button>`).join('');
+const tokens=$('tokens'),info=$('info');
+let sel=-1;
+function days(d){return Math.max(0,Math.ceil((d-48*3600e3-Date.now())/864e5))}
+function drawTop(){
+  tokens.innerHTML=coins(sel).replaceAll(' disabled','');tokens.classList.toggle('sel',sel>=0);
+  if(sel<0){info.textContent=`3 TRKE · ${races.reduce((s,r)=>s+free(r),0)} SLOBODNIH MESTA`;return}
+  const r=races[sel];
+  info.textContent=`${r.km} KM · ${r.day} · ${free(r)} SLOBODNO · ${closed(r)?'PRIJAVE ZATVORENE':`PRIJAVE JOŠ ${days(r.start)} D`}`;
+}
+function burst(el,color){
+  if(still)return;
+  const b=el.getBoundingClientRect(),cx=b.left+b.width/2,cy=b.top+b.height/2,host=el.closest('dialog')||document.body;
+  for(let i=0;i<12;i++){
+    const s=document.createElement('i'),a=Math.random()*Math.PI*2,d=40+Math.random()*50;
+    s.className='spark';s.style.cssText=`left:${cx}px;top:${cy}px;background:${i%3?color:'#fff'};--x:${Math.cos(a)*d|0}px;--y:${Math.sin(a)*d|0}px`;
+    host.append(s);s.addEventListener('animationend',()=>s.remove());
+  }
+}
+tokens.addEventListener('click',e=>{
+  const t=e.target.closest('.tok');if(!t)return;
+  const i=+t.dataset.i;sel=sel===i?-1:i;
+  drawTop();if(sel>=0)burst(tokens.children[sel],races[sel].c);show();
+});
+
+/* ---------- participants ---------- */
+let people=[];
+/* After the first load a client sends just one small request: "anything new?".
+   Thanks to the ETag the server answers 304 with no body. Own registrations are fetched
+   only if this device has some (or we do not know yet), and only when the state changed. */
+let lastState='';
+const hasMine={
+  get(){try{return localStorage.getItem('mine')!=='0'}catch{return true}},
+  set(v){try{localStorage.setItem('mine',v?'1':'0')}catch{}}
+};
+async function load(){
+  try{
+    const st=await fetch('/api/state').then(r=>r.text());
+    if(st===lastState)return;
+    const own=hasMine.get()?await fetch('/api/mine').then(r=>r.json()):[];
+    hasMine.set(own.length>0);
+    const s=JSON.parse(st),m=new Map(own.map(x=>[x.num,x]));
+    s.races.forEach((t,i)=>Object.assign(races[i],{taken:t.taken,cap:t.capacity,day:when(t.local),start:new Date(t.start*1000)}));
+    people=s.list.map(([num,n,r])=>{const x=m.get(num);return x?{num,n,r,mine:true,fee:x.fee,size:x.shirt,ref:x.ref}:{num,n,r}});
+    lastState=st;
+    drawTop();show();setGo();if(dlg.open&&!form.hidden)drawPick();
+  }catch{info.textContent='NEMA VEZE SA SERVEROM'}
+}
+const post=(url,data)=>fetch(url,{method:'POST',body:new URLSearchParams(data)});
+/* "2027-04-17T09:00" -> "SUB 17.04.2027 · 09:00"; the weekday follows from the calendar date alone */
+const DAYS=['NED','PON','UTO','SRE','ČET','PET','SUB'];
+const when=l=>{const [y,m,d]=l.slice(0,10).split('-');return `${DAYS[new Date(Date.UTC(y,m-1,d)).getUTCDay()]} ${d}.${m}.${y} · ${l.slice(11)}`};
+/* the API answers with codes; this is their text for the visitor */
+const ERR={bad_race:'Izaberi trku.',bad_shirt:'Izaberi veličinu majice.',bad_jmbg:'JMBG nije ispravan.',bad_email:'E-mail adresa nije ispravna.',
+  unknown_citizen:'JMBG nije u bazi građana.',name_mismatch:'Ime i prezime ne odgovaraju JMBG-u.',closed:'Prijave za ovu trku su zatvorene.',
+  full:'Nema više slobodnih mesta.',day_taken:'Već imaš prijavu za taj dan.',storage:'Greška pri čuvanju. Pokušaj ponovo.',
+  bad_code:'Prijava nije pronađena ili kod nije ispravan.',cancel_closed:'Otkazivanje je moguće najkasnije 48 h pre starta.'};
+const errText=code=>ERR[code]||'Nešto nije u redu. Pokušaj ponovo.';
+const norm=s=>s.toLowerCase().replace(/đ/g,'dj').normalize('NFD').replace(/[\u0300-\u036f]/g,'');
+const esc=s=>s.replace(/[&<>"']/g,c=>`&#${c.charCodeAt(0)};`);
+const list=$('people'),q=$('q');
+let fresh=-1;
+function show(){
+  const t=norm(q.value.trim());
+  const hit=people.filter(p=>(sel<0||p.r===sel)&&(!t||norm(p.n).includes(t)||String(p.num).startsWith(t)));
+  list.innerHTML=!people.length?'<li class="none">Još nema prijavljenih.</li>':hit.length?hit.map((p,i)=>`<li class="${p.num===fresh?'new ':''}${p.mine?'mine':''}" style="--c:${races[p.r].c};animation-delay:${Math.min(i,12)*18}ms"><i></i><b>${p.num}</b><span>${esc(p.n)}</span>${p.mine&&days(races[p.r].start)>0?`<button class="cx" type="button" data-num="${p.num}" aria-pressed="false" aria-label="Otkaži prijavu ${p.num}">${X}</button>`:''}</li>`).join(''):'<li class="none">Nema nikog pod tim imenom.</li>';
+}
+q.addEventListener('input',show);
+const X=$('close').innerHTML;
+list.addEventListener('click',async e=>{
+  const b=e.target.closest('.cx');if(!b)return;
+  if(b.getAttribute('aria-pressed')!=='true'){
+    b.setAttribute('aria-pressed','true');b.innerHTML='OTKAŽI?';
+    setTimeout(()=>{if(b.isConnected){b.setAttribute('aria-pressed','false');b.innerHTML=X}},3000);return;
+  }
+  const p=people.find(p=>p.num===+b.dataset.num);if(!p)return;
+  burst(b,races[p.r].c);
+  const res=await post('/api/mine/cancel',{num:p.num}).catch(()=>null);
+  if(!res||!res.ok)info.textContent=res?errText((await res.json()).error).toUpperCase():'NEMA VEZE SA SERVEROM';
+  load();
+});
+
+/* ---------- popup form ---------- */
+const dlg=$('dlg'),form=$('form'),done=$('done'),qrv=$('qrv'),pick=$('pick'),sizes=$('sizes'),err=$('err');
+let race=-1,size='';
+const go=$('go'),submit=$('submit');
+const mineList=()=>people.filter(p=>p.mine);
+function setGo(){const m=mineList().length>0;go.innerHTML=pixelButton(m?'MOJ QR':'PRIJAVA',m?'#ffd400':'#ff2e88',5);go.setAttribute('aria-label',m?'Moj QR kod':'Prijava')}
+setGo();
+submit.innerHTML=pixelButton('POTVRDI','#ffd400',9);
+sizes.innerHTML=['S','M','L','XL'].map(s=>`<button type="button" class="chip px" aria-pressed="false">${s}</button>`).join('');
+function drawPick(){pick.innerHTML=coins(race);pick.classList.toggle('has',race>=0)}
+pick.addEventListener('click',e=>{const t=e.target.closest('.tok');if(!t)return;race=+t.dataset.i;drawPick();burst(pick.children[race],races[race].c)});
+sizes.addEventListener('click',e=>{const b=e.target.closest('.chip');if(!b)return;size=b.textContent;
+  sizes.querySelectorAll('.chip').forEach(c=>c.setAttribute('aria-pressed',String(c===b)))});
+function frame(){
+  if(!dlg.open)return;
+  const cell=innerWidth<700?5:6,wc=Math.floor(dlg.offsetWidth/cell),hc=Math.floor(dlg.offsetHeight/cell);
+  const s=shape(wc,hc,23+hc,(x,y)=>!((x<2||x>=wc-2)&&(y<2||y>=hc-2))&&!((x<1||x>=wc-1)&&(y<3||y>=hc-3)));
+  const el=$('shape');el.style.cssText=`left:${-s.m*cell}px;top:${-s.m*cell}px`;
+  el.innerHTML=svgShape(s,{fill:'var(--card)',line:'var(--ink)',shadow:'var(--pink)',deb:'var(--pink)',size:`width="${s.W*cell}" height="${s.H*cell}"`});
+}
+new ResizeObserver(frame).observe(dlg);
+function views(v){form.hidden=v!=='form';done.hidden=v!=='done';qrv.hidden=v!=='qr'}
+function openForm(){race=sel;drawPick();err.textContent='';views('form')}
+/* QR is drawn from the same cells as everything else; the encoder loads only when first needed */
+let qrLib=null;
+const loadQR=()=>qrLib||(qrLib=new Promise((ok,no)=>{const s=document.createElement('script');
+  s.src='/qr.js';s.onload=()=>ok(window.qrcode);s.onerror=()=>{qrLib=null;no()};document.head.append(s)}));
+async function showQR(p){
+  views('qr');const mine=mineList(),r=races[p.r];
+  qrv.innerHTML='<p class="small">Učitavam QR…</p>';
+  let svg;
+  try{
+    const q=(await loadQR())(0,'M');q.addData(`MARATON2027;BR=${p.num};TRKA=${r.km};REF=${p.ref}`);q.make();
+    const n=q.getModuleCount(),z=4;let d='';
+    for(let y=0;y<n;y++)for(let x=0;x<n;x++)if(q.isDark(y,x))d+=`M${x+z} ${y+z}h1v1h-1z`;
+    svg=`<svg class="qr" viewBox="0 0 ${n+2*z} ${n+2*z}" shape-rendering="crispEdges" role="img" aria-label="QR kod za prijavu ${p.num}"><rect width="${n+2*z}" height="${n+2*z}" fill="#fff"/><path d="${d}" fill="#121826"/></svg>`;
+  }catch{svg='<p class="err">QR trenutno ne može da se učita.</p>'}
+  if(qrv.hidden)return;
+  qrv.innerHTML=`${mine.length>1?`<div class="sizes">${mine.map(m=>`<button type="button" class="chip px" data-num="${m.num}" aria-pressed="${m===p}">${m.num}</button>`).join('')}</div>`:''}${svg}
+    <p><b style="color:${r.c}">${p.num}</b> · ${esc(p.n).toUpperCase()}</p><p>${r.km} KM · ${r.day} · MAJICA ${p.size}</p>
+    <p class="small">${p.fee?'Pokaži kod na kasi i plati startninu.':'Bez startnine. Kod pokaži pri preuzimanju startnog paketa.'}</p>
+    <div class="center"><button type="button" class="chip px" id="again">NOVA PRIJAVA</button></div>`;
+  frame();
+}
+qrv.addEventListener('click',e=>{
+  const c=e.target.closest('[data-num]');if(c){showQR(people.find(p=>p.num===+c.dataset.num));return}
+  if(e.target.closest('#again')){openForm();frame()}
+});
+go.addEventListener('click',()=>{
+  const m=mineList();burst(go,m.length?'#ffd400':'#ff2e88');
+  if(m.length)showQR(m.at(-1));else openForm();
+  if(!dlg.open)dlg.showModal();frame();
+});
+$('close').addEventListener('click',()=>dlg.close());
+
+/* JMBG: DDMMGGGRRBBBK, K = 11 - weighted sum mod 11 (10 and 11 become 0) */
+function jmbg(v){
+  if(!/^\d{13}$/.test(v))return null;
+  const d=[...v].map(Number),w=[7,6,5,4,3,2,7,6,5,4,3,2];
+  let k=11-w.reduce((s,x,i)=>s+x*d[i],0)%11;if(k>9)k=0;
+  if(k!==d[12])return null;
+  const dd=+v.slice(0,2),mm=+v.slice(2,4),yyy=+v.slice(4,7),y=yyy>=900?1000+yyy:2000+yyy,b=new Date(y,mm-1,dd);
+  return b.getMonth()===mm-1&&b.getDate()===dd?b:null;
+}
+const age=(b,on)=>on.getFullYear()-b.getFullYear()-((on.getMonth()<b.getMonth()||(on.getMonth()===b.getMonth()&&on.getDate()<b.getDate()))?1:0);
+const mark=(id,bad)=>$(id).classList.toggle('bad',bad);
+const shake=()=>submit.animate([{transform:'translateX(-6px)'},{transform:'translateX(6px)'},{transform:'none'}],{duration:240,easing:'steps(3)'});
+form.addEventListener('submit',async e=>{
+  e.preventDefault();
+  const name=$('f-name').value.trim(),j=$('f-jmbg').value.trim(),mail=$('f-mail').value.trim(),born=jmbg(j);
+  mark('l-name',name.split(/\s+/).length<2);mark('l-jmbg',!born);mark('l-mail',!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(mail));
+  const msg=race<0?'Izaberi trku.':!size?'Izaberi majicu.':form.querySelector('.bad')?'Proveri obeležena polja.':'';
+  err.textContent=msg;if(msg){shake();return}
+  let res,d;
+  try{res=await post('/api/register',{name,jmbg:j,email:mail,race:races[race].km,shirt:size});d=await res.json()}
+  catch{err.textContent='Nema veze sa serverom.';shake();return}
+  if(!res.ok){err.textContent=errText(d.error);shake();return}
+  const p=d.registration,r=races[race];fresh=p.num;hasMine.set(true);
+  const digits=textCells(String(p.num),0,0);
+  done.innerHTML=`<svg viewBox="0 0 ${String(p.num).length*6} 8" shape-rendering="crispEdges" role="img" aria-label="Startni broj ${p.num}">
+    <g fill="var(--shade)" transform="translate(1 1)">${digits.map(c=>rect(c)).join('')}</g><g fill="${r.c}">${digits.map(c=>rect(c)).join('')}</g></svg>
+    <p>${esc(p.name).toUpperCase()}</p><p>${r.km} KM · ${r.day} · MAJICA ${p.shirt}</p>
+    <p>${p.fee?'STARTNINA SE PLAĆA':'BEZ STARTNINE'}</p>
+    <div class="center"><a class="chip px" id="txt" download="potvrda-${p.num}.txt" href="data:text/plain;charset=utf-8,${encodeURIComponent(d.receipt)}">POTVRDA .TXT</a></div>
+    <p class="small">Ovaj uređaj pamti prijavu: možeš je otkazati iz liste do 48 h pre starta. Kod za otkazivanje sa drugog uređaja je u potvrdi. QR za kasu je na dugmetu MOJ QR.</p>`;
+  views('done');burst(dlg,r.c);
+  form.reset();size='';sizes.querySelectorAll('.chip').forEach(c=>c.setAttribute('aria-pressed','false'));
+  sel=race;q.value='';await load();frame();
+});
+
+/* ---------- background scene, sized to the screen in cells ---------- */
+const P={
+  day:{sky:['#00a8ff','#4cc4ff','#ffd400','#ff8a00'],sun:'#ffffff',far:'#ff7ab8',city:'#1d3fe0',fort:'#102a9e',tree:'#00c16e',bridge:'#121826',
+    river:['#00a8ff','#0094e8'],hi:'#ffffff',win:'#1d3fe0',cloud:'#ffffff',star:'#4cc4ff',run:['#ff2e88','#ffffff']},
+  night:{sky:['#0b1030','#141b48','#23306a','#3a4a8a'],sun:'#e8eefc',far:'#2a356a',city:'#0f1530',fort:'#0a0f24',tree:'#12402c',bridge:'#05070f',
+    river:['#0e1a44','#0a1336'],hi:'#ffd23f',win:'#ffd23f',cloud:'#1c2456',star:'#e8eefc',run:['#ff2e88','#ffffff']}
+};
+const KEYS=['s0','s1','s2','s3','sun','far','city','fort','tree','bridge','r0','r1','hi','win','cloud','star','run0','run1'];
+const toU32=h=>(255<<24|parseInt(h.slice(5,7),16)<<16|parseInt(h.slice(3,5),16)<<8|parseInt(h.slice(1,3),16))>>>0;
+const pal=p=>[...p.sky,p.sun,p.far,p.city,p.fort,p.tree,p.bridge,...p.river,p.hi,p.win,p.cloud,p.star,...p.run].map(toU32);
+const PAL={day:pal(P.day),night:pal(P.night)};
+const I=Object.fromEntries(KEYS.map((k,i)=>[k,i]));
+const bg=$('bg'),bx=bg.getContext('2d');
+let S=null,t=0;
+function build(){
+  const cell=innerWidth<700?7:8,W=Math.ceil(innerWidth/cell),H=Math.ceil(innerHeight/cell),HOR=Math.round(H*.6);
+  const r=lcg(7),base=new Uint8Array(W*H),win=new Uint8Array(W*H),stars=[];
+  const set=(x,y,v)=>{if(x>=0&&x<W&&y>=0&&y<H)base[y*W+x]=v};
+  const bh=HOR/4;
+  for(let y=0;y<H;y++)for(let x=0;x<W;x++){
+    let b=Math.min(3,y/bh|0);
+    if(y%bh>=bh-2&&(x+y)&1)b=Math.min(3,b+1);
+    base[y*W+x]=y<HOR+4?b:255;
+  }
+  for(let i=0;i<W*H/150;i++){const x=r()*W|0,y=r()*HOR*.55|0;stars.push(y*W+x)}
+  const sx=Math.round(W*.72),sy=Math.round(HOR*.72),sr=Math.max(4,Math.round(W*.045));
+  for(let y=sy-sr;y<=sy+sr;y++)for(let x=sx-sr;x<=sx+sr;x++)if((x-sx)**2+(y-sy)**2<=sr*sr)set(x,y,I.sun);
+  for(let x=Math.round(W*.55);x<W;x++){const top=HOR-4-Math.round(3*Math.sin(x/9));for(let y=top;y<HOR+2;y++)set(x,y,I.far)}
+  const tx=Math.round(W*.88),th=Math.round(HOR*.42);
+  for(let y=HOR-3-th;y<HOR-3;y++){set(tx,y,I.far);set(tx+1,y,I.far)}
+  for(let x=tx-2;x<tx+4;x++){set(x,HOR-3-th+5,I.far);set(x,HOR-3-th+6,I.far)}
+  for(let y=HOR-8-th;y<HOR-3-th;y++)set(tx,y,I.far);
+  const fw=Math.round(W*.27),hmax=Math.max(10,Math.round(HOR*.28));
+  for(let x=fw+2;x<W;){
+    const w=4+(r()*6|0),h=5+(r()*hmax|0);
+    for(let xx=x;xx<Math.min(W,x+w);xx++)for(let y=HOR+2-h;y<HOR+2;y++){
+      set(xx,y,I.city);
+      if((xx-x)%2==1&&(y-(HOR+2-h))%3==1&&xx<x+w-1&&r()<.55)win[y*W+xx]=1;
+    }
+    x+=w+(r()<.3?1:0);
+  }
+  for(let x=0;x<fw;x++){const top=HOR-(x%6<3?10:8);for(let y=top;y<HOR+4;y++)set(x,y,I.fort)}
+  for(let cx=3;cx<fw-2;cx+=5+(r()*4|0)){const rr=3+(r()*2|0),cy=HOR-12;
+    for(let y=cy-rr;y<=cy+rr;y++)for(let x=cx-rr;x<=cx+rr;x++)if((x-cx)**2+(y-cy)**2<=rr*rr+1&&y<HOR-(x%6<3?10:8))set(x,y,I.tree)}
+  for(let x=fw;x<W;x++){set(x,HOR+1,I.bridge);set(x,HOR+2,I.bridge);if(x%3==0)set(x,HOR,I.bridge)}
+  for(let px=fw+12;px<W;px+=Math.max(14,Math.round(W/5)))for(let y=HOR+3;y<HOR+12;y++)for(let x=px;x<px+3;x++)set(x,y,I.bridge);
+  const clouds=[0,1,2].map(()=>({x:r()*W,y:HOR*.32+r()*HOR*.25,w:8+r()*10,v:.08+r()*.1}));
+  const runners=[{v:1,o:0},{v:1.3,o:W*.4},{v:.8,o:W*.7}];
+  bg.width=W;bg.height=H;
+  const img=bx.createImageData(W,H);
+  S={W,H,HOR,fw,sx,base,win,stars,clouds,runners,img,out:new Uint32Array(img.data.buffer)};
+  render();
+}
+const SPR=[['.h.','bbb','.b.','b.b'],['.h.','bbb','.b.','.b.']];
+function render(){
+  if(!S)return;
+  const {W,H,HOR,fw,sx,base,win,stars,clouds,runners,out}=S,night=isNight(),c=night?PAL.night:PAL.day;
+  for(let i=0;i<W*H;i++){
+    let k=base[i];
+    if(k===255){const x=i%W,y=i/W|0;k=((x+y*5+t)%17===0||(Math.abs(x-sx)<5&&(x+y+t)%4===0))?I.hi:(y&1?I.r0:I.r1)}
+    else if(night&&win[i])k=I.win;
+    out[i]=c[k];
+  }
+  for(const cl of clouds){
+    const cx=((cl.x+t*cl.v)%(W+cl.w*2))-cl.w;
+    for(let y=Math.floor(cl.y-3);y<=cl.y+3;y++)for(let x=Math.floor(cx-cl.w);x<=cx+cl.w;x++){
+      if(x<0||x>=W||y<0)continue;const i=y*W+x;
+      if(base[i]<4&&((x-cx)/cl.w)**2+((y-cl.y)/3)**2<=1)out[i]=c[I.cloud];
+    }
+  }
+  if(night)stars.forEach((i,n)=>{if(base[i]<4&&(n+t>>2)%5)out[i]=c[I.star]});
+  runners.forEach((rn,n)=>{
+    const rx=Math.floor((t*rn.v+rn.o)%(W-fw+10))+fw-5,f=SPR[(t+n)&1];
+    f.forEach((row,dy)=>[...row].forEach((ch,dx)=>{
+      if(ch==='.')return;const x=rx+dx,y=HOR-4+dy;
+      if(x>=fw&&x<W&&y>=0)out[y*W+x]=c[ch==='h'?I.run1:I.run0];
+    }));
+  });
+  bx.putImageData(S.img,0,0);
+}
+let last=0,raf=0;
+function tick(now){if(now-last>=125){last=now;t++;render()}raf=requestAnimationFrame(tick)}
+function sync(){cancelAnimationFrame(raf);if(!still&&!document.hidden)raf=requestAnimationFrame(tick)}
+document.addEventListener('visibilitychange',sync);
+mq.addEventListener('change',render);
+const mo=new MutationObserver(render);mo.observe(root,{attributes:true,attributeFilter:['data-theme']});
+
+/* ---------- crumbling diagonal edge above the list ---------- */
+function edge(){
+  const el=$('edge'),cell=innerWidth<700?7:8,cols=Math.ceil(innerWidth/cell)+1,rows=7,r=lcg(11);
+  let walk=0,d='';const cr=(x,y,h)=>`M${x} ${y}h1v${h}h-1z`;
+  for(let c=0;c<cols;c++){
+    walk=(walk+(r()-.5)*1.8)*.86;
+    let b=Math.max(0,Math.min(rows-1,Math.round((1-c/(cols-1))*(rows-3)+1.5+walk-(r()<.07?1:0))));
+    const hole=r()<.13?b+1+(r()*2|0):-1;
+    if(hole>b&&hole<rows){d+=cr(c,b,hole-b);if(hole+1<rows)d+=cr(c,hole+1,rows-hole-1)}else d+=cr(c,b,rows-b);
+    if(r()<.24){const y=b-2-(r()*2|0);if(y>=0)d+=cr(c,y,1)}
+  }
+  el.innerHTML=`<svg viewBox="0 0 ${cols} ${rows}" width="${cols*cell}" height="${rows*cell}" shape-rendering="crispEdges" aria-hidden="true"><path d="${d}"/></svg>`;
+}
+let lastW=0;
+new ResizeObserver(()=>{if(innerWidth!==lastW){lastW=innerWidth;build();edge();frame()}}).observe(document.body);
+drawTop();show();sync();load();
+setInterval(()=>{if(!document.hidden)load()},15000);
+}
+</script>
+</body>
+</html>
