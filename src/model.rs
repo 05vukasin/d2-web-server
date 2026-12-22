@@ -151,8 +151,13 @@ impl Registration {
 
     /// One journal line: fields separated by tabs.
     pub fn to_journal(&self) -> String {
+        format!("R\t{}", self.journal_fields())
+    }
+
+    /// The ten fields of a registration joined by tabs, in the order `from_journal` reads them.
+    pub fn journal_fields(&self) -> String {
         format!(
-            "R\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             self.num,
             self.race.idx(),
             self.shirt.as_str(),
