@@ -3,7 +3,7 @@
 
 [Unit]
 Description=d2-web-server, the marathon registration site
-# Start once the guest's address 10.77.0.2 exists (METRICS_ADDR binds to it).
+# Start once the guest's network is configured, so the first visitor already reaches it.
 After=network-online.target
 Wants=network-online.target
 # Give up after 5 failed starts in a minute instead of spinning forever.
@@ -14,7 +14,7 @@ StartLimitBurst=5
 # An unprivileged system user that owns nothing but the data folder.
 User=d2
 Group=d2
-# ADDR, DATA, METRICS_ADDR.
+# ADDR, DATA.
 EnvironmentFile=/etc/d2/env
 # Relative paths, if any, resolve inside the data folder.
 WorkingDirectory=/var/lib/d2
@@ -55,8 +55,7 @@ LogRateLimitBurst=200
 NoNewPrivileges=yes
 # No Linux capabilities at all (port 8080 needs none).
 CapabilityBoundingSet=
-# The whole file system is read-only for the service, except the paths below; /proc/self stays
-# readable, which the metrics need.
+# The whole file system is read-only for the service, except the paths below.
 ProtectSystem=strict
 # The only place the server may write: the data folder with the journal.
 ReadWritePaths=/var/lib/d2

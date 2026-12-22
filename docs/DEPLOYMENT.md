@@ -215,6 +215,13 @@ Only `net-up` and `net-down` use `sudo`, and only for these commands:
 Nothing else changes on the laptop: no package is installed, no service is enabled, and nothing
 survives a reboot.
 
+## Public test and watching
+
+Putting the guest on the public Internet for a short test (a Cloudflare tunnel on the laptop,
+`deploy/tunnel.sh`) and watching it live with `btop` (`deploy/btop.sh`) are in
+[docs/PUBLIC-TEST.md](PUBLIC-TEST.md). That is the only place where something is installed on the
+laptop (`cloudflared`), and the runbook says how to remove it.
+
 ## Deploying
 
 The server runs in the guest as the systemd service `d2` under the unprivileged user `d2`. One
@@ -236,7 +243,7 @@ followed by the commands it runs:
 |---|---|
 | 1 | Local checks: the file exists, `file` says `ELF 64-bit` and `x86-64` (anything else stops here), statically or dynamically linked, its SHA-256, the release id `<UTC YYYYMMDD-HHMMSS>-<first 12 hex digits of the SHA-256>`; `data/citizens.csv` must exist, a missing `data/citizens.bin` is a warning |
 | 2 | `ssh … d2-vm true`; a clear error if the guest does not answer |
-| 3 | If the service is active: `d2_state_version` and `d2_registrations_active` from `http://10.77.0.2:9101/metrics` (when the build has metrics) and the number of entries in `list` of `GET /api/state`; the size of the journal and the SHA-256 of exactly that many bytes |
+| 3 | If the service is active: the number of entries in `list` of `GET /api/state`; the size of the journal and the SHA-256 of exactly that many bytes |
 | 4 | `sudo cp --preserve` of the journal to `/var/lib/d2/backup/registrations.log.<time>`; only the newest 10 backups are kept |
 | 5 | `scp` of the executable to `/tmp`, `sudo install -D -o root -g root -m 0755` into `/opt/d2/releases/<release id>/`; for a dynamically linked build `ldd` in the guest, and a `not found` stops the deployment before anything is switched |
 | 6 | `citizens.csv` and `citizens.bin` (these two names, nothing else) are uploaded only if their SHA-256 differs; installed under a temporary name in `/var/lib/d2` and renamed onto the final name |
@@ -298,7 +305,6 @@ The settings in `/etc/d2/env`:
 |---|---|---|
 | `ADDR` | `0.0.0.0:8080` | every address of the guest; a port above 1023 needs no privilege |
 | `DATA` | `/var/lib/d2` | the data folder |
-| `METRICS_ADDR` | `10.77.0.2:9101` | the metrics endpoint, on the guest's link to the laptop; builds without metrics ignore it |
 
 **Where the two "journals" live.** The registration journal is `/var/lib/d2/registrations.log` on
 the guest's root file system (ext4 on a virtio disk). QEMU runs the disk with `cache=writeback`,
@@ -341,7 +347,7 @@ deploy/vm.sh ssh systemctl show d2 -p NRestarts -p ExecMainStatus   # restarts, 
 
 | Option | Why |
 |---|---|
-| `After=` / `Wants=network-online.target` | start once the guest's address exists, so `METRICS_ADDR` can bind to `10.77.0.2` |
+| `After=` / `Wants=network-online.target` | start once the guest's network is configured, so the first visitor already reaches it |
 | `StartLimitIntervalSec=60`, `StartLimitBurst=5` | after 5 failed starts in a minute systemd gives up instead of spinning forever (`deploy/deploy.sh` runs `systemctl reset-failed` before every restart) |
 | `User=d2`, `Group=d2` | an unprivileged system user that owns nothing but the data folder |
 | `EnvironmentFile=/etc/d2/env` | the settings live in one file that the deploy script installs |
@@ -358,7 +364,7 @@ deploy/vm.sh ssh systemctl show d2 -p NRestarts -p ExecMainStatus   # restarts, 
 | `LogRateLimitIntervalSec=10s`, `LogRateLimitBurst=200` | a flood of error lines must not eat the only CPU |
 | `NoNewPrivileges=yes` | no setuid program can give the process more rights than it started with |
 | `CapabilityBoundingSet=` (empty) | no Linux capabilities at all; port 8080 needs none |
-| `ProtectSystem=strict` | the whole file system is read-only for the service except `ReadWritePaths`; `/proc/self` stays readable, which the metrics need |
+| `ProtectSystem=strict` | the whole file system is read-only for the service except `ReadWritePaths` |
 | `ReadWritePaths=/var/lib/d2` | the only place the server may write |
 | `ProtectHome=yes` | `/home`, `/root` and `/run/user` are invisible |
 | `PrivateTmp=yes` | a private, empty `/tmp` |

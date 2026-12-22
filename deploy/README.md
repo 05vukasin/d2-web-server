@@ -14,9 +14,12 @@ machine). Only the owner runs them; everyone else may run `help`, `seed` and any
 | `vm/network-config` | the guest's static address `10.77.0.2/24` on `eth0`, no gateway, no DNS |
 | `vm/guard.nft` | nftables table `inet d2guard`, loaded by `net-up` (**OWNER**, sudo): the guest may not open connections to the laptop and its traffic is never routed onwards |
 | `deploy.sh` | deploys a build into the running machine (**OWNER**): `push [executable]`, `rollback`, `status`; `D2_DRY_RUN=1` prints all 12 steps and contacts nothing |
+| `tunnel.sh` | the public test (**OWNER**): `quick [minutes]` (no account, random `trycloudflare.com` address) or `named [minutes]` (own domain), `stop` (the kill switch), `status`; forwards only `http://10.77.0.2:8080`, at most 120 minutes, asks for `yes`; runbook [docs/PUBLIC-TEST.md](../docs/PUBLIC-TEST.md) |
+| `tunnel/config.yml.example` | the named tunnel's configuration, copied to `<state dir>/cloudflared/config.yml`; credentials stay there and are never committed |
+| `btop.sh` | watching with `btop`: `laptop [filter]` (`btop -f qemu`), `guest` (over SSH); `fetch`, `install`, `remove` (**OWNER**) put Debian's pinned `btop` package into the guest, which has no Internet access |
 | `capture.sh` | captures the traffic on `d2tap0` for Wireshark: `live`, `save [seconds]`, `summary <file>`, `one <path>`; no root needed (group `wireshark`); captures go to `<state dir>/captures/` and are never committed. The exercises are in [docs/CAPTURE.md](../docs/CAPTURE.md) |
 | `guest/d2.service` | the systemd unit, installed as `/etc/systemd/system/d2.service` |
-| `guest/env` | the server's settings (`ADDR`, `DATA`, `METRICS_ADDR`), installed as `/etc/d2/env` |
+| `guest/env` | the server's settings (`ADDR`, `DATA`), installed as `/etc/d2/env` |
 
 The machine's state (disk, keys, logs) lives outside the repository, in
 `${D2_VM_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/d2-vm}`, so all worktrees share one machine.

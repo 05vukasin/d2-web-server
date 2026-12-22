@@ -15,9 +15,8 @@ deploy/capture.sh summary <file>              TCP conversations and totals of a 
 deploy/capture.sh one <path> [curl option...] capture exactly one request and print its packets
 ```
 
-The default capture filter is `tcp port 8080`: only the web server, without SSH and the monitoring
-scrapes on ports 9100 and 9101. Captures go to `$VM_DIR/captures/` (the state directory of
-`deploy/vm.sh`, outside the repository). `D2_DRY_RUN=1` prints the commands and runs none of them.
+The default capture filter is `tcp port 8080`: only the web server, without SSH. Captures go to
+`$VM_DIR/captures/` (the state directory of `deploy/vm.sh`, outside the repository). `D2_DRY_RUN=1` prints the commands and runs none of them.
 
 No root is needed: `dumpcap`, which Wireshark and tshark use to capture, has the capabilities
 `cap_net_raw` and `cap_net_admin`, and members of the group `wireshark` may run it. The machine
@@ -195,14 +194,13 @@ Use any capture from exercise 1 and the filter `tcp.flags.fin == 1`. The first `
 `10.77.0.2:8080`: the server sends its answer with `Connection: close` and closes at once. The
 side that closes first keeps the connection in `TIME-WAIT` for a minute, so it is the server's
 kernel that holds it, and the client's port is free at once. In the guest,
-`deploy/vm.sh ssh ss -tan state time-wait` lists them; it is the count in the "TCP sockets" panel
-of the monitoring (#88).
+`deploy/vm.sh ssh ss -tan state time-wait` lists them.
 
 | First FIN from | Last ACK from | `TIME-WAIT` entries in the guest right after 100 polls |
 |---|---|---|
 | | | |
 
-### 6. Through the tunnel (after #91)
+### 6. Through the tunnel (`deploy/tunnel.sh`, docs/PUBLIC-TEST.md)
 
 Purpose: see what the public path adds. `deploy/capture.sh one` cannot do this, because the
 request has to come from the tunnel; use `deploy/capture.sh save 30` while a browser opens the
@@ -256,7 +254,7 @@ Fill in after running the exercises on the virtual machine.
 | | |
 |---|---|
 | Date | |
-| Server version (the release id from `deploy/deploy.sh status`, or `d2_build_info` once the metrics report it) | |
+| Server version (the release id from `deploy/deploy.sh status`) | |
 | Offload | on / off (`--no-offload`) |
 
 The tables of exercises 1, 2 and 4 above, filled in, are the results; the total of exercise 1 is

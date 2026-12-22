@@ -20,7 +20,7 @@ PORT="${D2_PORT:-8080}"
 DRY_RUN="${D2_DRY_RUN:-0}"
 
 CAPTURE_DIR="$VM_DIR/captures"
-# Only the web server's port: this leaves out SSH (22) and the monitoring scrapes (9100, 9101).
+# Only the web server's port: this leaves out SSH (22).
 DEFAULT_FILTER="tcp port $PORT"
 
 # --- Helpers -------------------------------------------------------------------------------------

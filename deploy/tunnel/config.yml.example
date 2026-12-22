@@ -1,0 +1,15 @@
+# The named tunnel (variant B of docs/PUBLIC-TEST.md). Copy this file to
+#   <state directory>/cloudflared/config.yml     (default: ~/.local/share/d2-vm/cloudflared/config.yml)
+# and replace the three marked values: <TUNNEL-UUID> (twice), <state directory>, <your domain>.
+# deploy/tunnel.sh named refuses to start while any "<" is left in the file.
+#
+# The tunnel is configured from this local file, not from the Cloudflare dashboard, so the complete
+# list of what is exposed is this one file. The credentials file stays in the state directory and is
+# never committed. deploy/tunnel.sh also refuses any service other than the two below.
+tunnel: <TUNNEL-UUID>
+credentials-file: <state directory>/cloudflared/<TUNNEL-UUID>.json
+ingress:
+  - hostname: marathon.<your domain>
+    service: http://10.77.0.2:8080
+  # Anything else is refused; this is the whole list of what the tunnel may reach.
+  - service: http_status:404
