@@ -41,6 +41,7 @@ mod sys;
 mod wire;
 
 use std::net::TcpListener;
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
 
 use pool::ThreadPool;
@@ -57,8 +58,15 @@ const WORKERS: usize = 16;
 const BACKLOG: i32 = 4096;
 /// How many connections the event loop holds at most, unless `MAX_CONNS` says otherwise.
 const DEFAULT_MAX_CONNS: usize = 16_384;
-/// Descriptors kept for everything that is not a connection: the listener, epoll, the journal and
-/// its lock, /dev/urandom, the standard streams, and the files a journal rewrite opens.
+/// The most event loops `LOOPS` may ask for: a typo must not start a hundred thousand threads.
+const MAX_LOOPS: usize = 256;
+/// The stack of each loop thread after the first (which is the main thread). The loop never
+/// recurses and keeps its buffers on the heap; the heavy handlers run on the helpers, which live
+/// with the same 256 KB (src/helpers.rs).
+const LOOP_STACK: usize = 256 * 1024;
+/// Descriptors kept for everything that is not a connection or a loop: the listener, the signalfd,
+/// the journal and its lock, /dev/urandom, the standard streams, and the files a journal rewrite
+/// opens.
 const SPARE_DESCRIPTORS: u64 = 64;
 
 fn main() -> std::io::Result<()> {
@@ -109,6 +117,22 @@ fn main() -> std::io::Result<()> {
         },
     };
 
+    // LOOPS: how many event loops (#31, docs/EVENT_LOOP.md, "Several loops"). Default: one per
+    // core this process may run on (`available_parallelism` counts the CPU affinity and a cgroup
+    // quota too), so 1 on the one-core reference machine and 16 on the development laptop. A
+    // measurement sets it explicitly (`LOOPS=4`), so the load generator keeps cores of its own.
+    // Exit code 2 if malformed.
+    let loops = match std::env::var("LOOPS") {
+        Err(_) => std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(MAX_LOOPS),
+        Ok(text) => match text.parse::<usize>() {
+            Ok(n) if n > 0 && n <= MAX_LOOPS => n,
+            _ => {
+                eprintln!("LOOPS must be a whole number from 1 to {}", MAX_LOOPS);
+                std::process::exit(2);
+            }
+        },
+    };
+
     // Open /dev/urandom once, now, so that tokens never need a free file descriptor later.
     if let Err(e) = crypto::init() {
         eprintln!("cannot open /dev/urandom: {}", e);
@@ -146,7 +170,7 @@ fn main() -> std::io::Result<()> {
     if threads {
         serve_with_threads(listener, app)
     } else {
-        let max_conns = connection_limit(max_conns)?;
+        let (max_conns, loops) = connection_limit(max_conns, loops)?;
         // SIGINT and SIGTERM stop killing the process: they are blocked and arrive as a readable
         // descriptor that the loop watches like a socket (docs/EVENT_LOOP.md, "Shutdown"). This
         // must come before the helpers start: the blocked set is per thread and a new thread
@@ -163,9 +187,54 @@ fn main() -> std::io::Result<()> {
             Arc::new(move |request: &[u8]| helpers::answer(&handle_app, request)),
             Arc::new(move || poison_app.poisoned()),
         ));
-        // Returns once a signal came and the requests in flight finished or ran out of time.
-        event_loop::run(listener, app, max_conns, Arc::clone(&helpers), signals)?;
-        // The loop is gone and with it its copy of `helpers`, so this one is the last and
+        // Loops 1 to n-1 on threads of their own, loop 0 on this one. Each gets a clone of the
+        // listener; `main` keeps none, so the socket closes when the last loop drops its clone.
+        // The threads are started after `watch_signals`, so they inherit the blocked signals.
+        let shared = Arc::new(event_loop::Loops::new(loops, max_conns)?);
+        let listener = Arc::new(listener);
+        let mut others = Vec::with_capacity(loops - 1);
+        for index in 1..loops {
+            let (listener, app) = (Arc::clone(&listener), Arc::clone(&app));
+            let (helpers, shared) = (Arc::clone(&helpers), Arc::clone(&shared));
+            let thread = std::thread::Builder::new()
+                .name(format!("loop-{}", index))
+                .stack_size(LOOP_STACK)
+                .spawn(move || {
+                    let ran = panic::catch_unwind(AssertUnwindSafe(|| {
+                        event_loop::run(index, listener, app, helpers, shared, None)
+                    }));
+                    match ran {
+                        Ok(Ok(summary)) => summary,
+                        // epoll itself failed, or a panic escaped the loop's catch around each
+                        // connection: a bug. One loop on the main thread ended the process then;
+                        // so does any one of several, rather than serve on with one loop fewer.
+                        Ok(Err(e)) => {
+                            eprintln!("loop {}: {}", index, e);
+                            std::process::exit(1);
+                        }
+                        Err(_) => std::process::abort(),
+                    }
+                })?;
+            others.push(thread);
+        }
+        // Returns once a signal came, the requests in flight finished or ran out of time, and
+        // every other loop has said that it is over.
+        let mut summaries = vec![event_loop::run(0, listener, app, Arc::clone(&helpers), shared, Some(signals))?];
+        for thread in others {
+            match thread.join() {
+                Ok(summary) => summaries.push(summary),
+                // Cannot happen: the thread catches its own panics (above).
+                Err(_) => std::process::exit(1),
+            }
+        }
+        let (mut in_flight, mut finished) = (0, 0);
+        for (index, summary) in summaries.iter().enumerate() {
+            println!("loop {}: {} connections", index, summary.accepted);
+            in_flight += summary.in_flight;
+            finished += summary.finished;
+        }
+        println!("Shutting down: {} requests were in flight, {} finished", in_flight, finished);
+        // Every loop is gone and with it its copy of `helpers`, so this one is the last and
         // `try_unwrap` succeeds. Each helper finishes the job it is running; jobs not started
         // are dropped (their connections are closed already).
         if let Ok(helpers) = Arc::try_unwrap(helpers) {
@@ -182,13 +251,21 @@ fn main() -> std::io::Result<()> {
 /// Every connection is a file descriptor, and the usual soft limit (1,024) is far below the
 /// table. The soft limit is raised to `wanted` plus the spare descriptors if the hard limit
 /// allows; otherwise the table shrinks to what the limit leaves. A tiny limit (a test sets 40)
-/// keeps half of it spare. Prints the result in one line.
-fn connection_limit(wanted: usize) -> std::io::Result<usize> {
-    let limit = sys::raise_descriptor_limit(wanted as u64 + SPARE_DESCRIPTORS)?;
-    let spare = SPARE_DESCRIPTORS.min(limit / 2);
+/// keeps half of it spare.
+///
+/// Each event loop needs two descriptors of its own (its epoll instance and its mailbox's
+/// eventfd), so the limit asked for counts them too. Under a tiny limit the loops may take at most
+/// an eighth of it, and fewer loops run than `loops` asked for: 16 loops would hold 32 of the 40
+/// descriptors that test leaves, and no connection could be accepted. Returns the size of the
+/// table of all loops together and the number of loops, and prints both.
+fn connection_limit(wanted: usize, loops: usize) -> std::io::Result<(usize, usize)> {
+    let limit = sys::raise_descriptor_limit(wanted as u64 + SPARE_DESCRIPTORS + 2 * loops as u64)?;
+    let loops = loops.min((limit / 16).max(1) as usize);
+    let spare = (SPARE_DESCRIPTORS + 2 * loops as u64).min(limit / 2);
     let max_conns = wanted.min((limit - spare) as usize);
     println!("Connections: at most {} at a time (descriptor limit {})", max_conns, limit);
-    Ok(max_conns)
+    println!("Event loops: {} (LOOPS)", loops);
+    Ok((max_conns, loops))
 }
 
 /// `IO=threads`: the accept loop and the pool of 16 workers, unchanged from before the event loop.

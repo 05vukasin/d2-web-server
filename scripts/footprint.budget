@@ -4,12 +4,12 @@
 # prints it to say how much a number grew. The rules are in docs/FOOTPRINT.md, section "Budget".
 # A pull request that makes a number smaller lowers its limit (and its measured value).
 # A pull request that has to raise a limit says why in its description.
-# Measured on the development laptop: rustc 1.100.1, glibc 2.44, Linux 6.18, commit c41ae5f (limits for the executable raised after #19); executable and proc.rss_anon measured again for #97; all five measured again for the event loop of #28 (commit before it: exe.file 667296 B); exe.file, exe.loaded, map.exe and proc.threads measured again for the helper threads of #29 (commit before it: exe.file 686592 B, proc.rss_anon 272 kB, now 292 kB under the same limit).
+# Measured on the development laptop: rustc 1.100.1, glibc 2.44, Linux 6.18, commit c41ae5f (limits for the executable raised after #19); executable and proc.rss_anon measured again for #97; all five measured again for the event loop of #28 (commit before it: exe.file 667296 B); exe.file, exe.loaded, map.exe and proc.threads measured again for the helper threads of #29 (commit before it: exe.file 686592 B, proc.rss_anon 272 kB, now 292 kB under the same limit); exe.file, exe.loaded, map.exe and proc.rss_anon measured again for the loops of #31 (commit before it: exe.file 711544 B), always with LOOPS=1, which scripts/footprint.py sets so that the numbers are the same on every machine whatever its core count.
 # Another machine (another C library) can name its own file in FOOTPRINT_BUDGET.
 #
 # key           limit     measured                 rule
-exe.file        720896  # measured 705712 B        x 1.02, rounded up to a multiple of 4096; +17632 B for the event loop of #28 (both I/O paths are in the program until #32), +19120 B for the helper threads of #29
-exe.loaded      716800  # measured 702342 B        x 1.02, rounded up to a multiple of 4096; grew with #28 and #29 like exe.file
-map.exe         728     # measured 620 kB          how much of the executable is resident; at most the whole file, so it follows the limit of exe.file (704 kB) + 24 kB
-proc.rss_anon   348     # measured 276 kB          x 1.25, rounded up to a multiple of 4 kB; lowered by #28: one thread with one 6 KB request buffer instead of 16 workers (596 kB with IO=threads)
-proc.threads    3       # measured 3               exactly: the event loop and its two helpers of #29 (17 with IO=threads: the main thread and 16 workers)
+exe.file        753664  # measured 738416 B        x 1.02, rounded up to a multiple of 4096; +17632 B for the event loop of #28 (both I/O paths are in the program until #32), +19120 B for the helper threads of #29, +26872 B for the loops of #31 (std's available_parallelism with its cgroup parsing, the loop threads, the shared shutdown)
+exe.loaded      753664  # measured 735040 B        x 1.02, rounded up to a multiple of 4096; grew with #28, #29 and #31 like exe.file
+map.exe         760     # measured 668 kB          how much of the executable is resident; at most the whole file, so it follows the limit of exe.file (736 kB) + 24 kB
+proc.rss_anon   348     # measured 304 kB          x 1.25, rounded up to a multiple of 4 kB; lowered by #28: one thread with one 6 KB request buffer instead of 16 workers (596 kB with IO=threads); with LOOPS=1, each further loop adds about 26 kB (#31)
+proc.threads    3       # measured 3               exactly, with LOOPS=1: the event loop and its two helpers of #29; LOOPS + 2 in general (17 with IO=threads: the main thread and 16 workers)

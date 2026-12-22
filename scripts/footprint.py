@@ -41,6 +41,10 @@ sys.path.insert(0, str(ROOT / "test"))
 from e2e import Server  # noqa: E402
 
 MIB = 1024 * 1024
+# The server's default number of event loops follows the core count (src/main.rs), which would make
+# threads and memory differ between the laptop and CI. The budget is measured with one loop, what
+# the one-core reference machine runs; this is the one place the footprint sets it.
+LOOPS = {"LOOPS": "1"}
 
 
 def line(key, value, unit="", meaning=""):
@@ -277,7 +281,7 @@ def report(shown):
     try:
         shutil.copy(ROOT / "data" / "citizens.csv", data / "citizens.csv")
         srv = Server(binary, data)
-        srv.start()
+        srv.start(LOOPS)
         wait_until_settled(srv.proc.pid)
         start = process_numbers(srv.proc.pid, bucket)
         numbers.update(start)
@@ -503,7 +507,7 @@ def server_idle(binary, n):
     try:
         shutil.copy(ROOT / "data" / "citizens.csv", data / "citizens.csv")
         srv = Server(binary, data)
-        srv.start()
+        srv.start(LOOPS)
         time.sleep(0.2)
         before = rss_anon_kb(srv.proc.pid)
         for _ in range(n):

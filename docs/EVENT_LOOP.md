@@ -1,9 +1,14 @@
 # The event loop
 
-`src/event_loop.rs` serves every connection from one thread, and hands the few requests that may
+`src/event_loop.rs` serves many connections from one thread, and hands the few requests that may
 wait (a registration's fsync, a log-in's password hash) to two helper threads (`src/helpers.rs`,
-section "Helper threads" below). It is the default; `IO=threads` selects the earlier pool of 16
-workers (`src/pool.rs`), kept until a measured comparison decides which of the two stays (#32).
+section "Helper threads" below). `LOOPS` such loops run side by side, one per core by default,
+sharing one listening socket (section "Several loops"). It is the default; `IO=threads` selects the
+earlier pool of 16 workers (`src/pool.rs`), kept until a measured comparison decides which of the
+two stays (#32).
+
+Until the section "Several loops", everything is said of one loop; each of several does exactly the
+same with its own connections.
 
 ## Why
 
@@ -170,10 +175,10 @@ answer would hold the connection in Handling for ever, since it has no deadline)
 the panic left a lock of `App` poisoned, it then stops the server (`abort`) so that a restart
 replays the journal: the rule of `pool::serve_guarded`.
 
-**Several loops (#31).** `Helpers` is not tied to one loop. Each loop makes its own `Mailbox` and
-registers its eventfd in its own epoll; every job carries the mailbox of the loop it came from
-(`Job::reply_to`). Several loops can therefore share the same two helpers and the same queue
-without any change here: `event_loop::run` takes an `Arc<Helpers>` for that reason.
+**Several loops (#31).** `Helpers` is not tied to one loop. Each loop has its own `Mailbox` (made
+by `main`, in `event_loop::Loops`) and registers its eventfd in its own epoll; every job carries the
+mailbox of the loop it came from (`Job::reply_to`). All loops therefore share the same two helpers
+and the same queue, and an answer always goes back to the loop that holds the socket.
 
 **What the guarantees become.** Registrations keep theirs, because the store did not change: the
 state write lock still covers the check for a free place, the journal write and the fsync
@@ -224,7 +229,9 @@ and the process would die as before.
    readable. Nothing is interrupted; `epoll_wait` simply returns with `TOKEN_SIGNAL` among its
    events.
 2. `on_signal` reads the record (`Signals::drain`), so the level-triggered descriptor is not
-   reported again, and the grace period starts: `GRACE_SECS = 2`.
+   reported again, and the grace period starts: `GRACE_SECS = 2`. With several loops, only loop 0
+   watches the signalfd; it tells the others ("Several loops" below), and each of them takes the
+   steps 3 to 6 for its own connections.
 3. The listener is removed from epoll and closed. From now on the kernel answers every new
    connection with a reset (`ECONNREFUSED` for the client), and also resets the few that finished
    their handshake but were never accepted. A client learns at once to come back, instead of
@@ -242,7 +249,9 @@ and the process would die as before.
    request and then nothing cannot hold the server longer. Its connection, and any other still
    open, is closed as the loop is dropped. A **second signal** ends the grace period at once
    (step 6 comes on the next check, without waiting).
-7. `run` prints `Shutting down: <n> requests were in flight, <m> finished` and returns; "finished"
+7. `run` returns what it counted, and `main`, once every loop has returned, prints
+   `loop <i>: <n> connections` for each loop (connections accepted since start) and
+   `Shutting down: <n> requests were in flight, <m> finished` for all of them together; "finished"
    counts every connection that ended during the grace period, answered or closed by its client.
 8. `main` calls `Helpers::finish`: the queue is closed, jobs no helper has started are dropped
    (their connections are already closed, so nobody waits for them, and they changed nothing), and
@@ -281,13 +290,187 @@ completed holds the server for no more than the grace period (exit 0 between 1.5
 second signal ends it at once; a registration sent right before SIGTERM gets its 201, and a server
 started on the same folder right after the exit opens it and lists the start number.
 
+## Several loops
+
+One loop uses one core. On the one-core reference machine that is everything, but the development
+laptop has 16, and there the pool of 16 workers answered about twice as many requests as one loop
+(maintainer's measurement, #31): fifteen cores stood idle. So `LOOPS` loops run side by side, each
+on a thread of its own: loop 0 on the main thread, loops 1 to n-1 on threads named `loop-1`, ...
+with a 256 KB stack. This is how nginx is built: one worker per core, sharing the listening socket.
+
+### Settings
+
+`LOOPS` sets the number; the default is `std::thread::available_parallelism()`, the cores this
+process may run on (it counts the CPU affinity set with `taskset` and a cgroup quota too): 1 on the
+reference machine, so it runs exactly what it ran before, and 16 on the laptop. For a measurement
+the number is set explicitly, so the load generator keeps cores of its own, for example
+`LOOPS=4 taskset -c 0-3 ./.bin/server` and the load generator on the other cores. A value that is not
+a whole number from 1 to 256 stops the server with exit code 2. The server prints
+`Event loops: <n> (LOOPS)` at start.
+
+The footprint (`scripts/footprint.py`) and the counters (`scripts/harness.py`) start the server with
+`LOOPS=1`, so their numbers and the budget of `scripts/footprint.budget` are the same on the laptop
+and on a CI runner with fewer cores; a default that follows the core count would make `proc.threads`
+and `proc.rss_anon` differ from one machine to the next. `LOOPS=4 ./scripts/dev.sh counters`
+measures four. `test/e2e.py` passes `LOOPS` on when it is set, and `test/conns.py` runs every one of
+its sections with `LOOPS=1` and again with `LOOPS=4`.
+
+### How several threads accept on one port
+
+There are two ways, and the kernel behaves differently in each.
+
+**One listening socket, watched by every loop (chosen).** `main` binds one socket, as before, and
+every loop adds the same descriptor to its own epoll instance. The kernel keeps one queue of
+finished handshakes for it, and `accept` takes one connection off that queue under the socket's
+lock, so two loops that call `accept` at the same moment can never get the same connection: one gets
+it, the other hears "nobody is waiting" (`EAGAIN`).
+
+The question is who is woken. Each epoll instance that watches the socket hangs one entry on the
+socket's wait queue, and a new connection calls those entries. Without more, every loop sleeping in
+`epoll_wait` wakes up, all of them call `accept`, one wins and the others go back to sleep having
+done nothing: the **thundering herd**, 15 wasted wake-ups, 15 `accept4` and 15 `epoll_wait` per
+connection with 16 loops. So the listener is added with `EPOLLEXCLUSIVE` (`sys::Epoll::add_shared`,
+Linux 4.5 and later). Then the entries are exclusive: the kernel walks the wait queue and stops after
+the first epoll instance that has a thread sleeping in `epoll_wait` (`ep_poll_callback` in
+`fs/eventpoll.c` counts the wake-up only then). An instance whose loop is busy still has the
+listener put on its ready list, but does not count, so the connection goes to a loop that is idle,
+and the busy one, when it next calls `epoll_wait`, finds the listener ready and tries `accept` too.
+
+That last point is the herd that is left, and it is small. With one client sending one request
+after another, a loop that is between its last `accept` and its next `epoll_wait` when the next
+connection arrives has the listener on its ready list, and a second loop is woken for the same
+connection; one of the two finds the queue empty. `./scripts/dev.sh counters` measures 6.0 system
+calls per request with `LOOPS=1`, the same as before, and 7.4 (`state-304`) and 7.1 (the page) with
+`LOOPS=4`, the extra being 0.6 to 0.7 `accept4` and `epoll_wait`: at most one useless wake-up per
+loop that was busy, never one per loop and connection. Under load every loop is busy, a woken loop
+always finds connections waiting, and the batch of up to 64 accepts shares one `epoll_wait`.
+
+**One socket per loop with `SO_REUSEPORT` (rejected).** Each loop creates, binds and listens on a
+socket of its own, all on the same port. The kernel then has one queue per socket, picks the socket
+for each new connection by hashing the connection's addresses and ports, and wakes only that
+socket's loop: no herd at all. But `std` cannot set the option before `bind`, so the socket would be
+created by hand (`socket`, `setsockopt`, `bind`, `listen`, and the `sockaddr_in` and `sockaddr_in6`
+layouts in unsafe code). The hash does not look at how busy a loop is: a connection waits in the
+queue of a busy loop while another loop is idle. And when a socket is closed, the connections
+waiting in its queue are reset, which at a shutdown or restart loses clients the shared queue keeps.
+
+What this choice means in practice: under light load one loop takes most connections, because an
+idle loop is woken first and the first loop to register is first in the wait queue (in the check
+below: 1,728, 227, 747 and 299 connections of 3,001). That is expected and harmless here, because a
+connection lives for one request. Under load the work spreads by itself: a connection goes to
+whichever loop is waiting.
+
+### What the loops share, and why that is safe
+
+- **The listening socket**, as an `Arc<TcpListener>`: each loop holds a clone, and `main` keeps
+  none. `accept` is a system call, and the kernel hands each connection to exactly one caller.
+  Holding its own clone until its own shutdown step means the descriptor number stays the
+  listener's for as long as the loop might use it (once the last clone is dropped, the number could
+  be given to a new file).
+- **`App`**, through an `Arc`, exactly as the pool's 16 workers shared it. The prepared responses:
+  each loop has its own `prepared::Reader`, its own pointer to the published set. A request reads
+  one shared counter (the generation) and, only when it changed, takes the mutex for a pointer
+  copy. A set is never changed after it is published, so any number of loops can read it at once.
+  Everything else in the store sits behind its own locks (the state lock, the password hash gate),
+  which were made for many threads, and the guarantees of registrations do not change: the state
+  write lock still covers the check for a free place, the journal write and the fsync.
+- **The helpers**: one queue under a mutex; every job carries the mailbox of its loop.
+- **`event_loop::Loops`**, made once by `main`: every loop's mailbox (each with its own lock), the
+  count of open connections of all loops (an atomic number), the number of signals loop 0 has read,
+  and how many loops have finished their shutdown (both atomic numbers).
+
+What is **not** shared: each loop's epoll instance, connection table, deadline queue, 6,144 B read
+buffer, output buffer, `Reader`, list of finished answers, clock and counters. No connection is
+behind a lock, because only one thread ever touches it.
+
+### The life of a connection
+
+A connection belongs to the loop whose `accept` returned it, for its whole life. That loop puts it
+in its own table, adds its socket to its own epoll instance (and to no other, so no other loop ever
+hears of it), reads and writes it, and closes it. A request that goes to a helper carries that
+loop's mailbox and the connection's token, which only means something in that loop's table, so the
+answer comes back to the same loop. A connection never moves between loops: there is nothing to
+hand over, and nothing to lock.
+
+### The connection limit with several loops
+
+`MAX_CONNS` is the limit of all loops together, as the descriptor limit is the process's: a loop
+reserves one place in the shared count before it keeps a new connection (`take_place`, one
+`fetch_add`, so two loops cannot both take the last place), and gives the places of the
+connections it closed back once per round (`release_places`). The count is never below the number
+of connections really open, so the total never exceeds the limit. When every place is taken, the
+loop that accepted the newcomer closes the oldest connection **of its own table** that has not sent
+a whole request, since a loop touches no other table; if it has none, the newcomer is closed. With
+one loop this is exactly the rule above; with several, "oldest" means the oldest of that loop.
+(Splitting the limit into a fixed `MAX_CONNS / LOOPS` per loop was the other choice: but
+connections are not spread evenly, and a flood of silent connections that lands on one loop would
+then be evicted at a quarter of the limit while descriptors are free.) The price is the only write
+to memory shared between loops on an ordinary request: one `fetch_add` and one `fetch_sub` per
+connection.
+
+Each loop needs two descriptors of its own (its epoll instance and its mailbox's eventfd), so the
+descriptor limit asked for at start counts them. Under a tiny limit the loops may take at most an
+eighth of it and fewer loops run than `LOOPS` asks (a test that leaves the server 40 descriptors
+gets 2 loops; 16 would hold 32 of them and no connection could be accepted).
+
+### Shutdown with several loops
+
+Only loop 0 watches the signalfd. On a signal it adds one to the shared count of signals and writes
+to the eventfd of every other loop's mailbox. Each loop, right after its `epoll_wait` returns and
+before it looks at any event, compares that count with the last one it acted on: the first signal
+starts its shutdown (the steps of "Shutdown" for its own connections), a second one ends its grace
+period at once. Each loop removes the listener from its epoll and drops its clone; the socket is
+closed when the last loop has done so, microseconds after the signal, because every loop is woken.
+(Removing it from epoll first matters: other loops' clones keep the socket open, so dropping one
+clone alone would not remove the entry.)
+
+Loops 1 to n-1 return as soon as their own part is over, and say so to loop 0 (a shared count, and a
+write to loop 0's mailbox). Loop 0 returns only when all of them have: it holds the signalfd, and a
+second signal must still reach a loop that is waiting for a slow client. Then `main` joins the
+threads, prints one line per loop and the total, and finishes the helpers.
+
+### What it costs
+
+| `LOOPS` | threads | `RssAnon` after start |
+|---|---|---|
+| 1 | 3 | 300 kB |
+| 2 | 4 | 324 kB |
+| 4 | 6 | 384 to 388 kB |
+| 8 | 10 | 492 to 500 kB |
+| 16 | 18 | 692 to 696 kB |
+
+Measured for #31, three starts each. Every loop beyond the first adds about 26 kB: its read buffer
+(6,144 B), output buffer (4 KB), epoll event array (3 KB), the part of its stack it touched, and the
+memory glibc's allocator sets up for each new thread that allocates. A prepared answer still
+allocates nothing on any loop (`a_prepared_answer_on_the_loop_allocates_nothing`). The executable
+grew by 26,872 B (711,544 -> 738,416 B): `std`'s `available_parallelism`, which reads the cgroup
+files to find a CPU quota (4,158 B under its own names; what is inlined into `main` cannot be told
+apart), the start and join of the loop threads, and the shared shutdown.
+
+### The checks
+
+`test/conns.py` runs all of its sections, the silent connections (5,000 of them), the helpers, the
+deadlines, the full table and every shutdown check, once with `LOOPS=1` and once with `LOOPS=4`. With
+several loops the full-table check counts the connections closed over all 300 (exactly 100) instead
+of naming the first 100, for the reason above. The last section, "four loops share the work and lose
+nothing", proves the spreading by counting, not by timing: the server is stopped (SIGSTOP) while
+1,000 clients connect and send a request. The kernel completes the handshakes and queues them, and
+since no loop is sleeping in `epoll_wait`, `EPOLLEXCLUSIVE` has nobody to choose: the listener is put
+on the ready list of all four epoll instances. After SIGCONT all four loops run against a queue far
+longer than one batch of 64, so each accepts some. Then 8 client threads send 2,000 more requests.
+Every request must get its 200, the server must run 6 threads, and after SIGTERM the four
+`loop <i>: <n> connections` lines must each be above zero and add up to at least the 3,000
+connections made.
+
 ## Panics
 
 A panic while one connection is handled is caught around that connection, as in
 `pool::serve_guarded`: it gets the fixed 500 if nothing was sent to it yet and is closed. If the
 panic left a lock of the shared state poisoned, the server stops (`abort`) and a restart replays the
 journal. Without the catch, a panic would end the loop thread, which is the whole server. A panic
-on a helper thread follows the same rule ("Helper threads" above).
+on a helper thread follows the same rule ("Helper threads" above). A panic that escaped this catch
+on one of several loops, or a failure of epoll itself, ends the process (`main`), rather than let
+the server go on with one loop fewer.
 
 ## The constants
 
@@ -299,11 +482,14 @@ on a helper thread follows the same rule ("Helper threads" above).
 | `TOKEN_WAKER` | `u64::MAX - 1`: the mailbox's eventfd | `src/event_loop.rs` |
 | `TOKEN_SIGNAL` | `u64::MAX - 2`: the signalfd | `src/event_loop.rs` |
 | `GRACE_SECS` | 2: how long requests in flight may finish after a signal | `src/event_loop.rs` |
+| `LOOPS` | event loops; default `available_parallelism()` (environment variable) | `src/main.rs` |
+| `MAX_LOOPS` | 256: the most `LOOPS` may ask for | `src/main.rs` |
+| `LOOP_STACK` | 256 KB: the stack of `loop-1`, `loop-2`, ... (loop 0 is the main thread) | `src/main.rs` |
 | `HELPERS` | 2 threads, `helper-0` and `helper-1`, 256 KB stack each | `src/helpers.rs` |
 | `QUEUE` | 1,024 jobs waiting for a helper; beyond that `503 busy` | `src/helpers.rs` |
 | `REQUEST_BUFFER` | 6,144 B | `src/request.rs` |
-| `MAX_CONNS` | 16,384 (environment variable) | `src/main.rs` |
-| spare descriptors | 64 | `src/main.rs` |
+| `MAX_CONNS` | 16,384, for all loops together (environment variable) | `src/main.rs` |
+| spare descriptors | 64, plus 2 per loop | `src/main.rs` |
 
 ## Numbers (deterministic, measured for #28 and again for #29)
 
@@ -312,7 +498,7 @@ on a helper thread follows the same rule ("Helper threads" above).
 | system calls per prepared request (`./scripts/dev.sh counters`) | 6.0 (6.0 before #29) | 10.0 |
 | system calls of one registration (`strace -f -c`, difference of two runs) | 16 (10 before #29) | |
 | system calls of one log-in (the same) | 13 (7 before #29) | |
-| threads | 3: the loop and two helpers (1 before #29) | 17 |
+| threads | 3 with `LOOPS=1`: the loop and two helpers (1 before #29); `LOOPS` + 2 in general | 17 |
 | `RssAnon` after start (`footprint`) | 292 kB (272 kB before #29) | 596 kB |
 | allocations of a prepared answer, whole turn of the loop included | 0 | 0 (the worker) |
 | server memory per silent connection (`footprint conn`, 10,000 connections) | 97 B, every one being read | 48 B, a queue entry; only 16 are being read |

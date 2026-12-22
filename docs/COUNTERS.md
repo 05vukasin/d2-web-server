@@ -161,6 +161,13 @@ several connections waiting it and `epoll_wait` are shared by all of them. No `e
 the request is read right after `accept`, answered and closed before the socket is ever added to
 epoll (docs/EVENT_LOOP.md).
 
+Every server these scripts start runs **one event loop** unless `LOOPS` is set (`scripts/harness.py`):
+the server's own default is one loop per core, and a counter must not change with the machine.
+`LOOPS=4 ./scripts/dev.sh counters` measures four loops. Measured for #31 with one sequential client:
+6.0 per request with `LOOPS=1`, as before; 7.4 (`state-304`) and 7.1 (page) with `LOOPS=4`, the extra
+`accept4` and `epoll_wait` (0.6 to 0.7 of each) being a loop woken for a connection another loop took
+first (docs/EVENT_LOOP.md, "Several loops").
+
 `strace` must be installed, and because `kernel.yama.ptrace_scope` is usually 1 it can only trace a
 program it started itself, which is what the command does. **Without `strace` these rows are `na`.**
 To have them locally, the owner installs it once (`sudo pacman -S strace`, or
