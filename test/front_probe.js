@@ -115,6 +115,13 @@
   f.inner = 0; q.value = 'a'; q.dispatchEvent(new Event('input'));
   res.inner_key = f.inner;
   q.value = ''; q.dispatchEvent(new Event('input'));
+  // The first row survives a letter that still matches it (its start number's first digit)
+  // and the clearing of the box: rows are kept, not rebuilt.
+  const first = sel('#people li:not(.none)');
+  first.__m = 1;
+  q.value = first.querySelector('b').textContent[0]; q.dispatchEvent(new Event('input'));
+  q.value = ''; q.dispatchEvent(new Event('input'));
+  res.row_kept = sel('#people li:not(.none)').__m === 1;
 
   f.inner = 0; await openDialog();
   res.inner_dialog = f.inner;
