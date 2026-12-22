@@ -3,10 +3,10 @@
 //! Suggested reading order: main.rs -> pool.rs -> http.rs -> router.rs -> assets.rs
 //! -> store.rs -> citizens.rs -> model.rs -> receipt.rs -> qr.rs -> jmbg.rs -> date.rs -> crypto.rs
 
-mod accounts;
 // `unsafe` is allowed in exactly one module, `sys`, where the hand-written system calls live.
 #![deny(unsafe_code)]
 
+mod accounts;
 mod assets;
 mod citizens;
 // Used by the readiness loop (#28); until then only its unit tests use it.
