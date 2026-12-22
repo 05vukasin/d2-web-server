@@ -49,11 +49,15 @@ class Server:
     def env(self, extra_env=None):
         return {"ADDR": f"127.0.0.1:{self.port}", "DATA": str(self.data), "PATH": "/usr/bin:/bin", **(extra_env or {})}
 
-    def start(self, extra_env=None, preexec_fn=None):
-        """`preexec_fn` runs in the child before the server starts, e.g. to lower a limit."""
+    def start(self, extra_env=None, preexec_fn=None, log=None):
+        """`preexec_fn` runs in the child before the server starts, e.g. to lower a limit.
+        `log`, a path: the server's standard output and error are appended to that file."""
         env = self.env(extra_env)
-        self.proc = subprocess.Popen([str(self.binary)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        out = open(log, "ab") if log else subprocess.DEVNULL
+        self.proc = subprocess.Popen([str(self.binary)], env=env, stdout=out, stderr=out,
                                      preexec_fn=preexec_fn)
+        if log:
+            out.close()  # the child has its own copy of the descriptor
         for _ in range(100):
             try:
                 socket.create_connection(("127.0.0.1", self.port), timeout=0.2).close()
@@ -360,6 +364,8 @@ def run(srv):
 
     section_clock(srv, code_103, people)
 
+    section_accounts(srv, people)
+
     section_out_of_fds(srv.binary)
 
     loadgen_checks(srv, Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / ".bin" / "server").resolve().parent / "loadgen")
@@ -507,6 +513,192 @@ def section_clock(srv, petar_code, people):
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
     check("a malformed FAKE_NOW stops the server with exit code 2", p.returncode == 2, p.returncode)
 
+    srv.start()
+
+
+def section_accounts(srv, people):
+    """User accounts (sign-up, log-in, sessions) and registering while logged in. Uses people[70]
+    to people[79], the half marathon and the 10 km race (the marathon is full by now). Every
+    sign-up and log-in costs one password hash, so accounts are made once and reused.
+
+    The server runs with its output going to a file, so the checks can show that no password,
+    no username and no JMBG ever reaches a log line."""
+    print("accounts")
+    log = srv.data / "server-output.log"
+    srv.stop()
+    srv.start(log=log)
+    answers = []  # every answer body of this section, searched for the passwords at the end
+
+    def call(method, path, form=None, session=None, cookie=None):
+        headers = {}
+        if session is not None:
+            headers["Cookie"] = "s=" + session
+        if cookie is not None:
+            headers["Cookie"] = cookie
+        status, h, body = srv.request(method, path, form, headers)
+        answers.append(body)
+        is_json = h.get("content-type", "").startswith("application/json")
+        return status, h, (json.loads(body) if is_json else body)
+
+    def session_of(h):
+        """`s=<token>; HttpOnly; ...` -> `<token>`"""
+        return h.get("set-cookie", "").split(";")[0].removeprefix("s=")
+
+    def person(i, username, password):
+        p = people[i]
+        return {"username": username, "password": password, "name": p["name"], "jmbg": p["jmbg"],
+                "email": f"runner{i}@example.rs"}
+
+    pw_a, pw_b = "correct horse 70", "battery staple 74"
+    a = person(70, "Runner_A", pw_a)
+    b = person(74, "runner_b", pw_b)
+
+    status, _, d = call("POST", "/api/account/register", {**a, "username": "ab"})
+    check("account: a short username is rejected", (status, d) == (400, {"error": "bad_username"}), (status, d))
+    status, _, d = call("POST", "/api/account/register", {**a, "password": "short"})
+    check("account: a short password is rejected", (status, d) == (400, {"error": "bad_password"}), (status, d))
+    status, _, d = call("POST", "/api/account/register", {**a, "name": people[71]["name"]})
+    check("account: a wrong name for the JMBG is rejected", (status, d) == (403, {"error": "name_mismatch"}), (status, d))
+
+    _, h_before, state_before = srv.request("GET", "/api/state")
+    status, h, d = call("POST", "/api/account/register", a)
+    session_a = session_of(h)
+    check("account: sign-up succeeds and logs in at once",
+          status == 201 and d == {"account": {"username": "runner_a", "name": people[70]["name"]}} and len(session_a) == 32
+          and call("GET", "/api/account/me", session=session_a)[0] == 200, (status, d, h.get("set-cookie")))
+    attrs = [x.strip() for x in h.get("set-cookie", "").split(";")[1:]]
+    check("account: the session cookie is HttpOnly, SameSite=Strict and limited to /api/account",
+          sorted(attrs) == sorted(["HttpOnly", "SameSite=Strict", "Path=/api/account", "Max-Age=604800"]), attrs)
+    check("account: answers are never cached", h.get("cache-control") == "no-store", h.get("cache-control"))
+    _, h_after, state_after = srv.request("GET", "/api/state")
+    check("account: nothing about accounts is in the public state",
+          h_after.get("etag") == h_before.get("etag") and state_after == state_before
+          and b"runner_a" not in state_after.lower() and b"runner70" not in state_after,
+          (h_before.get("etag"), h_after.get("etag")))
+
+    status, _, d = call("POST", "/api/account/register", {**person(71, "RUNNER_a", "another one 71")})
+    check("account: the same username in other letter case is taken", (status, d) == (409, {"error": "username_taken"}), (status, d))
+    status, _, d = call("POST", "/api/account/register", {**a, "username": "runner_a2"})
+    check("account: the same JMBG under another username is taken", (status, d) == (409, {"error": "jmbg_taken"}), (status, d))
+
+    results = []
+
+    def sign_up(i):
+        results.append(call("POST", "/api/account/register", person(i, "same_moment", f"password {i}"))[:3:2])
+
+    threads = [threading.Thread(target=sign_up, args=(i,)) for i in (72, 73)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    codes = sorted(r[0] for r in results)
+    check("account: two sign-ups at once for one username, exactly one succeeds",
+          codes == [201, 409] and {"error": "username_taken"} in [r[1] for r in results], results)
+
+    status, _, d = call("GET", "/api/account/me")
+    check("account: me without a session answers 401", (status, d) == (401, {"error": "no_session"}), (status, d))
+    status, _, d = call("GET", "/api/account/me", session="0" * 32)
+    check("account: an unknown session answers 401", (status, d) == (401, {"error": "no_session"}), (status, d))
+    status, _, d = call("GET", "/api/account/me", session=session_a)
+    check("account: me names the logged-in user",
+          status == 200 and d.get("account") == {"username": "runner_a", "name": people[70]["name"]}
+          and d.get("registrations") == [], (status, d))
+
+    wrong = call("POST", "/api/account/login", {"username": "runner_a", "password": pw_a + "!"})
+    check("account: a wrong password is refused", wrong[0] == 403 and wrong[2] == {"error": "bad_login"}, wrong[::2])
+    unknown = call("POST", "/api/account/login", {"username": "nobody_here", "password": pw_a})
+    check("account: an unknown user is refused with the same code",
+          (unknown[0], unknown[2]) == (wrong[0], wrong[2]) and answers[-1] == answers[-2], (unknown[::2], wrong[::2]))
+    by_email = call("POST", "/api/account/login", {"username": a["email"], "password": pw_a})
+    check("account: an e-mail address in place of the username is refused with the same code",
+          (by_email[0], by_email[2]) == (wrong[0], wrong[2]), by_email[::2])
+
+    status, h, d = call("POST", "/api/account/login", {"username": "  RUNNER_A ", "password": pw_a})
+    session_a2 = session_of(h)
+    status_me, _, me = call("GET", "/api/account/me", session=session_a2)
+    check("account: log in gives a working session",
+          status == 200 and d.get("account", {}).get("username") == "runner_a" and session_a2 != session_a
+          and status_me == 200 and me.get("account", {}).get("username") == "runner_a", (status, d, status_me))
+    status, h, d = call("POST", "/api/account/logout", session=session_a2)
+    after = call("GET", "/api/account/me", session=session_a2)[0]
+    check("account: log out ends the session on the server",
+          (status, d) == (200, {"ok": True}) and "Max-Age=0" in h.get("set-cookie", "") and after == 401,
+          (status, d, h.get("set-cookie"), after))
+    status, _, d = call("POST", "/api/account/logout")
+    check("account: log out without a session still answers 200", (status, d) == (200, {"ok": True}), (status, d))
+
+    status, _, d = call("POST", "/api/account/reg", {"race": "21", "shirt": "L"})
+    check("account: reg without a session answers 401", (status, d) == (401, {"error": "no_session"}), (status, d))
+    status, h, d = call("POST", "/api/account/reg", {"race": "21", "shirt": "L"}, session=session_a)
+    reg_a = (d or {}).get("registration", {})
+    receipt_a = (d or {}).get("receipt", "")
+    check("account: registration needs only race and shirt",
+          status == 201 and reg_a.get("race") == "21" and reg_a.get("name") == people[70]["name"]
+          and people[70]["jmbg"] in receipt_a and a["email"] in receipt_a and "Kod za otkazivanje" not in receipt_a
+          and "code" not in d and "set-cookie" not in h, (status, d))
+    status, _, d = call("POST", "/api/account/reg", {"race": "10", "shirt": "L"}, session=session_a)
+    check("account: one registration per day also holds when logged in", (status, d) == (409, {"error": "day_taken"}), (status, d))
+    status, _, d = call("POST", "/api/account/reg", {"race": "5", "shirt": "L"}, session=session_a)
+    check("account: an unknown race is rejected", (status, d) == (400, {"error": "bad_race"}), (status, d))
+    status, _, d = call("POST", "/api/account/reg", {"race": "42", "shirt": "L"}, session=session_a)
+    check("account: a full race is refused when logged in", (status, d) == (409, {"error": "full"}), (status, d))
+    status, _, d = call("GET", "/api/account/me", session=session_a)
+    regs = (d or {}).get("registrations", [])
+    check("account: me lists own registrations with status",
+          status == 200 and [(r["num"], r["status"]) for r in regs] == [(reg_a.get("num"), "open")]
+          and regs[0].get("qr") == reg_a.get("qr") and len(reg_a.get("qr", "")) == 126, (status, d))
+
+    # B registers without an account first, then signs up with the same JMBG and e-mail.
+    status, _, d = call("POST", "/api/register", {"name": b["name"], "jmbg": b["jmbg"], "email": b["email"],
+                                                  "race": "10", "shirt": "S"})
+    num_b = (d or {}).get("registration", {}).get("num")
+    status, h, _ = call("POST", "/api/account/register", b)
+    session_b = session_of(h)
+    status_me, _, d = call("GET", "/api/account/me", session=session_b)
+    nums_b = [r["num"] for r in (d or {}).get("registrations", [])]
+    check("account: a registration made earlier without an account appears in me",
+          status == 201 and status_me == 200 and nums_b == [num_b], (status, status_me, nums_b, num_b))
+    check("account: one account does not see another account's registrations",
+          reg_a.get("num") not in nums_b, nums_b)
+    # B's session cannot cancel A's registration: the cancel path knows only codes and p-cookies,
+    # and an account registration has no code (`-` is not a token whose hash anything matches).
+    tries = [call("POST", "/api/mine/cancel", {"num": reg_a.get("num")}, session=session_b)[0],
+             call("POST", "/api/mine/cancel", {"num": reg_a.get("num"), "code": "-"}, session=session_b)[0],
+             call("POST", "/api/mine/cancel", {"num": reg_a.get("num")},
+                  cookie=f"s={session_b}; p{reg_a.get('num')}=-")[0]]
+    still = [r["num"] for r in call("GET", "/api/account/me", session=session_a)[2].get("registrations", [])]
+    check("account: another account cannot cancel the registration",
+          tries == [403, 403, 403] and still == [reg_a.get("num")], (tries, still))
+
+    status, _, _ = call("POST", "/api/account/me")
+    status2, _, _ = call("GET", "/api/account/nothing")
+    check("account: a wrong method answers 405 and an unknown path 404", (status, status2) == (405, 404), (status, status2))
+
+    journal = (srv.data / "registrations.log").read_bytes()
+    passwords = [pw_a, pw_b, pw_a + "!", "another one 71", "password 72", "password 73"]
+    check("account: the password is not in the journal",
+          journal.count(b"\nA\t") >= 3 and not any(p.encode() in journal for p in passwords),
+          [p for p in passwords if p.encode() in journal])
+    check("account: no answer contains a password",
+          not any(p.encode() in body for body in answers for p in passwords))
+
+    print("accounts after a restart")
+    srv.stop()
+    srv.start(log=log)
+    status, _, d = call("GET", "/api/account/me", session=session_a)
+    check("account: sessions end with the server", (status, d) == (401, {"error": "no_session"}), (status, d))
+    status, h, d = call("POST", "/api/account/login", {"username": "runner_a", "password": pw_a})
+    status_me, _, me = call("GET", "/api/account/me", session=session_of(h))
+    check("account: log in works after a restart",
+          status == 200 and status_me == 200 and [r["num"] for r in me.get("registrations", [])] == [reg_a.get("num")],
+          (status, d, status_me))
+    status, _, d = call("POST", "/api/account/register", person(75, "runner_a", "yet another 75"))
+    check("account: the username is still taken after a restart", (status, d) == (409, {"error": "username_taken"}), (status, d))
+
+    srv.stop()
+    output = log.read_bytes()
+    secrets = passwords + ["yet another 75", "runner_a", "runner_b", "same_moment", people[70]["jmbg"], people[74]["jmbg"]]
+    check("account: no password, username or JMBG reaches the server's output",
+          b"accounts" in output and not any(x.encode() in output for x in secrets),
+          [x for x in secrets if x.encode() in output])
     srv.start()
 
 

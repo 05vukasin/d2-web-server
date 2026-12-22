@@ -7,7 +7,7 @@ use crate::http::{Body, Reply, Request, Response};
 use crate::model::{Race, Registration, Shirt};
 use crate::prepared::Set;
 use crate::store::{json_escape, valid_email, App, NewRegistration, Rejection};
-use crate::{date, jmbg, qr, receipt};
+use crate::{account_api, date, jmbg, qr, receipt};
 
 /// A GET for a target in the current set of prepared responses (`/`, `/api/state`)
 /// is answered with bytes built in advance: `pick` chooses the 304 or the full response.
@@ -27,6 +27,8 @@ pub fn route<'a>(req: &Request, app: &App, set: &'a Set) -> Reply<'a> {
 
 fn dynamic(req: &Request, app: &App) -> Response {
     match (req.method.as_str(), req.path.as_str()) {
+        // Everything about user accounts lives in its own module.
+        (_, path) if path.starts_with("/api/account/") => account_api::route(req, app, path),
         ("POST", "/api/register") => register(req, app),
         ("POST", "/api/lookup") => lookup(req, app),
         ("GET", "/api/mine") => mine(req, app),
@@ -40,15 +42,16 @@ fn dynamic(req: &Request, app: &App) -> Response {
     }
 }
 
-fn fail(rejection: Rejection) -> Response {
+pub(crate) fn fail(rejection: Rejection) -> Response {
     Response::json(rejection.0, format!(r#"{{"error":"{}"}}"#, rejection.1))
 }
 
 /// One registration as JSON. `own` is true only when the answer goes to the device that holds
-/// the registration's cookie (the 201 answer to registering and `GET /api/mine`): only then does
+/// the registration's cookie (the 201 answer to registering and `GET /api/mine`), or to the
+/// logged-in account that owns it (`/api/account/...`): only then does
 /// it end with `"qr"`, the QR matrix from `qr::code`. The matrix encodes the payment reference,
 /// so `POST /api/lookup`, which needs only a JMBG and an e-mail, never gets it.
-fn registration_json(r: &Registration, now: i64, own: bool) -> String {
+pub(crate) fn registration_json(r: &Registration, now: i64, own: bool) -> String {
     let mut json = format!(
         r#"{{"num":{},"name":"{}","race":"{}","shirt":"{}","fee":{},"ref":"{}","status":"{}""#,
         r.num,
@@ -67,7 +70,7 @@ fn registration_json(r: &Registration, now: i64, own: bool) -> String {
     json
 }
 
-fn list_json(regs: &[Registration], own: bool) -> String {
+pub(crate) fn list_json(regs: &[Registration], own: bool) -> String {
     let now = date::now();
     let items: Vec<String> = regs.iter().map(|r| registration_json(r, now, own)).collect();
     format!("[{}]", items.join(","))

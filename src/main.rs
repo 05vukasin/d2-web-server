@@ -6,6 +6,7 @@
 // `unsafe` is allowed in exactly one module, `sys`, where the hand-written system calls live.
 #![deny(unsafe_code)]
 
+mod account_api;
 mod accounts;
 // Test build only: a counting allocator. `unsafe impl GlobalAlloc` cannot be written without
 // `unsafe`, so this module is the second exception to the rule above (docs/COUNTERS.md).
@@ -31,6 +32,7 @@ mod qr;
 mod receipt;
 mod request;
 mod router;
+mod sessions;
 mod store;
 #[allow(unsafe_code)]
 mod sys;

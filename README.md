@@ -58,6 +58,12 @@ python3 test/fill.py empty    # cancel what the script registered
   printed on the receipt, until 48 hours before the start.
 - MOJE PRIJAVE (also `/#moje`) lists a person's registrations by JMBG and e-mail, each with its
   status: in processing, locked in the last 48 hours, or finished.
+- User accounts (server side; the page's views come later): sign-up with username, password,
+  name, JMBG and e-mail, log-in with username and password, then registering by choosing only the
+  race and the shirt size. No two accounts share a username (in any letter case) or a JMBG.
+  Passwords are stored only as a salted PBKDF2-HMAC-SHA256 hash (600,000 rounds), accounts are
+  in the journal and survive a restart, sessions live in memory and do not. The session cookie
+  `s` is `HttpOnly; SameSite=Strict; Path=/api/account`, and the server keeps only its SHA-256.
 - Everything survives a restart: each change is appended to a checksummed journal in one write
   and fdatasynced before the state in memory changes and the client gets its answer.
 - One server per data folder: at start the server takes an exclusive lock (`flock`) on the data
@@ -79,6 +85,7 @@ python3 test/fill.py empty    # cancel what the script registered
 | `src/router.rs` | routes and the JSON API |
 | `src/assets.rs` | the front end, compiled into the binary |
 | `src/store.rs` | in-memory state, journal, the rules that need a lock |
+| `src/accounts.rs`, `src/sessions.rs`, `src/account_api.rs` | user accounts and password hashing, log-in sessions in memory, the `/api/account/` endpoints |
 | `src/citizens.rs` | citizens database: small CSV plus a 3-bytes-per-person binary file |
 | `src/journal.rs` | the journal: record format, scanner, opening with repair of an unfinished last record, appending |
 | `src/crc32.rs` | CRC-32, the checksum at the end of every journal line |
@@ -113,6 +120,13 @@ python3 test/fill.py empty    # cancel what the script registered
 | `GET /api/mine/receipt/<num>` | the receipt as a text file |
 | `POST /api/lookup` (`jmbg, email`) | all registrations of one person, with status (`open`, `locked`, `finished`); `400 bad_jmbg` / `bad_email` for a malformed field |
 | `POST /api/lookup` (`jmbg, email`) | all registrations of one person, with status (without `qr`) |
+| `POST /api/account/register` (`username, password, name, jmbg, email`) | `201 {"account":{"username","name"}}` and the session cookie; `400 bad_username` / `bad_password` / `bad_jmbg` / `bad_email`, `403 unknown_citizen` / `name_mismatch`, `409 username_taken` / `jmbg_taken`, `503 accounts_full` |
+| `POST /api/account/login` (`username, password`) | `200`, the same body and the session cookie; `403 bad_login` for an unknown user and a wrong password alike |
+| `POST /api/account/logout` | always `200 {"ok":true}`; ends the session and deletes the cookie |
+| `GET /api/account/me` | `{"account":{...},"registrations":[...]}`: every registration with the account's JMBG and e-mail, with `qr`; `401 no_session` without a valid session |
+| `POST /api/account/reg` (`race, shirt`) | `201 {"registration":{...},"receipt":"..."}` with JMBG, name and e-mail from the account and no cancellation code; `401 no_session`, `400 bad_race` / `bad_shirt`, `409 closed` / `full` / `day_taken` |
+
+Every answer under `/api/account/` carries `Cache-Control: no-store`.
 
 Errors are JSON with a short code, for example `{"error":"day_taken"}`; the front end turns codes
 into Serbian text. The user interface is in Serbian; code, comments and documentation are in English.

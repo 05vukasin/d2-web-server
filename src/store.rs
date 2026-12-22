@@ -6,10 +6,12 @@ use std::io;
 use std::path::Path;
 use std::sync::{Mutex, RwLock};
 
+use crate::accounts::{self, Account};
 use crate::citizens::Citizens;
 use crate::journal::{Event, Journal, Opened};
 use crate::model::{Race, Registration, Shirt};
 use crate::prepared::{Entry, Published, Set, Wire};
+use crate::sessions::Sessions;
 use crate::{assets, crypto, date, jmbg};
 
 /// A request refused by a business rule: HTTP status and a short code.
@@ -21,6 +23,8 @@ struct State {
     /// Where the search for the next start number begins, per race. Numbers go up inside the
     /// race's block of 99 and wrap to its start; `next_number` skips numbers still in use.
     next: [u16; 3],
+    /// User accounts, in the order they were made; ids go up by one. Never in the public state.
+    accounts: Vec<Account>,
 }
 
 pub struct App {
@@ -33,6 +37,13 @@ pub struct App {
     /// Every caller of `log` already holds the state write lock, so this mutex is never
     /// contended. It is here only because it lets `App` hand out `&mut Journal` through `&self`.
     journal: Mutex<Journal>,
+    /// Who is logged in. Only in memory: a restart ends every session.
+    sessions: Sessions,
+    /// Held while a password is hashed, so at most one hash runs at a time. A hash costs a few
+    /// hundred milliseconds of CPU on purpose; without this, a burst of log-ins could keep every
+    /// core busy. It is never held together with the state lock, so registrations and the
+    /// public state never wait for a hash.
+    hash_gate: Mutex<()>,
 }
 
 pub struct NewRegistration<'a> {
@@ -54,22 +65,30 @@ impl App {
         let citizens = Citizens::open(dir)?;
 
         let Opened { journal, header, records } = Journal::open(dir)?;
-        let mut state = State { regs: Vec::new(), next: header.next };
+        let mut state = State { regs: Vec::new(), next: header.next, accounts: Vec::new() };
         for record in &records {
             state.apply(&record.event);
         }
         let (extra, big) = citizens.counts();
         println!(
-            "Citizens: {} from citizens.csv, {} from citizens.bin. Journal {}: version {}, {} registrations",
+            "Citizens: {} from citizens.csv, {} from citizens.bin. Journal {}: version {}, {} registrations, {} accounts",
             extra,
             big,
             journal.id(),
             journal.seq(),
-            state.regs.len()
+            state.regs.len(),
+            state.accounts.len()
         );
 
         let published = Published::new(prepare(&state, journal.seq()));
-        Ok(App { citizens, state: RwLock::new(state), published, journal: Mutex::new(journal) })
+        Ok(App {
+            citizens,
+            state: RwLock::new(state),
+            published,
+            journal: Mutex::new(journal),
+            sessions: Sessions::new(),
+            hash_gate: Mutex::new(()),
+        })
     }
 
     /// A change goes to disk first (one write, then fdatasync) and only then takes effect.
@@ -103,13 +122,7 @@ impl App {
         if !valid_email(email) {
             return Err(Rejection(400, "bad_email"));
         }
-        let Some((first, last)) = self.citizens.lookup(jmbg) else {
-            return Err(Rejection(403, "unknown_citizen"));
-        };
-        let typed = new.name.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
-        if typed != format!("{} {}", first, last).to_lowercase() {
-            return Err(Rejection(403, "name_mismatch"));
-        }
+        let (first, last) = self.check_citizen(jmbg, new.name)?;
         if !new.race.is_open(now) {
             return Err(Rejection(409, "closed"));
         }
@@ -119,18 +132,8 @@ impl App {
             return Err(Rejection(500, "storage"));
         };
 
-        // 2) One lock covers both the check and the write, so two clients
-        //    can never take the same last place.
-        let mut state = self.state.write().unwrap();
-        if state.taken(new.race) >= new.race.capacity() {
-            return Err(Rejection(409, "full"));
-        }
-        if state.regs.iter().any(|r| r.jmbg == jmbg && r.race.day() == new.race.day()) {
-            return Err(Rejection(409, "day_taken"));
-        }
-
         let reg = Registration {
-            num: state.next_number(new.race),
+            num: 0, // chosen by `add`, under the lock
             race: new.race,
             shirt: new.shirt,
             jmbg: jmbg.to_string(),
@@ -141,11 +144,38 @@ impl App {
             token_hash: crypto::sha256_hex(token.as_bytes()),
             pay_ref: pay_ref.to_uppercase(),
         };
+        Ok((self.add(reg)?, token))
+    }
 
+    /// The person behind a JMBG, if the typed name is theirs: (first name, last name) as the
+    /// citizens database spells them. Case and extra spaces in the typed name do not matter.
+    fn check_citizen(&self, jmbg: &str, typed: &str) -> Result<(String, String), Rejection> {
+        let Some((first, last)) = self.citizens.lookup(jmbg) else {
+            return Err(Rejection(403, "unknown_citizen"));
+        };
+        let typed = typed.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+        if typed != format!("{} {}", first, last).to_lowercase() {
+            return Err(Rejection(403, "name_mismatch"));
+        }
+        Ok((first, last))
+    }
+
+    /// The part of registering that needs the state: a free place, the one-race-per-day rule and
+    /// a start number. One write lock covers both the checks and the write, so two clients can
+    /// never take the same last place. `reg` is complete except for its number.
+    fn add(&self, mut reg: Registration) -> Result<Registration, Rejection> {
+        let mut state = self.state.write().unwrap();
+        if state.taken(reg.race) >= reg.race.capacity() {
+            return Err(Rejection(409, "full"));
+        }
+        if state.regs.iter().any(|r| r.jmbg == reg.jmbg && r.race.day() == reg.race.day()) {
+            return Err(Rejection(409, "day_taken"));
+        }
+        reg.num = state.next_number(reg.race);
         if self.commit(&mut state, &Event::Registered(reg.clone())).is_err() {
             return Err(Rejection(500, "storage"));
         }
-        Ok((reg, token))
+        Ok(reg)
     }
 
     /// Cancelling needs the right token and is allowed until 48 hours before the start.
@@ -187,9 +217,182 @@ impl App {
             .cloned()
             .collect()
     }
+
+    // ---------------------------------------------------------------------------------------
+    // Accounts and sessions
+
+    /// Sign-up. On success the account is in the journal and the user is logged in: the answer
+    /// carries the new session's token. The checks come in the order the API documents them.
+    pub fn create_account(
+        &self,
+        username: &str,
+        password: &str,
+        name: &str,
+        jmbg: &str,
+        email: &str,
+    ) -> Result<(Account, String), Rejection> {
+        // 1) Checks that need no lock.
+        let Some(username) = accounts::normal_username(username) else {
+            return Err(Rejection(400, "bad_username"));
+        };
+        if !accounts::valid_password(password) {
+            return Err(Rejection(400, "bad_password"));
+        }
+        let jmbg = jmbg.trim();
+        if jmbg::birth_date(jmbg).is_none() {
+            return Err(Rejection(400, "bad_jmbg"));
+        }
+        let email = email.trim();
+        if !valid_email(email) {
+            return Err(Rejection(400, "bad_email"));
+        }
+        let (first, last) = self.check_citizen(jmbg, name)?;
+
+        // 2) A quick look under the read lock: a taken username or JMBG is refused before we
+        //    spend a password hash on it. This is only an early answer; step 4 decides.
+        self.state.read().unwrap().can_add_account(&username, jmbg)?;
+
+        // 3) The expensive part, with no state lock held: everybody else keeps registering
+        //    and reading the state while this runs.
+        let Ok(salt) = crypto::random_hex(16) else {
+            return Err(Rejection(500, "storage"));
+        };
+        let hash = {
+            let _gate = self.hash_gate.lock().unwrap(); // hashing cannot panic, so never poisoned
+            accounts::hash_password(password, &salt, accounts::PBKDF2_ROUNDS)
+        };
+
+        // 4) The write lock covers the final checks and the write together, so of two sign-ups
+        //    for one username (or one JMBG) arriving at the same moment exactly one wins.
+        let mut state = self.state.write().unwrap();
+        state.can_add_account(&username, jmbg)?;
+        let account = Account {
+            id: state.accounts.last().map_or(1, |a| a.id + 1),
+            username,
+            salt,
+            rounds: accounts::PBKDF2_ROUNDS,
+            hash,
+            jmbg: jmbg.to_string(),
+            first,
+            last,
+            email: email.to_string(),
+            created: date::now(),
+        };
+        if self.commit(&mut state, &Event::AccountCreated(account.clone())).is_err() {
+            return Err(Rejection(500, "storage"));
+        }
+        drop(state);
+        // The account is stored. If no session can be made (no random bytes), the user can
+        // still log in a moment later.
+        let Ok(token) = self.sessions.create(account.id, date::now()) else {
+            return Err(Rejection(500, "storage"));
+        };
+        Ok((account, token))
+    }
+
+    /// Log-in. An unknown username and a wrong password give the same answer after the same
+    /// work (one full password hash), so the answer and its timing do not tell which usernames
+    /// exist.
+    pub fn login(&self, username: &str, password: &str) -> Result<(Account, String), Rejection> {
+        // Copy the account out, so no lock is held while hashing. A username that cannot exist
+        // (wrong format) is treated exactly like an unknown one.
+        let found = accounts::normal_username(username).and_then(|name| {
+            let state = self.state.read().unwrap();
+            state.accounts.iter().find(|a| a.username == name).cloned()
+        });
+        // Without an account we hash against a made-up one that no password matches: its stored
+        // hash (64 zeros) is not a real PBKDF2 result we could ever produce.
+        let account = found.clone().unwrap_or_else(|| Account {
+            id: 0,
+            username: String::new(),
+            salt: "0".repeat(32),
+            rounds: accounts::PBKDF2_ROUNDS,
+            hash: "0".repeat(64),
+            jmbg: String::new(),
+            first: String::new(),
+            last: String::new(),
+            email: String::new(),
+            created: 0,
+        });
+        // A password longer than any valid one is not hashed as it is (sign-up would never have
+        // accepted it), but the same amount of work is still done.
+        let typed = if accounts::valid_password(password) { password } else { "" };
+        let matches = {
+            let _gate = self.hash_gate.lock().unwrap(); // hashing cannot panic, so never poisoned
+            accounts::password_matches(&account, typed)
+        };
+        match found {
+            Some(account) if matches && typed == password => {
+                let Ok(token) = self.sessions.create(account.id, date::now()) else {
+                    return Err(Rejection(500, "storage"));
+                };
+                Ok((account, token))
+            }
+            _ => Err(Rejection(403, "bad_login")),
+        }
+    }
+
+    /// The account a session token belongs to, if the session is live.
+    pub fn account_for(&self, token: &str) -> Option<Account> {
+        let id = self.sessions.account(token, date::now())?;
+        let state = self.state.read().unwrap();
+        state.accounts.iter().find(|a| a.id == id).cloned()
+    }
+
+    /// Ends a session. An unknown token is ignored.
+    pub fn logout(&self, token: &str) {
+        self.sessions.end(token);
+    }
+
+    /// Registration for a logged-in user: only race and shirt are chosen; the JMBG, the name and
+    /// the e-mail come from the account. There is no cancellation token (`token_hash` is `-`,
+    /// which no token hashes to): the account itself is the proof of ownership.
+    pub fn register_for_account(&self, account: &Account, race: Race, shirt: Shirt) -> Result<Registration, Rejection> {
+        let now = date::now();
+        if !race.is_open(now) {
+            return Err(Rejection(409, "closed"));
+        }
+        let Ok(pay_ref) = crypto::random_hex(4) else {
+            return Err(Rejection(500, "storage"));
+        };
+        self.add(Registration {
+            num: 0, // chosen by `add`, under the lock
+            race,
+            shirt,
+            jmbg: account.jmbg.clone(),
+            first: account.first.clone(),
+            last: account.last.clone(),
+            email: account.email.clone(),
+            created: now,
+            token_hash: "-".to_string(),
+            pay_ref: pay_ref.to_uppercase(),
+        })
+    }
+
+    /// Every registration the account owns (`Account::owns`), including ones made before the
+    /// account existed under the same JMBG and e-mail.
+    pub fn owned_by(&self, account: &Account) -> Vec<Registration> {
+        let state = self.state.read().unwrap();
+        state.regs.iter().filter(|r| account.owns(r)).cloned().collect()
+    }
 }
 
 impl State {
+    /// Whether one more account with this username and JMBG may be added. Called twice by
+    /// `create_account`: first under the read lock, then again under the write lock.
+    fn can_add_account(&self, username: &str, jmbg: &str) -> Result<(), Rejection> {
+        if self.accounts.iter().any(|a| a.username == username) {
+            return Err(Rejection(409, "username_taken"));
+        }
+        if self.accounts.iter().any(|a| a.jmbg == jmbg) {
+            return Err(Rejection(409, "jmbg_taken"));
+        }
+        if self.accounts.len() >= accounts::MAX_ACCOUNTS {
+            return Err(Rejection(503, "accounts_full"));
+        }
+        Ok(())
+    }
+
     fn taken(&self, race: Race) -> usize {
         self.regs.iter().filter(|r| r.race == race).count()
     }
@@ -211,6 +414,8 @@ impl State {
         match event {
             Event::Registered(reg) => self.apply_add(reg.clone()),
             Event::Cancelled { num, .. } => self.regs.retain(|r| r.num != *num),
+            // Nothing public changes; the account only becomes known to `login`.
+            Event::AccountCreated(account) => self.accounts.push(account.clone()),
         }
     }
 
@@ -342,7 +547,7 @@ mod tests {
 
     #[test]
     fn start_numbers_wrap_and_skip_live_ones() {
-        let mut state = State { regs: Vec::new(), next: Race::ALL.map(Race::first_number) };
+        let mut state = State { regs: Vec::new(), next: Race::ALL.map(Race::first_number), accounts: Vec::new() };
         state.next[Race::Half.idx()] = 199;
         assert_eq!(state.next_number(Race::Half), 199);
         state.apply_add(reg(199, Race::Half));

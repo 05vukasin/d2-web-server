@@ -8,11 +8,14 @@
 //!
 //! `<payload>` is the record's fields joined by TAB, `<crc>` is the CRC-32 of the payload bytes as
 //! exactly 8 lower-case hexadecimal digits. No field may hold a byte below 0x20 or 0x7F, so a TAB
-//! or an LF inside a line is always a separator. Three record types:
+//! or an LF inside a line is always a separator. Four record types:
 //!
 //! - `H`, version, journal id, base_seq, next start number of race 0, 1, 2: the first line, once.
 //! - `R`, seq, then the ten fields of `Registration::journal_fields`.
 //! - `C`, seq, start number, time of the cancellation.
+//! - `A`, seq, then the ten fields of `Account::journal_fields`: a new user account. It holds the
+//!   salt and the PBKDF2 hash of the password, never the password itself. It changes nothing in
+//!   the public state, but it is a change all the same and takes a sequence number like any other.
 //!
 //! `seq` is the version of the state a record produces; the first change ever made has seq 1. The
 //! header's `base_seq` is the version described by the "snapshot records": zero or more `R`
@@ -28,6 +31,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
+use crate::accounts::Account;
 use crate::crc32::checksum;
 use crate::crypto;
 use crate::model::{Race, Registration};
@@ -41,6 +45,7 @@ pub const MAX_RECORD: usize = 1024;
 pub enum Event {
     Registered(Registration),
     Cancelled { num: u16, at: i64 },
+    AccountCreated(Account),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -116,6 +121,18 @@ pub fn encode_event(seq: u64, event: &Event) -> io::Result<Vec<u8>> {
             }
             format!("C\t{}\t{}\t{}", seq, num, at)
         }
+        Event::AccountCreated(acc) => {
+            // The same rule as for a registration: no field may hold a TAB, an LF or another
+            // control character, or the line could not be split back into the same fields.
+            let texts = [&acc.username, &acc.salt, &acc.hash, &acc.jmbg, &acc.first, &acc.last, &acc.email];
+            if texts.iter().any(|t| t.bytes().any(|b| b < 0x20 || b == 0x7F)) {
+                return Err(invalid("control character in a field"));
+            }
+            if acc.created < 0 {
+                return Err(invalid("negative time"));
+            }
+            format!("A\t{}\t{}", seq, acc.journal_fields())
+        }
     };
     // Payload, TAB, 8 digits, LF.
     if payload.len() + 10 > MAX_RECORD {
@@ -124,7 +141,7 @@ pub fn encode_event(seq: u64, event: &Event) -> io::Result<Vec<u8>> {
     Ok(finish(payload))
 }
 
-/// The error message never contains the payload: it holds JMBG and e-mail.
+/// The error message never contains the payload: it holds JMBG, e-mail and password hashes.
 fn invalid(msg: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg)
 }
@@ -260,6 +277,21 @@ fn interpret(payload: &[u8], line_no: usize, out: &mut Scan, seqs: &mut SeqCheck
             }
             seqs.accept(seq, false)?;
             out.records.push(Record { seq, event: Event::Cancelled { num, at } });
+            Ok(())
+        }
+        "A" => {
+            if f.len() != 12 {
+                return Err("bad account");
+            }
+            let seq = number(f[1]).ok_or("bad account")?;
+            // Id, rounds and creation time: unsigned numbers, as for a registration.
+            if [f[2], f[5], f[11]].iter().any(|s| number(s).is_none()) {
+                return Err("bad account");
+            }
+            let account = Account::from_journal(&f[2..]).ok_or("bad account")?;
+            // Snapshot records after the header are registrations only, so `false` here.
+            seqs.accept(seq, false)?;
+            out.records.push(Record { seq, event: Event::AccountCreated(account) });
             Ok(())
         }
         _ => Err("unknown record type"),
@@ -605,6 +637,49 @@ mod tests {
             again.extend(encode_record(r));
         }
         assert_eq!(again, bytes);
+    }
+
+    fn account(id: u32) -> Account {
+        Account {
+            id,
+            username: "ana_90".to_string(),
+            salt: "0".repeat(32),
+            rounds: 600_000,
+            hash: "a".repeat(64),
+            jmbg: "0101990715557".to_string(),
+            first: "Ana".to_string(),
+            last: "Petrović".to_string(),
+            email: format!("ana{}example.rs", '@'),
+            created: 1_800_000_000,
+        }
+    }
+
+    /// An account record takes its own sequence number between registrations and is read back
+    /// field by field; a damaged one is refused like any other record.
+    #[test]
+    fn account_record_round_trip() {
+        let mut bytes = encode_header(&header(0));
+        bytes.extend(line(1, Event::Registered(reg(101, Race::Half, "Ana", "Petrović", "a@example.rs"))));
+        bytes.extend(line(2, Event::AccountCreated(account(1))));
+        bytes.extend(line(3, Event::Cancelled { num: 101, at: 1_800_000_600 }));
+        let s = scan(&bytes);
+        assert_eq!(s.verdict, Verdict::Clean);
+        assert_eq!(s.records.len(), 3);
+        match &s.records[1].event {
+            Event::AccountCreated(a) => assert_eq!(a.journal_fields(), account(1).journal_fields()),
+            other => panic!("expected an account, got {:?}", other),
+        }
+        let mut again = encode_header(&header(0));
+        for r in &s.records {
+            again.extend(encode_record(r));
+        }
+        assert_eq!(again, bytes);
+
+        let tabbed = Account { first: "A\tna".to_string(), ..account(2) };
+        assert!(encode_event(4, &Event::AccountCreated(tabbed)).is_err());
+        let mut short = encode_header(&header(0));
+        short.extend(checked("A\t1\t1\tana_90"));
+        assert_eq!(scan(&short).verdict, Verdict::Foreign { line: 2, reason: "bad account" });
     }
 
     #[test]
