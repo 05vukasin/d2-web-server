@@ -12,6 +12,7 @@ mod jmbg;
 mod model;
 mod pool;
 mod receipt;
+mod request;
 mod router;
 mod store;
 
