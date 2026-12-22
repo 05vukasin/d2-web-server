@@ -6,7 +6,7 @@ of the two sections below you follow.
 
 This runbook puts the server that runs in the reference virtual machine (`docs/DEPLOYMENT.md`) on
 the public Internet for a short, deliberate test, and shows how to watch it live with `btop` while
-simulated users use it. The load test itself is #92; this part is the exposure and the watching.
+simulated users use it. The load test itself is part 2, below; this part is the exposure and the watching.
 
 Every step says: the exact command, what it changes, how big a download it is, how to undo it, and
 what you should see. Nothing in this document was run while it was written: the scripts were
@@ -438,3 +438,374 @@ Check, twice in a row: `curl -s -o /dev/null -D- https://marathon.<your domain>/
 15. `argumentParser`, https://raw.githubusercontent.com/aristocratos/btop/v1.3.2/src/btop.cpp: `-h`, `-v`, `-lc`, `-t`, `+t`, `-p`, `-u`, `--utf-force`, `--debug`.
 16. Cloudflare HTTP headers, https://developers.cloudflare.com/fundamentals/reference/http-headers/ (modified 2026-12-08).
 17. ETag headers, https://developers.cloudflare.com/cache/reference/etag-headers/ (modified 2026-09-30).
+
+# The public test, part 2: the online load test
+
+Part 1 opens the public path and shows how to watch it. This part sends simulated visitors through
+it once, from an online service, so that you can watch the small server take them live and say at
+the defence what the test showed and what it did not.
+
+**Who runs what.** Every step below is the owner's: creating the account, pulling the k6 image,
+opening the tunnel, running any test. Nothing in this part was run while it was written: no account
+was created, no service was contacted, no tunnel was opened, no request was sent. The files were
+checked with `bash -n`, `shellcheck`, `node --check` and `D2_DRY_RUN=1` only, and the counter
+parser on copies of the laptop's own `/proc` files. Facts about a service carry their source and the
+date they were read; they change, so the runbook says "check this page before the test" wherever a
+number matters.
+
+The files: `deploy/online-test/visitors.js` (the simulated visitor, read-only) and
+`deploy/online-test/run.sh` (the guards, the run, the kernel counters, the expected ceiling).
+
+## What the result will measure: the path, not the server
+
+```
+k6 load generators --HTTPS--> Cloudflare edge ==tunnel, over the home connection==> cloudflared (laptop) --HTTP--> 10.77.0.2:8080 (guest, 1 vCPU)
+   (Frankfurt)                                 requests come down, answers go UP
+```
+
+A request comes down the home connection to `cloudflared`, which hands it to the guest; the answer
+goes **up** the home connection. So the narrowest part of the path is usually the **upload** speed of
+the household's connection, and every link has its own limit:
+
+| Link | Its limit | How big, as far as is known |
+|---|---|---|
+| the load service | VUs and minutes of the plan | free plan: 500 virtual-user hours a month; per-test limits shown only in the product [18][19][20] |
+| Cloudflare, quick tunnel | 200 requests in flight, then `429` [35] | the smoke test keeps at most 10 in flight |
+| Cloudflare, own zone | its security features may challenge traffic from few addresses | not measured; shown by `403` or challenge pages |
+| `cloudflared` on the laptop | the laptop's CPU and its connections to Cloudflare | not measured; watch it in `btop` |
+| the home uplink | the measured upload speed | a page load sends about 20.2 kB up; 10 Mbit/s carries at most about 60 page loads a second (`run.sh ceiling 10`) |
+| our rate limits | 240 answers at once, then 20 a second, per client address (`docs/HTTP.md`) | each load generator address is one client (next section) |
+| the server on one vCPU | about 30 µs of one core per request, 90 to 95 % of what any program could do, measured locally on the laptop (`docs/PROFILING.md`) | tens of thousands of requests a second; at 100 page loads a second it uses well under 1 % of a core |
+
+The first link that runs out decides the result, and it will very likely **not** be the server. The
+test is still worth doing once: it shows that the whole public path works under load, and reading
+which link gave out is the networking lesson. The number that describes the server comes from the
+local measurements (`docs/BENCHMARKING.md`, `docs/PROFILING.md`, #90).
+
+## Which service
+
+Two candidates were read on 2026-12-22. One is chosen.
+
+**Grafana Cloud k6: chosen.** The test is a script kept in this repository (`visitors.js`), the same
+file runs on the laptop first as a rehearsal, and its report shows status codes, latency and errors
+per kind of request.
+
+| Fact (read 2026-12-22) | Source |
+|---|---|
+| Free plan: "Limited to 500 virtual user hours per month", "No credit card required", community support | [18] |
+| Virtual-user hours = VUs × minutes ÷ 60; 50 VUs for 10 minutes are 8.33 | [21] |
+| Per-test limits (max VUs per test, max test duration) exist, but are **not published** for the free plan; they are shown in the product: Testing & synthetics, Performance, Configuration, Usage, Stack limits. A test over a limit "won't start" | [19][20] |
+| Load zone `amazon:de:frankfurt` exists and is set in `options.cloud.distribution`; the script sets it, because two pages disagree on the default (Columbus [22], Ashburn [23]) | [22][23] |
+| Load generators run on AWS; how many addresses a test uses is **not published** | [24] |
+| `k6 cloud run <script>` uploads and runs the test; it needs `K6_CLOUD_TOKEN` and `K6_CLOUD_STACK_ID`: "Every `k6 cloud` subcommand requires an API token and a configured stack." Whether `-` (standard input) works as the script is not documented, so `run.sh` mounts the file instead | [25] |
+| In the cloud, thresholds are evaluated every 60 s, so `abortOnFail` may act up to 60 s late | [26] |
+| By default only statuses 200 to 399 count as successful (`http_req_failed`); our `204` "nothing new" is a success | [27] (search result of that page; the page itself did not load) |
+| k6 v2.4.0, of 2026-11-12, is the release `run.sh` pins as `grafana/k6:2.4.0`; since v2.0.0 `k6 cloud` alone is deprecated in favour of `k6 cloud run` | [28] |
+| Terms: the Terms of Service (last updated 2026-07-10) forbid "load testing, simulation of, or linking to, the Service without our express written consent" (section 10): that is Grafana's own service, not your target; they also ask you to follow the laws that apply to you. The Master Services Agreement (last updated 2025-09-30) forbids bypassing "any limitations or restrictions placed on the Grafana Product(s)" (2.2(vi)) and lets Grafana close a free account at any time (8.3). Grafana's guide: "Don't load test servers that you don't own." | [29][30][31] |
+
+What the free plan lets you do here: each profile below costs 0.4 to 7.5 of the 500 virtual-user
+hours, so the three profiles together are under 14; the per-test VU and duration limits are the
+ones to read on the Stack limits screen. **Before the test, write them here:**
+
+| Read on (date) | Plan badge | Max VUs per test | Max test duration | VUh left this month |
+|---|---|---|---|---|
+| | | | | |
+
+If the screen shows fewer than 100 VUs per test, `visitors` and `arrivals` will not start (the
+service refuses them [19]); nothing else happens. Lower the `target` and `maxVUs` values in
+`visitors.js` to that number, or run `smoke` only.
+
+**Loader.io: considered, rejected.** Free plan: "10,000 clients / test", "1 target host", "1 min
+tests", "2 urls per test" [36]. It proves that you own the target either by a token file the site
+serves at its root or by a DNS TXT record, and "DNS verification is only available on paid plans"
+[37]. Our server serves no arbitrary files, so the free plan would need a change to the server for
+one service; one minute and two addresses cannot model a visitor who opens the page and then polls.
+
+Not chosen and not read in full, so not recommended: BlazeMeter and Azure Load Testing (the issue's
+table had second-hand or contradictory figures for them).
+
+## What the rules allow
+
+- **Testing a server is allowed only when it is yours** (Grafana's guide [31]; and the law). The
+  server is yours in both variants; the guards of `run.sh` make sure the address is too.
+- **Cloudflare's agreement** (Self-Serve Subscription Agreement, read 2026-12-22) forbids to
+  "create an undue burden on the Services or the networks" (2.2.1(b)) and to use the services "in
+  a manner that violates or is intended to circumvent Service-specific usage limits" (2.2.1(c)), and
+  permits benchmark tests of its services (2.2.2) [32]. The version that takes effect on 2027-01-15
+  has the same clauses [32b]. The service-specific terms for application services (last updated
+  2026-12-14) say nothing about tunnels or load tests [33]. None of these pages says "load testing is
+  allowed"; check [32] again before the test.
+- **Cloudflare's rule for simulated attacks** (source changed 2026-04-15): "You can only launch DDoS
+  attacks against your own Internet properties", provided they "are not shared with other
+  organizations or individuals" and "have been onboarded to Cloudflare in an account under your name
+  or ownership"; "You do not have to obtain permission from Cloudflare" [34]. Our test is not an
+  attack, but this is the closest rule Cloudflare publishes about heavy test traffic.
+- **Quick tunnels** "are for testing and development"; "Each Quick Tunnel supports up to 200
+  in-flight requests. Additional requests return a `429` response" (source changed 2026-12-21) [35].
+  A `trycloudflare.com` address is on Cloudflare's shared domain, not a property of yours.
+
+Therefore, and `run.sh` enforces it:
+
+- **Variant A (quick tunnel): only the `smoke` profile**: 10 visitors, at most 10 requests in
+  flight, about 0.3 requests a second. That is testing, far below the tunnel's limit.
+- **Variant B (named tunnel on your own domain, onboarded to your own free Cloudflare account):
+  `smoke`, `visitors` and `arrivals`**, with the top rate derived from your uplink.
+
+## The rate limits and the test
+
+`#61` and `#62` are merged and on by default. With `TRUSTED_PROXY=10.77.0.1` (part 1, "What
+protects the server today") the server counts each visitor by `CF-Connecting-IP`, so **each load
+generator address is one client**: 240 answers at once, then 20 a second (`docs/HTTP.md`, "Rate
+limits"). A load service sends from a few addresses, and how many is not published [24]. So:
+
+| Profile | Its rate | With the limits on |
+|---|---|---|
+| `smoke` | about 0.3 requests a second | never limited |
+| `visitors` | at most about 3 requests a second in total | never limited, even from one address |
+| `arrivals` | steps of a quarter, a half and all of the top rate | limited **by design** once one address asks more than 20 a second: the first `429` comes about 240 ÷ (rate − 20) seconds into a step above 20 a second (240 ÷ 9 ≈ 27 s at 29 a second from one address). The script counts these as `d2_rate_limited`, the server's report line says `… requests … refused by the rate limits` (`journalctl -u d2`), and more than 5 % failures stop the test by itself |
+
+Without `TRUSTED_PROXY` the whole test is **one** client and everybody else who opens the site
+shares its bucket: set it before the test (`run.sh` tells you what the guest has).
+
+A `429` from our server is a correct result, not a failure of the server: the limiter did what it
+is for. It is then the first link to give out, and the sentence you may say is "our own limit of
+20 answers a second per address stopped the test at about N a second, which means the service used
+about N ÷ 20 addresses".
+
+**`LIMITS=off`, the switch, and its risk.** To see the path's own limit in `arrivals` you may switch
+the limits off for **that one run on variant B only**: add the line `LIMITS=off` to
+`deploy/guest/env`, run `deploy/deploy.sh` (it installs the settings and restarts the service), and
+check `deploy/vm.sh ssh journalctl -u d2 -b | grep 'WARNING: rate limits are off'`. While it is
+off, it is off for **everybody who has the address**, not only for k6, and the connection cap goes
+with it:
+
+- anyone may send registration and look-up guesses as fast as the network carries (with synthetic
+  citizens only, there is no real person to find), create accounts without limit (each about half a
+  second of password hashing, so log-ins of others wait), and write junk into the journal;
+- nothing is at risk on the laptop: the guest has 1 vCPU and 1 GB, and the guard rules still hold.
+
+Keep the window short (`deploy/tunnel.sh named 15`), do not publish the address while it is off,
+remove the line and deploy again **right after the run**, and start from a fresh guest afterwards
+(part 1, "After the test"). Never switch it off for a quick tunnel: `smoke` does not need it.
+
+## The profiles and their cost
+
+The visitor does exactly what the page does, no more (`static/js/state.js`,
+`docs/STATE-PROTOCOL.md` "When the page asks"): one `GET /` with `Accept-Encoding` like a browser
+(the state is embedded in the page, `docs/PAGE.md`; when it is not, one `GET /s`), then
+`GET /s/<version>` 7.5 to 22.5 s later, and after every "nothing new" twice as long, for a visit of
+120 s. It never sends a `POST`: a third-party machine must not change the public state, and form
+data does not belong in a cloud service.
+
+| Profile | What | Requests (about) | Peak rate | Virtual-user hours | Up the home uplink |
+|---|---|---|---|---|---|
+| `smoke` | 10 visitors, 2 min | 50 | 0.3/s | 0.4 | under 1 MB |
+| `visitors` | 0 → 100 visitors in 1 min, 3 min at 100, 30 s down | 750 | about 3/s | 7.5 | about 4 MB |
+| `arrivals` | page loads at P/4, P/2, P a second, each ramped and held 30 s: 3 min 10 s | 95 × P | P/s, P ≤ 100 | at most 5.3 | 95 × P × 20.2 kB: 55 MB at P = 29, 192 MB at P = 100 |
+
+P is half of what the measured upload speed carries, at most 100: `run.sh` computes it from
+`D2_UPLINK_MBIT` and refuses `visitors` and `arrivals` without it. Half, so that the household keeps
+the other half and the test is not cut short by a saturated uplink. **On a metered line or a phone
+hotspot, read the last column first.**
+
+## The limits, in numbers
+
+| | Limit |
+|---|---|
+| Address | only the running quick tunnel's `https://<words>.trycloudflare.com` (from `deploy/tunnel.sh`) or `D2_PUBLIC_HOST` (your own name); anything else is refused |
+| Profile on a quick tunnel | `smoke` only |
+| Tunnel window | `quick 10` for smoke, `named 15` for one run of `visitors` or `arrivals` |
+| Length of a run | fixed by the profile: 2 min, 4.5 min, 3 min 10 s; `run.sh` adds a time limit of the length + 3 min for k6 itself |
+| Top rate | 0.3/s, 3/s, P ≤ 100 page loads a second using at most half the uplink |
+| Data | under 1 MB, about 4 MB, at most 192 MB |
+| Stops by itself | when more than 5 % of requests fail (after the first 20 s; in the cloud evaluated every 60 s [26]) |
+| Runs | one cloud run per profile per sitting; at most three in one sitting |
+
+## One-time setup
+
+1. **The account (owner).** Create a free Grafana Cloud account ([18]; no card is asked for). Open
+   Testing & synthetics, Performance, and fill in the Stack limits table above [20].
+2. **The token (owner).** Create a personal API token for k6 in the same app (Testing & synthetics,
+   Performance, Settings; owner: note the exact place here) and find the stack's ID. Keep both
+   out of every file and every repository; give them to a shell only:
+
+   ```
+   read -rs K6_CLOUD_TOKEN && export K6_CLOUD_TOKEN      # bash: typed, not shown, not in the history
+   read --silent --export K6_CLOUD_TOKEN                 # the same in fish
+   export K6_CLOUD_STACK_ID=<the number>                 # works in both
+   ```
+
+3. **The image (owner).** Check that the pinned tag exists, then pull it once and note its digest:
+
+   ```
+   docker manifest inspect grafana/k6:2.4.0 >/dev/null && echo exists
+   docker pull grafana/k6:2.4.0
+   docker image inspect --format '{{index .RepoDigests 0}}' grafana/k6:2.4.0
+   ```
+
+   Undo: `docker image rm grafana/k6:2.4.0`. If the tag does not exist, take the newest release of
+   https://github.com/grafana/k6/releases that is at least two weeks old, change `IMAGE` in
+   `run.sh`, and say so in the commit.
+4. **The syntax check (owner, offline).** `docker run --rm -i grafana/k6:2.4.0 inspect - < deploy/online-test/visitors.js`
+   prints the options without sending anything (it was not run while this was written: the image
+   was not on the laptop).
+
+## The run, step by step
+
+Tick every line of part 1's "Before you expose anything" first. Then:
+
+1. **Measure the uplink** with any speed test, from the laptop, on the connection the tunnel will
+   use, and write down upload and download in Mbit/s. Then:
+
+   ```
+   deploy/online-test/run.sh ceiling <upload>     # what it carries, the top rate P, the server's share
+   ```
+
+2. **Rehearse without the Internet,** against the guest directly (nothing leaves the laptop):
+
+   ```
+   deploy/online-test/run.sh local http://10.77.0.2:8080 smoke
+   ```
+
+   You should see k6's summary with `http_req_failed` 0.00 % and the requests named `page` and
+   `poll`. A request named `state` means the page arrived without the embedded state (or compressed
+   and not decoded by k6): the visitor then asks `/s` as the page would; note it.
+3. **Open the tunnel,** in terminal 1: `deploy/tunnel.sh quick 10` (variant A) or
+   `deploy/tunnel.sh named 15` (variant B), as in part 1.
+4. **Open the watching,** in other terminals (part 1, "Watching it"):
+   - terminal 2: `deploy/btop.sh laptop` and, in it, the network box on the laptop's uplink device
+     (`wlan0` or `eth…`, keys `b`/`n`): its **upload** is the answers leaving the house; `f` with
+     `cloudflared` shows what the tunnel costs the laptop.
+   - terminal 3: `deploy/btop.sh guest`, or `ssh -t -F ~/.local/share/d2-vm/ssh_config d2-vm watch -n 1 nstat -z TcpPassiveOpens`
+     for requests a second at the guest.
+   - terminal 4: `deploy/vm.sh ssh journalctl -u d2 -f`: the server's report line, at most once a
+     second, with the refusals of the rate limits.
+   - terminal 5: `watch -n 2 deploy/tunnel.sh status`: the tunnel's request and error counters.
+5. **Read the counters before** (terminal 6): `deploy/tunnel.sh status` (write down
+   `cloudflared_tunnel_total_requests`) and
+
+   ```
+   deploy/online-test/run.sh counters before
+   ```
+
+6. **Rehearse the public path from the laptop:** `deploy/online-test/run.sh local <public URL> smoke`.
+   Failures 0 %. (This goes out of the house to Cloudflare and back.)
+7. **The cloud run,** with the token in the environment. First the dry run, then the run:
+
+   ```
+   D2_DRY_RUN=1 deploy/online-test/run.sh cloud <public URL> smoke
+   deploy/online-test/run.sh cloud <public URL> smoke
+   ```
+
+   Variant B: `export D2_PUBLIC_HOST=marathon.<your domain> D2_UPLINK_MBIT=<upload>` and use
+   `visitors` or `arrivals` instead. Read the cost line, then type `yes`. Watch terminals 2 to 5.
+8. **Read the counters after:**
+
+   ```
+   deploy/online-test/run.sh counters after
+   deploy/online-test/run.sh compare before after
+   deploy/tunnel.sh status
+   ```
+
+9. **Close:** stop the tunnel if it has not ended (`deploy/tunnel.sh stop`), confirm that the public
+   address no longer answers, put back `LIMITS` if you changed it, and fill in the results template.
+   The rest is part 1, "After the test".
+
+Variant B, optional: run `arrivals` a second time with the cache rules of part 1 switched on. The
+edge then answers most page loads itself (`cf-cache-status: HIT`), the guest counts far fewer
+requests than k6, and the uplink is nearly idle: that is design decision 6 of `docs/PLANNING.md`,
+"caches may answer for us", shown.
+
+## Stopping
+
+From mildest to strongest:
+
+1. **Ctrl-C** in the terminal of `run.sh`: k6 stops (a cloud run: owner, check in the test run's page
+   in Grafana Cloud that it shows as stopped, and note here how it is shown).
+2. **`deploy/online-test/run.sh stop`**: stops the local k6 container.
+3. **`deploy/tunnel.sh stop`**: the public path is gone, whatever the service still sends. This is
+   the stop that depends on no third party. The cloud test then sees only errors and stops itself
+   within about 60 s (more than 5 % failures).
+4. **`deploy/vm.sh stop`**: the origin is gone.
+
+The test ends by itself in any case: the profile's length is fixed in `visitors.js`, `run.sh` puts a
+time limit on k6, and the tunnel has its own.
+
+## Which link gave out
+
+Count the same requests at each point and compare: **k6's** `http_reqs` (and by name: `page`,
+`poll`, `state`); the **tunnel's** `cloudflared_tunnel_total_requests` (after minus before); the
+**guest's** accepted connections (`compare`: the server answers one request per connection, so
+these are its requests); the **server's** refusals (its report line). Where the counts or the
+latencies part ways, the link between the two points gave out.
+
+| What you see | The link that gave out |
+|---|---|
+| `d2_rate_limited` above 0 in k6's summary; the server's line says `N requests … refused by the rate limits` | **our rate limit**, by design: 20 answers a second per load generator address (above) |
+| `429` that is not ours (`d2_path_error` grows, `d2_rate_limited` does not); tunnel requests in flight near 200 | the **quick tunnel's** limit of 200 in flight [35] (not expected with `smoke`) |
+| `403`, challenge pages, or a `cf-mitigated` header | **Cloudflare's** protection reacting to traffic from few addresses; on variant B look at the zone's security events |
+| `502`, `504`, `52x` or `530` from `server: cloudflare`; `cloudflared_tunnel_request_errors` grows; the guest's accepted connections stop growing; lines marked `ERR` in `~/.local/share/d2-vm/tunnel.log` | the **tunnel**, or the link between Cloudflare and the laptop |
+| `cloudflared` near a full core in `btop` while the uplink is not full and the guest is idle | the **tunnel program** on the laptop |
+| every request answered (k6 ≈ tunnel ≈ guest), guest CPU low, but latency climbs and the laptop's upload in `btop` sits at the measured uplink speed | the **home uplink** |
+| k6 reports `dropped_iterations` and `vus` at 100, without errors | the **test's own cap**: answers took longer than 100 VUs ÷ rate (1 s at 100 a second), so the rate was not delivered; look at the latency for the cause |
+| k6 counted far more requests than the guest, and answers say `cf-cache-status: HIT` | nothing: the **CDN answered** and the origin was not asked (variant B with cache rules) |
+| latency already high with one visitor | **distance** and the path itself: the baseline, not a limit |
+| guest CPU at 100 %, or `ListenOverflows`/`ListenDrops` above 0 in `compare` | the **virtual machine** or the server. Not expected; if it happens, it is the most interesting result, and #90 should reproduce it locally |
+| the test does not start | the **plan's** limits (Stack limits) |
+
+## What you may say afterwards
+
+Say what was measured, on which path, and which link gave out, with the evidence:
+
+> "From Grafana Cloud k6 in Frankfurt, through Cloudflare, a tunnel on my laptop and a home uplink
+> of U Mbit/s, the site answered R requests in M minutes, up to X page loads a second, with a p95
+> of Y ms and F % failures. The first link to give out was L: I see it in E. The server's virtual
+> CPU stayed at C %."
+
+> "This measures the path, not the server. The server's own cost is about 30 µs of one core per
+> request, measured locally (`docs/PROFILING.md`)."
+
+Do not say: "the server supports N users" or "the server does X requests a second on the Internet"
+(the server was not the limit, so the test cannot know its limit); "Cloudflare (or the tunnel) can
+only take X" (one test from one place is no measurement of Cloudflare); "the server failed" when the
+`429`s were ours (the limiter worked).
+
+## Results template
+
+| | |
+|---|---|
+| Date, time, variant (A/B), tunnel window | |
+| Service, plan, load zone, profile, P | |
+| Stack limits read (VUs, duration, date) | |
+| Uplink measured: upload / download, Mbit/s | |
+| `TRUSTED_PROXY` set? `LIMITS` on/off? Cache rules on/off? | |
+| k6: requests, failure rate, p50, p95, max, `d2_rate_limited`, `d2_path_error`, `dropped_iterations` | |
+| Status codes other than 200/204, with counts | |
+| Tunnel: total requests (after − before), request errors, peak in flight | |
+| Guest (`compare`): connections accepted, ListenOverflows/ListenDrops, retransmitted segments, Mbit/s sent, CPU % | |
+| Server: refusals on its report line | |
+| `btop`: peak laptop upload, peak `cloudflared` CPU, peak guest CPU | |
+| **Conclusion, one sentence naming the link and its evidence** | |
+
+## Sources of part 2 (read on 2026-12-22)
+
+18. Grafana Cloud k6, https://www.grafana.com/products/k6-cloud/: free plan "Limited to 500 virtual user hours per month", "No credit card required"; no per-test numbers.
+19. Limits and quotas, https://grafana.com/docs/grafana-cloud/testing/k6/projects-and-users/limits-and-quotas/: max VUH per month, max VUs per test, max browser VUs, max duration per test; tests over them "won't start"; no values for the free plan.
+20. Stack limits, https://grafana.com/docs/grafana-cloud/testing/k6/projects-and-users/stack-limits/: "Stack limits come from your Grafana Cloud subscription"; where to find them; no values.
+21. Performance testing cost calculator, https://grafana.com/docs/grafana-cloud/platform/pricing-and-usage/performance-testing/calculator/: "(50 VUs × 10 minutes) ÷ 60 = 8.33 VUH"; no minimum per test stated.
+22. Use load zones, https://grafana.com/docs/grafana-cloud/testing/k6/author-run/use-load-zones/: `amazon:de:frankfurt`; the table marks US East (Ohio), `amazon:us:columbus`, as the default.
+23. Cloud options, https://grafana.com/docs/grafana-cloud/testing/k6/author-run/cloud-scripting-extras/cloud-options/: `options.cloud.name`, `distribution` with `loadZone` and `percent`; without `distribution`, `amazon:us:ashburn` at 100 %.
+24. Cloud IPs, https://grafana.com/docs/grafana-cloud/testing/k6/reference/cloud-ips/: "k6 uses AWS for load generators"; zone codes; nothing on how many addresses a test uses.
+25. Cloud commands, https://grafana.com/docs/k6/latest/reference/cloud-commands/: `k6 cloud run script.js`, `K6_CLOUD_TOKEN`, `K6_CLOUD_STACK_ID`, "Every `k6 cloud` subcommand requires an API token and a configured stack"; standard input not mentioned.
+26. Thresholds, https://grafana.com/docs/k6/latest/using-k6/thresholds/: `abortOnFail`, `delayAbortEval`; "When k6 runs in the cloud, thresholds are evaluated every 60 seconds".
+27. Expected statuses, https://grafana.com/docs/k6/latest/javascript-api/k6-http/expected-statuses/: "By default requests with status codes between 200 and 399 are considered 'expected'" (as quoted by a web search; the page timed out).
+28. k6 releases, https://github.com/grafana/k6/releases: v2.4.0 of 12 November (2026), marked Latest; `k6 cloud` deprecated in v2.0.0 in favour of `k6 cloud run`.
+29. Grafana Labs Terms of Service, https://grafana.com/legal/terms/ (last updated 2026-07-10), section 10.
+30. Grafana Labs Master Services Agreement, https://grafana.com/legal/msa/ (last updated 2025-09-30), sections 2.2(vi), 7.1(b), 8.3, 13.15.
+31. Load testing websites, https://grafana.com/docs/k6/latest/testing-guides/load-testing-websites/: "Don't load test servers that you don't own."
+32. Cloudflare Self-Serve Subscription Agreement, https://www.cloudflare.com/terms/ (no date on the page), sections 2.2.1(b), 2.2.1(c), 2.2.2. [32b] The version effective 2027-01-15, https://www.cloudflare.com/terms-update/: the same three clauses.
+33. Service-Specific Terms, Application Services, https://www.cloudflare.com/service-specific-terms-application-services/ (last updated 2026-12-14).
+34. Simulating test DDoS attacks, https://developers.cloudflare.com/ddos-protection/reference/simulate-ddos-attack/ (source in https://github.com/cloudflare/cloudflare-docs, last changed 2026-04-15).
+35. Quick Tunnels, https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/ (source last changed 2026-12-21; the address in part 1's source 1 is the older path of the same page), "Limitations".
+36. Loader.io pricing, https://loader.io/pricing (no date on the page).
+37. Loader.io, verifying a target, https://support.loader.io/article/20-verifying-an-app.
