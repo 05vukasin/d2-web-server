@@ -177,8 +177,9 @@ def run(srv):
     check("GET / with its ETag answers 304", status == 304, status)
     check("the page draws the QR code itself and loads no second script",
           b"qr.js" not in body and b"createElement('script')" not in body)
-    status, h, body = srv.request("GET", "/qr.js")
-    check("GET /qr.js is cacheable for a long time", status == 200 and "immutable" in h.get("cache-control", ""), h)
+    gone, unknown = srv.request("GET", "/qr.js"), srv.request("GET", "/nope")
+    check("GET /qr.js is gone (404, the same answer as any unknown path)",
+          gone[0] == 404 and (gone[0], gone[2]) == (unknown[0], unknown[2]), (gone[0], gone[2]))
     check("unknown path answers 404", srv.request("GET", "/nope")[0] == 404)
     check("wrong method answers 405", srv.request("POST", "/api/state", {})[0] == 405)
 

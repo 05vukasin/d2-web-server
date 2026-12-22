@@ -9,7 +9,7 @@ use crate::prepared::Set;
 use crate::store::{json_escape, valid_email, App, NewRegistration, Rejection};
 use crate::{date, jmbg, qr, receipt};
 
-/// A GET for a target in the current set of prepared responses (`/`, `/api/state`, `/qr.js`)
+/// A GET for a target in the current set of prepared responses (`/`, `/api/state`)
 /// is answered with bytes built in advance: `pick` chooses the 304 or the full response.
 /// Everything else is built for this one request by `dynamic`.
 pub fn route<'a>(req: &Request, app: &App, set: &'a Set) -> Reply<'a> {
