@@ -63,6 +63,7 @@ jobs:
         run: |
           set -o pipefail
           python3 scripts/harness.py selftest .bin/server
+          python3 scripts/bench.py selftest
           # The table goes into the summary also when a budget fails, then the job fails.
           status=0
           ./scripts/dev.sh counters --check docs/budgets.tsv | tee counters.txt || status=$?

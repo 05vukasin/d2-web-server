@@ -1,0 +1,3 @@
+# Benchmark log of scripts/bench.py, append-only; only the maintainer's sessions, never a smoke run (docs/BENCHMARKING.md).
+# A line "# <UTC time> commit ..." opens a session: the machine, the clock settings and quiet (1 = every preflight check passed).
+# Each "bench" line is one repetition: the scenario, then the load generator's result line (docs/LOADGEN.md), then the server's /proc readings.
