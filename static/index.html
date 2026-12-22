@@ -31,7 +31,7 @@
   <div class="sheet gut">
     <label class="search px" for="q">
       <svg viewBox="0 0 5 5" aria-hidden="true" shape-rendering="crispEdges"><path fill="currentColor" d="M1 0h2v1H1zM0 1h1v2H0zM3 1h1v2H3zM1 3h2v1H1zM3.5 3.5h1v1h-1z"/></svg>
-      <input id="q" type="search" placeholder="ime ili broj" autocomplete="off" aria-label="Pretraga učesnika">
+      <input id="q" type="search" placeholder="ime ili broj" autocomplete="off" enterkeyhint="search" aria-label="Pretraga učesnika">
     </label>
     <ul id="people"></ul>
     <p class="note">Školski projekat (RMiT, FON) · nije zvanična prijava</p>
@@ -46,7 +46,7 @@
   <form class="view" id="form" novalidate>
     <div class="pick" id="pick" role="group" aria-label="Trka"></div>
     <div class="sizes" id="sizes" role="group" aria-label="Veličina majice"></div>
-    <label class="field" id="l-name">IME I PREZIME<input id="f-name" autocomplete="name"></label>
+    <label class="field" id="l-name">IME I PREZIME<input id="f-name" autocomplete="name" autocapitalize="words" autocorrect="off" spellcheck="false"></label>
     <label class="field" id="l-jmbg">JMBG<input id="f-jmbg" inputmode="numeric" maxlength="13" autocomplete="off"></label>
     <label class="field" id="l-mail">E-MAIL<input id="f-mail" type="email" autocomplete="email"></label>
     <p class="err" id="err" role="alert"></p>
