@@ -593,3 +593,138 @@ readers"): one thread reads `GET /s/<version>` without a pause while four client
 and the slowest read must take less than half of one log-in. With the helpers the slowest read took
 0.002 s (one log-in 0.525 s); the same check against the server before #29 failed, its slowest read
 taking 1.557 s, because every read that arrived during a hash waited for it.
+
+## Would io_uring make this faster? (#34)
+
+**No, not enough to pay for it: at most 7 to 12 % more requests per core, for the riskiest code
+the project would contain.** Decided on #121 (D26): measure and record, do not build. This section
+is the measurement and the decision.
+
+### What io_uring is, and what it could remove
+
+`io_uring` (`io_uring(7)`) lets a program put requests ("accept on this socket", "receive
+into this buffer", ...) into a ring of memory it shares with the kernel and collect the results
+from a second ring, so that many operations cost one system call, `io_uring_enter`, instead of one
+each. The operations themselves are the same kernel work as the system calls they replace. So the
+question is not "is io_uring fast" but "how much of one request is the crossing into the kernel
+and back, rather than the work behind it?"
+
+What the server could fold away, with the features this machine's kernel (6.18.52) has, each
+checked in the liburing 2.15 manual pages installed here (`man <name>`):
+
+| today, per request | with io_uring | source |
+|---|---|---|
+| `epoll_wait`, `accept4` (the connection), `accept4` (the `EAGAIN` that ends the batch) | one *multishot accept* submitted once, which posts a completion for every new connection | `io_uring_prep_multishot_accept(3)`: "available since 5.19" |
+| `recvfrom`, `sendto`, `close` | one *linked chain* receive → send → close: each starts when the one before it succeeded | `io_uring_sqe_set_flags(3)` and `io_uring_enter(2)`, `IOSQE_IO_LINK` "available since 5.3"; `IORING_OP_ACCEPT` 5.5, `IORING_OP_SEND`/`RECV` 5.6, `IORING_OP_CLOSE` 5.6; `io_uring_prep_send(3)`: a linked send needs `MSG_WAITALL` |
+| all of the above | one `io_uring_enter` per batch of many connections; with `IORING_SETUP_SQPOLL` none at all, because a kernel thread watches the ring | `io_uring_setup(2)`; SQPOLL unprivileged "in 5.13" |
+| (no system call) | *registered buffers*: the kernel maps the program's buffers once instead of per operation | `io_uring_register_buffers(3)`: useful "in conjunction with O_DIRECT" file I/O; it removes no crossing, and for 440 bytes in and 60 out there is nothing to map |
+
+So the most io_uring can remove is the six crossings of a request (`docs/PROFILING.md`, "Per request,
+side by side"), and under full load only about four of them are paid per request at all: the loop's
+`epoll_wait` and its last `accept4` are already shared by every connection of a batch.
+
+### The measured cost of one crossing
+
+A system call that does no work, in a loop, on the server's core (core 2), under the machine-wide
+lock:
+
+```
+flock ~/.cache/d2-web-server/heavy.lock python3 scripts/profile.py syscall --reps 7
+```
+
+`getppid` and `getpgid` only read a field of the calling process, so the time is the entry, the
+CPU's speculative-execution mitigations on the way in and out, and the return. 2026-12-22 23:18,
+commit a1f296e, kernel 6.18.52-1-cachyos-lts, load average 1.3 (other implementers' editors and
+agents, a browser; no build or load ran, the lock was held), 7 × 2,000,000 calls each:
+
+| call | ns per call, median (lowest to highest) |
+|---|---|
+| `getppid` (`perf bench syscall basic`) | 513 (512 to 514) |
+| `getpgid` (`perf bench syscall getpgid`) | 444 (439 to 491) |
+
+About 0.45 to 0.5 µs per crossing, much more than the "100 ns" often quoted, because of the
+mitigations this Zen 3 CPU needs (the script prints them from
+`/sys/devices/system/cpu/vulnerabilities`): retpolines and always-on STIBP (Spectre v2), "Safe
+RET" (SRSO), clearing CPU buffers on the way out (TSA). A different CPU or kernel, or the reference
+virtual machine (docs/DEPLOYMENT.md), has a different crossing cost: run the same line there before
+quoting it.
+
+### The bound
+
+| | per request | of the core's 29.5 to 31.5 µs | requests/s on one core |
+|---|---|---|---|
+| today (docs/PROFILING.md, closed 64) | | | 31,700 to 33,900 |
+| the four crossings paid per request under full load, 4 × 0.44 to 0.51 µs | 1.8 to 2.1 µs | 6 to 7 % | at most 34,000 to 36,500 |
+| all six crossings, 6 × 0.51 µs (the ceiling) | 3.1 µs | 10 % | at most 35,200 to 37,900 |
+
+Assumptions, all in io_uring's favour, which is why these are upper bounds:
+
+- Every crossing disappears and io_uring's own work costs nothing. In fact it adds some: preparing
+  and completing each operation, and for a receive on a socket whose data has not arrived yet,
+  arming an internal poll, which is the readiness check `epoll` does today.
+- A crossing in the server costs what it costs in a tight loop of no-work calls.
+
+What it cannot touch, from the same profile: about 11 µs of interrupt and softirq work per request
+(the ten packets of the handshake, the request, the answer and the teardown), and about 14 µs of
+kernel work inside the calls (the thread's 16.7 to 17.2 µs of kernel time minus its crossings):
+creating the socket and its descriptor, the TCP state machine, connection tracking, tearing the
+socket down. Those are the same whichever interface asks for them. Our own code in user space is
+about 2 µs. **At least 26 µs of the 30 µs stays.** io_uring would lower the floor
+(`src/bin/floor.rs` makes four crossings, 1.8 to 2.1 µs of its 28 µs) as much as the server.
+
+At 5,000 requests/s, where the loop sleeps between requests, at most five crossings go (one
+`io_uring_enter` remains, to sleep in): 2.2 to 2.6 µs of 36 to 38.6 µs. That load uses 18 % of the
+core either way; it is not capacity.
+
+### What building it would cost
+
+- **Hand-written FFI in `src/sys.rs`**, the only file allowed `unsafe`. glibc has no io_uring
+  functions (`nm -D /usr/lib/libc.so.6` lists none), and the rule of no crates excludes liburing, so
+  the three system calls go through `syscall(2)` with their numbers (425, 426, 427,
+  `/usr/include/asm/unistd_64.h`). Then by hand: `struct io_uring_params` with its two offset
+  structures, the 64-byte submission entry (a structure of unions), the 16-byte completion, three
+  `mmap`s of memory shared with the kernel, and the ring heads and tails read and written with
+  acquire and release ordering while the kernel writes the same memory from another CPU. That is
+  concurrency with the kernel through raw pointers, the hardest `unsafe` there is to explain line by
+  line; the uapi header alone is 1,065 lines (`/usr/include/linux/io_uring.h`). Estimate, not
+  written: 300 to 450 lines, against 89 lines of code for all of epoll today (`src/sys.rs`, the
+  `Epoll` section).
+- **A second event loop**, not a change to this one. epoll says "this socket is ready, you may
+  read"; io_uring says "your read finished". Every buffer then belongs to the kernel while an
+  operation is in flight and cannot be freed or reused before its completion arrives, deadlines
+  ("Deadlines", above) become cancellations (`IORING_OP_LINK_TIMEOUT`, `IORING_OP_ASYNC_CANCEL`),
+  and the helpers' eventfd and the signalfd become ring operations too. `src/event_loop.rs` is
+  1,056 lines.
+- **And epoll stays anyway**, so there would be two I/O paths to test, document and defend, which
+  is what #32 removed (the two paths cost 33,960 B of executable then, "Before and after"). It
+  stays because io_uring may be refused where the server runs:
+  - the `kernel.io_uring_disabled` sysctl (0 on this laptop): 1 refuses it to unprivileged
+    processes outside `kernel.io_uring_group`, 2 to everyone, `io_uring_setup()` failing with
+    `EPERM` (docs.kernel.org, admin-guide/sysctl/kernel, "io_uring_disabled");
+  - the default seccomp profile of Docker and containerd blocks every `io_uring_*` system call
+    (github.com/moby/profiles, commit 0e2acd4, 2023-11-02, "seccomp: block io_uring_* syscalls in
+    default profile");
+  - and the features above need 5.19 (multishot accept) or 6.0 (multishot receive), which a
+    long-term-support distribution kernel may not have.
+- **SQPOLL** (no system calls at all) spends a kernel thread polling the ring. On the one-vCPU
+  reference machine (docs/DEPLOYMENT.md) that thread competes for the only core the server has.
+
+### Decision, and when to revisit it
+
+Not built. A gain of at most 7 to 12 % per core is about the spread of the indicative throughput
+runs of #32 (27,000 to 31,000 requests/s for the same loop), it would not show in a measurement
+without a dedicated machine, and it costs the most difficult `unsafe` code in the project plus a
+second I/O path. The cost of a request here is the connection, not the calls: keep-alive removes the
+whole 28 µs floor for every request it saves (docs/PROFILING.md, "Is the server close to what the
+machine can do?"), io_uring at most 2 to 3 µs of it.
+
+Worth revisiting when both hold:
+
+1. **The crossings are a large share of a request.** That happens when the per-connection floor
+   goes, that is with keep-alive: a request on an open connection costs a receive and a send and
+   no handshake or teardown, so the same two crossings become a large part of a much smaller total.
+   Measure it with `./scripts/dev.sh profile` on that workload; if crossings × calls is more than
+   about a quarter of the core's time per request, io_uring is worth a prototype.
+2. **The machine it runs on allows it**: kernel 6.0 or later, `kernel.io_uring_disabled` 0, and no
+   container seccomp profile that blocks it, checked on the deployment target, with the crossing cost
+   measured there by the same line as above.
