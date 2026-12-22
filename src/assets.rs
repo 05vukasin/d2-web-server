@@ -6,7 +6,8 @@ use crate::crypto;
 use crate::http::{self, Body, Request, Response};
 
 /// The front end, joined from the files in `static/` by `build.rs` before compilation.
-pub const INDEX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/page.html"));
+/// A `static`, not a `const`: a const would be copied into the executable at every place it is used.
+pub static INDEX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/page.html"));
 const QR_JS: &[u8] = include_bytes!("../static/qr.js");
 
 fn index_etag() -> &'static str {
