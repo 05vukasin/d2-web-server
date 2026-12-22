@@ -167,6 +167,8 @@ def run(srv):
     check("the page has an ETag", "etag" in h, h)
     status, _, _ = srv.request("GET", "/", headers={"If-None-Match": h.get("etag", "")})
     check("GET / with its ETag answers 304", status == 304, status)
+    check("the page draws the QR code itself and loads no second script",
+          b"qr.js" not in body and b"createElement('script')" not in body)
     status, h, body = srv.request("GET", "/qr.js")
     check("GET /qr.js is cacheable for a long time", status == 200 and "immutable" in h.get("cache-control", ""), h)
     check("unknown path answers 404", srv.request("GET", "/nope")[0] == 404)

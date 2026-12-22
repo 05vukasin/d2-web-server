@@ -19,7 +19,7 @@ async function load(){
     const s=JSON.parse(st),m=new Map(own.map(x=>[x.num,x]));
     skew=s.skew||0;
     s.races.forEach((t,i)=>Object.assign(races[i],{taken:t.taken,cap:t.capacity,day:when(t.local),start:new Date(t.start*1000)}));
-    people=s.list.map(([num,n,r])=>{const x=m.get(num);return x?{num,n,r,mine:true,fee:x.fee,size:x.shirt,ref:x.ref}:{num,n,r}});
+    people=s.list.map(([num,n,r])=>{const x=m.get(num);return x?{num,n,r,mine:true,fee:x.fee,size:x.shirt,ref:x.ref,qr:x.qr}:{num,n,r}});
     lastState=st;
     drawTop();show();setGo();if(dlg.open&&!form.hidden)drawPick();
   }catch{info.textContent='NEMA VEZE SA SERVEROM'}
