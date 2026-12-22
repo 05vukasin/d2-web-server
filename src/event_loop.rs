@@ -40,7 +40,8 @@
 //! under way at most GRACE_SECS to finish, and returns; `main` waits for the helpers and exits 0.
 //!
 //! Several loops (#31, `LOOPS`): each runs this same code on a thread of its own, with its own
-//! epoll instance, connection table, deadline queue, buffers and mailbox. They share the one
+//! epoll instance, connection table, deadline queue, buffers, mailbox and table of read buckets
+//! (src/limit.rs: reads are limited per loop, without a lock). They share the one
 //! listening socket (registered in every epoll instance with EPOLLEXCLUSIVE, so a new connection
 //! wakes one loop, not all), `App`, the helpers, and `Loops` below: the mailboxes, a count of the
 //! open connections of all loops together, and the number of signals seen. A connection stays on
@@ -59,6 +60,7 @@ use crate::helpers::{self, Helpers, Job, Mailbox};
 use crate::prepared::Reader;
 use crate::request::{self, Parsed};
 use crate::store::App;
+use crate::limit::{self, Class};
 use crate::{client, errors, http, router, sys};
 
 /// The whole request must arrive within this many seconds of accept; partial data does not
@@ -192,6 +194,9 @@ struct Loop {
     out: Vec<u8>,
     /// `TRUSTED_PROXY`, read once (src/client.rs).
     proxy: Option<IpAddr>,
+    /// This loop's own bucket per client for reads (src/limit.rs, docs/HTTP.md "Rate limits"):
+    /// no lock, because no other thread ever touches it. None when `LIMITS=off`.
+    reads: Option<Box<limit::Table>>,
     /// The threads that answer what may wait, and where they leave the answers for this loop.
     helpers: Arc<Helpers>,
     mailbox: Arc<Mailbox>,
@@ -201,6 +206,8 @@ struct Loop {
     /// The clock of the deadlines: whole seconds since `start`, read once per wake-up.
     start: Instant,
     now: u32,
+    /// The same moment in milliseconds: the clock of `reads`.
+    now_ms: u64,
     /// Trouble is counted, not printed per connection: a write to the terminal can block, and a
     /// flood would turn into a flood of lines. `report` prints one line at most once per second.
     accept_failures: u64,
@@ -208,6 +215,10 @@ struct Loop {
     panics: u64,
     /// Requests answered 503 because the helpers' queue was full.
     busy: u64,
+    /// Requests this loop answered 429 (src/limit.rs), and, on loop 0, the changes the helpers
+    /// refused with the server-wide limit.
+    limited: u64,
+    changes_limited: u64,
     reported_at: u32,
 }
 
@@ -256,15 +267,19 @@ impl Loop {
             scratch: vec![0u8; request::REQUEST_BUFFER].into_boxed_slice(),
             out: Vec::with_capacity(OUT_START),
             proxy: client::trusted_proxy(),
+            reads: limit::reads_table(),
             helpers,
             mailbox,
             finished: Vec::new(),
             start: Instant::now(),
             now: 0,
+            now_ms: 0,
             accept_failures: 0,
             refused: 0,
             panics: 0,
             busy: 0,
+            limited: 0,
+            changes_limited: 0,
             reported_at: 0,
         })
     }
@@ -274,7 +289,10 @@ impl Loop {
     fn turn(&mut self) -> io::Result<()> {
         let timeout = self.timeout_ms();
         let ready = self.epoll.wait(timeout)?;
-        self.now = self.start.elapsed().as_secs() as u32;
+        // One clock reading per wake-up (vDSO, no system call) serves the deadlines and the limits.
+        let elapsed = self.start.elapsed();
+        self.now = elapsed.as_secs() as u32;
+        self.now_ms = elapsed.as_millis() as u64;
         // Loop 0 may have read a signal and woken this loop through its mailbox. Checked before
         // the events, so that a loop told to stop does not accept in this round.
         self.follow_stop();
@@ -647,8 +665,21 @@ impl Loop {
                     Some(ip) => ip,
                     None => conn.stream.peer_addr().map(|a| a.ip()).unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
                 };
-                let _client = client::key(client::address(&req, ip, self.proxy));
-                // rate-limit (#61): the limiter is asked here with `_client`, before any answer is chosen.
+                let key = client::key(client::address(&req, ip, self.proxy));
+                // The rate limits (src/limit.rs), before any answer is chosen, so the page and the
+                // state count too. A read asks this loop's own table: no lock, no allocation, no
+                // system call. A POST asks the tables all loops share, under one short lock; it
+                // goes on to a helper anyway, which costs far more. Refused: the fixed 429.
+                let class = Class::of(&req);
+                let allowed = match (class, self.reads.as_mut()) {
+                    (Class::Read, Some(reads)) => reads.take(key, limit::READ, 1, self.now_ms),
+                    (Class::Read, None) => true,
+                    _ => limit::allow(key, class),
+                };
+                if !allowed {
+                    self.limited += 1;
+                    return self.start_writing(token, Output::Static(errors::rate_limited(class)));
+                }
 
                 // The answer: a prepared one first (shared bytes, never copied), else one built in
                 // `out`.
@@ -659,7 +690,7 @@ impl Loop {
                 // Prepared answers never come here: they stay a few microseconds on this thread.
                 if hot.is_none() && router::needs_helper(&req) {
                     let request = if pieces { std::mem::take(&mut conn.input) } else { self.scratch[..n].to_vec() };
-                    return self.hand_off(token, request);
+                    return self.hand_off(token, request, key);
                 }
                 let bytes: &[u8] = match &hot {
                     Some(hot) => hot.bytes(),
@@ -710,8 +741,8 @@ impl Loop {
     /// is not the client's fault, and watched for nothing, because a level-triggered "readable"
     /// left on would wake the loop at once, for ever, for a client that sends more or closes. An
     /// error or a hang-up is still reported, and closes the connection (`on_event`).
-    fn hand_off(&mut self, token: u64, request: Vec<u8>) -> Option<State> {
-        let job = Job { token, request, reply_to: Arc::clone(&self.mailbox) };
+    fn hand_off(&mut self, token: u64, request: Vec<u8>, client: u64) -> Option<State> {
+        let job = Job { token, request, client, reply_to: Arc::clone(&self.mailbox) };
         if self.helpers.submit(job).is_err() {
             // QUEUE requests already wait for the helpers. Rather than queue without end, this
             // client hears at once to try again in a second.
@@ -801,17 +832,26 @@ impl Loop {
 
     /// One line on standard error, at most once per second, and only when something happened.
     fn report(&mut self) {
-        if self.now == self.reported_at || self.accept_failures + self.refused + self.panics + self.busy == 0 {
+        if self.now == self.reported_at {
+            return;
+        }
+        if self.index == 0 {
+            self.changes_limited += limit::take_refused_changes();
+        }
+        let trouble = self.accept_failures + self.refused + self.panics + self.busy;
+        if trouble + self.limited + self.changes_limited == 0 {
             return;
         }
         eprintln!(
-            "event loop: {} failed accepts, {} connections refused with a full table, {} handler panics, {} answered busy with a full helper queue",
-            self.accept_failures, self.refused, self.panics, self.busy
+            "event loop: {} failed accepts, {} connections refused with a full table, {} handler panics, {} answered busy with a full helper queue, {} requests and {} changes refused by the rate limits",
+            self.accept_failures, self.refused, self.panics, self.busy, self.limited, self.changes_limited
         );
         self.accept_failures = 0;
         self.refused = 0;
         self.panics = 0;
         self.busy = 0;
+        self.limited = 0;
+        self.changes_limited = 0;
         self.reported_at = self.now;
     }
 }
@@ -918,8 +958,10 @@ mod tests {
     }
 
     /// The whole loop, socket included: `turn` accepts, reads, answers, writes and closes. A
-    /// prepared answer must allocate nothing there either, the connection table included. The
-    /// first round warms up the table (its slot vector and free list grow once).
+    /// prepared answer must allocate nothing there either, the connection table and the rate
+    /// limit included (the test switches the loop's read limit on). The first round warms up
+    /// the table (its slot vector and free list grow once). Then the same for a refused read:
+    /// the fixed 429, also without an allocation.
     #[test]
     fn a_prepared_answer_on_the_loop_allocates_nothing() {
         let dir = std::env::temp_dir().join(format!("d2-loop-{}-alloc", std::process::id()));
@@ -927,7 +969,7 @@ mod tests {
         crate::crypto::init().unwrap(); // a new journal's id is random; every Linux has /dev/urandom
         let app = Arc::new(App::open(dir.to_str().unwrap()).unwrap()); // temp_dir is valid UTF-8 here
         // No request of this test reaches a helper; one is started because the loop needs them.
-        let handle: helpers::Handle = Arc::new(|_: &[u8]| Output::Static(errors::for_status(500)));
+        let handle: helpers::Handle = Arc::new(|_: &[u8], _: u64| Output::Static(errors::for_status(500)));
         let helpers = Arc::new(Helpers::start(1, handle, Arc::new(|| false)));
         let listener = Arc::new(TcpListener::bind("127.0.0.1:0").unwrap());
         listener.set_nonblocking(true).unwrap();
@@ -936,11 +978,22 @@ mod tests {
         let signals = sys::watch_signals(&[sys::SIGTERM]).unwrap();
         let shared = Arc::new(Loops::new(1, 16).unwrap());
         let mut server = Loop::new(0, listener, Some(signals), app, helpers, shared).unwrap();
+        // `limit::init` is never called in tests, so the loop came without a read table.
+        server.reads = Some(Box::new(limit::Table::new()));
 
-        for (name, request) in [
-            ("loop-state-200", &b"GET /api/state HTTP/1.1\r\nHost: x\r\n\r\n"[..]),
-            ("loop-page-200", &b"GET / HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\n"[..]),
+        let state = &b"GET /api/state HTTP/1.1\r\nHost: x\r\n\r\n"[..];
+        for (name, request, status) in [
+            ("loop-state-200", state, &b"HTTP/1.1 200 "[..]),
+            ("loop-page-200", &b"GET / HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\n"[..], &b"HTTP/1.1 200 "[..]),
+            ("loop-state-429", state, &b"HTTP/1.1 429 "[..]),
         ] {
+            if status.starts_with(b"HTTP/1.1 429") {
+                // Empty this client's bucket at a moment far ahead of the loop's clock: no time
+                // that the loop sees can refill it, however slow the test runs.
+                let key = client::key(IpAddr::V4(Ipv4Addr::LOCALHOST));
+                let reads = server.reads.as_mut().unwrap(); // set above
+                while reads.take(key, limit::READ, 1, u64::MAX / 2) {}
+            }
             let mut counts = (0, 0);
             for _round in 0..2 {
                 let mut client = TcpStream::connect(addr).unwrap();
@@ -956,7 +1009,7 @@ mod tests {
                 counts = (after.0 - before.0, after.1 - before.1);
                 let mut response = Vec::new();
                 client.read_to_end(&mut response).unwrap();
-                assert!(response.starts_with(b"HTTP/1.1 200 "), "{}", String::from_utf8_lossy(&response));
+                assert!(response.starts_with(status), "{}", String::from_utf8_lossy(&response));
             }
             println!("alloc request={} allocs={} bytes={}", name, counts.0, counts.1);
             assert_eq!(counts.0, 0, "{} allocated on the loop", name);

@@ -13,6 +13,7 @@ import csv
 import json
 import random
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -25,13 +26,19 @@ SATURDAY = {"21", "10"}  # these two races share a day: one person may enter onl
 
 
 def call(url, data=None):
-    """Returns (status, json). POST when there is data, GET otherwise."""
+    """Returns (status, json). POST when there is data, GET otherwise. A 429 (the rate limits of
+    a server started without LIMITS=off) waits for its Retry-After and tries again."""
     body = urllib.parse.urlencode(data).encode() if data else None
-    try:
-        with urllib.request.urlopen(urllib.request.Request(url, data=body), timeout=10) as r:
-            return r.status, json.loads(r.read())
-    except urllib.error.HTTPError as e:
-        return e.code, json.loads(e.read() or b"{}")
+    while True:
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, data=body), timeout=10) as r:
+                return r.status, json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            if e.code != 429:
+                return e.code, json.loads(e.read() or b"{}")
+            wait = int(e.headers.get("Retry-After", "1"))
+            print(f"  429: waiting {wait} s (start the server with LIMITS=off to fill quickly)")
+            time.sleep(wait)
 
 
 def state(base):

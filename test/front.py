@@ -88,7 +88,8 @@ class Server:
         self.proc = None
 
     def start(self):
-        env = {"ADDR": f"127.0.0.1:{self.port}", "DATA": str(self.data), "PATH": "/usr/bin:/bin"}
+        # LIMITS=off: the browser and the probes are all 127.0.0.1 (src/limit.rs, docs/HTTP.md).
+        env = {"ADDR": f"127.0.0.1:{self.port}", "DATA": str(self.data), "PATH": "/usr/bin:/bin", "LIMITS": "off"}
         self.proc = subprocess.Popen([str(self.binary)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for _ in range(100):
             try:

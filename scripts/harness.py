@@ -31,7 +31,9 @@ CITIZENS = ROOT / "data" / "citizens.csv"
 # distort a measurement (for example rate limiting) is switched off here, for every script at once.
 # LOOPS is 1 unless it is set: the server's own default follows the core count, and a measured
 # number must not change from one machine to another (`LOOPS=4 ./scripts/dev.sh counters`).
-SERVER_ENV = {"LOOPS": os.environ.get("LOOPS", "1")}
+# LIMITS is off unless it is set: the load generator is one address, and with the limits on it
+# would measure the 429 (`LIMITS=on ./scripts/dev.sh counters` does that on purpose).
+SERVER_ENV = {"LOOPS": os.environ.get("LOOPS", "1"), "LIMITS": os.environ.get("LIMITS", "off")}
 
 # Two races share Saturday: one person may enter only one of them (the same rule as test/fill.py).
 SATURDAY = {"21", "10"}
@@ -208,7 +210,8 @@ def full_journal(server_binary):
     global _full_journal
     if _full_journal is None:
         data = new_data_dir()
-        server = Server(server_binary, data).start()
+        # Filled from one address: always without the rate limits, whatever LIMITS says.
+        server = Server(server_binary, data, env={"LIMITS": "off"}).start()
         try:
             fill_all(server.port)
             if not all(r["taken"] == r["capacity"] for r in races(server.port)):
