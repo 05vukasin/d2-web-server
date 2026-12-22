@@ -77,8 +77,8 @@ python3 test/fill.py empty    # cancel what the script registered
   On the page every coin's ring ends with its 5 VIP places, yellow while free, and a VIP runner's
   square in the list has a yellow frame; a guest sees them but cannot take one. A logged-in
   visitor chooses OBIČAN or VIP under the shirt sizes, and under each registration in MOJE PRIJAVE
-  finds QR, .TXT (the receipt) and, while it is open, IZMENI (the same form, for race and shirt)
-  and OTKAŽI (press twice). Picking a race on a day that already holds an open registration of
+  finds a row of small pixel icons: QR code, the receipt, and, while it is open, change (the same
+  form, for race and shirt) and cancel (press twice, like the list's cross). Picking a race on a day that already holds an open registration of
   the account turns the form into the change of that registration and says why, instead of
   sending a registration the server would refuse with "already registered that day".
 - Everything survives a restart: each change is appended to a checksummed journal in one write
