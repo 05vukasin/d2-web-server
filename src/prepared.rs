@@ -281,13 +281,18 @@ fn trim(mut s: &[u8]) -> &[u8] {
 /// All prepared responses that belong to one state of the application. Immutable once published:
 /// a change of state builds a whole new `Set` and publishes it, it never edits this one.
 pub struct Set {
+    /// The version of the state these responses were built from: the journal's sequence number
+    /// (`Journal::seq`). `prepare` in the store sets it; a new set starts at 0.
+    // The answer to "anything new since N?" (#38) reads it; until then only the tests do.
+    #[allow(dead_code)]
+    pub version: u64,
     /// Sorted by target, so `find` is a binary search.
     routes: Vec<(Vec<u8>, Entry)>,
 }
 
 impl Set {
     pub fn new() -> Set {
-        Set { routes: Vec::new() }
+        Set { version: 0, routes: Vec::new() }
     }
 
     /// `target` is the exact request target, e.g. "/api/state". Adding the same target twice
