@@ -1,0 +1,23 @@
+#cloud-config
+hostname: d2-vm
+ssh_pwauth: false
+users:
+  - name: ops
+    groups: [sudo]
+    shell: /bin/bash
+    sudo: "ALL=(ALL) NOPASSWD:ALL"
+    lock_passwd: true
+    ssh_authorized_keys:
+      - __SSH_PUBLIC_KEY__
+package_update: false
+package_upgrade: false
+write_files:
+  - path: /etc/systemd/journald.conf.d/d2.conf
+    content: |
+      [Journal]
+      SystemMaxUse=64M
+runcmd:
+  - [useradd, --system, --home-dir, /var/lib/d2, --shell, /usr/sbin/nologin, d2]
+  - [install, -d, -o, root, -g, root, -m, "0755", /opt/d2, /opt/d2/releases, /etc/d2]
+  - [install, -d, -o, d2, -g, d2, -m, "0750", /var/lib/d2, /var/lib/d2/backup]
+  - [systemctl, restart, systemd-journald]

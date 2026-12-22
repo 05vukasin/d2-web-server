@@ -1,0 +1,7 @@
+version: 2
+ethernets:
+  eth0:
+    match:
+      macaddress: "52:54:00:d2:00:02"
+    set-name: eth0
+    addresses: [10.77.0.2/24]

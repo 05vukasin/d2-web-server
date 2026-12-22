@@ -72,6 +72,7 @@ python3 test/fill.py empty    # cancel what the script registered
 | `test/e2e.py` | end-to-end test of the API against the real binary |
 | `test/fill.py`, `test/gen_citizens.py` | fill the races; generate the 8-million-citizen test database |
 | `scripts/dev.sh` | the only way to build and test (one build at a time, shared target directory) |
+| `deploy/`, `docs/DEPLOYMENT.md` | the reference virtual machine (1 vCPU, 1 GB) and how to create, start and stop it |
 
 ## API
 

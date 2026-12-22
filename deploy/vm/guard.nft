@@ -1,0 +1,15 @@
+#!/usr/sbin/nft -f
+table inet d2guard
+delete table inet d2guard
+table inet d2guard {
+  chain input {
+    type filter hook input priority -10; policy accept;
+    iifname "d2tap0" tcp flags & (syn | ack) == syn counter drop comment "the guest may not open TCP connections to the laptop"
+    iifname "d2tap0" meta l4proto udp counter drop comment "no UDP from the guest"
+  }
+  chain forward {
+    type filter hook forward priority -10; policy accept;
+    iifname "d2tap0" counter drop comment "guest traffic is never routed onwards"
+    oifname "d2tap0" counter drop comment "nothing is routed to the guest; only the laptop itself talks to it"
+  }
+}
