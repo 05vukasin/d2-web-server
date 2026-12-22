@@ -15,6 +15,8 @@
 #   ./scripts/dev.sh run              build, then run the server (ADDR and DATA are respected)
 #   ./scripts/dev.sh shot URL OUT.png [WIDTH,HEIGHT]   screenshot with headless Chromium
 #   ./scripts/dev.sh size             sizes that matter: binary, page, page gzipped
+#   ./scripts/dev.sh footprint        build, then break down the executable and resident memory
+#   ./scripts/dev.sh footprint symbols   code and data per part of the program (docs/FOOTPRINT.md)
 #   ./.bin/server --page              print the front end as served (joined by build.rs) and exit
 #   .bin/loadgen is the load generator (docs/LOADGEN.md)
 set -euo pipefail
@@ -57,5 +59,19 @@ case "${1:-}" in
     printf 'page              %8d bytes\n' "$(.bin/server --page | wc -c)"
     printf 'page, gzip -9     %8d bytes\n' "$(.bin/server --page | gzip -9c | wc -c)"
     ;;
-  *) sed -n '2,19p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 1 ;;
+  footprint)
+    case "${2:-report}" in
+      report) build; locked python3 scripts/footprint.py report .bin/server ;;
+      # An unstripped copy, built under the same lock; .bin/server is left as it is.
+      symbols)
+        locked bash -c '
+          set -euo pipefail
+          nice cargo build --release --quiet --config "profile.release.strip=\"none\""
+          python3 scripts/footprint.py symbols "$CARGO_TARGET_DIR/release/d2-web-server"
+        '
+        ;;
+      *) echo "usage: ./scripts/dev.sh footprint [report|symbols]"; exit 1 ;;
+    esac
+    ;;
+  *) sed -n '2,21p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac
