@@ -83,5 +83,6 @@ function tick(now){if(now-last>=125){last=now;t++;render()}raf=requestAnimationF
 function sync(){cancelAnimationFrame(raf);if(!still&&!document.hidden)raf=requestAnimationFrame(tick)}
 document.addEventListener('visibilitychange',sync);
 mq.addEventListener('change',render);
+/* test seam: test/front_probe.js sets data-theme to force a theme and a redraw */
 const mo=new MutationObserver(render);mo.observe(root,{attributes:true,attributeFilter:['data-theme']});
 

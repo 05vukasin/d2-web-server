@@ -19,6 +19,7 @@ All data in this repository is synthetic. This is a school project, not an offic
 ```
 ./scripts/dev.sh run          # builds, then serves http://127.0.0.1:7878
 ./scripts/dev.sh check        # build + unit tests + end-to-end API test
+./scripts/dev.sh front cost   # what the page costs in a browser (docs/CLIENT_COST.md)
 ```
 
 `ADDR` and `DATA` change the listening address and the data folder:

@@ -19,7 +19,7 @@ and bandwidth as possible, and to prove every claim with a measurement.
    (`static/`, joined at build time into one document) and in `src/receipt.rs`, nowhere else. The API speaks in codes
    (`"error":"full"`), never in sentences.
 3. **One build at a time.** Never run `cargo` directly. Use `./scripts/dev.sh` (`build`, `test`,
-   `e2e`, `check`, `shot`). It holds a machine-wide lock, so builds and headless browsers never
+   `e2e`, `check`, `shot`, `front`). It holds a machine-wide lock, so builds and headless browsers never
    run in parallel, and it keeps each worktree's build output apart. If it waits, someone
    else is building; do not work around it. Several concurrent builds can exhaust the laptop's memory.
 4. **Do not benchmark on your own.** Throughput numbers taken while other work runs on the same
@@ -28,7 +28,7 @@ and bandwidth as possible, and to prove every claim with a measurement.
 5. **Privacy.** JMBG and e-mail never appear in the public state, in logs, or in URLs. All data in
    the repository is synthetic; never commit real personal data.
 6. **No heavy tools without need.** Do not start Chromium unless the task is about the front end,
-   and then only through `./scripts/dev.sh shot`.
+   and then only through `./scripts/dev.sh shot` or `./scripts/dev.sh front`.
 
 ## Style
 

@@ -14,6 +14,7 @@
 #   ./scripts/dev.sh check            build + test + e2e: run this before opening a pull request
 #   ./scripts/dev.sh run              build, then run the server (ADDR and DATA are respected)
 #   ./scripts/dev.sh shot URL OUT.png [WIDTH,HEIGHT]   screenshot with headless Chromium
+#   ./scripts/dev.sh front cost|shots|diff   client cost in headless Chromium (docs/CLIENT_COST.md)
 #   ./scripts/dev.sh size             sizes that matter: binary, page, page gzipped
 #   ./.bin/server --page              print the front end as served (joined by build.rs) and exit
 #   .bin/loadgen is the load generator (docs/LOADGEN.md)
@@ -51,11 +52,12 @@ case "${1:-}" in
       --virtual-time-budget=3000 --window-size="$size" --screenshot="$out" "$url" >/dev/null 2>&1
     echo "$out"
     ;;
+  front) shift; build; python3 test/front.py "$ROOT/.bin/server" "$@" ;;
   size)
     build
     printf 'binary            %8d bytes\n' "$(stat -c %s .bin/server)"
     printf 'page              %8d bytes\n' "$(.bin/server --page | wc -c)"
     printf 'page, gzip -9     %8d bytes\n' "$(.bin/server --page | gzip -9c | wc -c)"
     ;;
-  *) sed -n '2,19p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 1 ;;
+  *) sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac
