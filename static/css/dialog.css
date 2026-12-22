@@ -41,7 +41,7 @@ dialog::backdrop{background:rgb(5 7 15/.6)}
 #qrv{text-align:center}
 #qrv p{margin:4px 0}
 #qrv .sizes{margin-bottom:10px}
-.qr{width:min(72%,240px);margin:4px auto 12px;animation:pop .3s steps(4)}
+.qr{width:min(100%,261px);margin:4px auto 12px;animation:pop .3s steps(4)}
 
 /* "my registrations": the button under the main one, a "press start" prompt */
 #me{all:unset;cursor:pointer;font-size:12px;letter-spacing:.06em;padding:6px 10px;background:var(--shade);color:#fff}
