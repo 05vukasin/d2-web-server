@@ -1,0 +1,82 @@
+# The systemd unit of the server in the reference virtual machine. Installed by deploy/deploy.sh as
+# /etc/systemd/system/d2.service. Every option is explained in docs/DEPLOYMENT.md.
+
+[Unit]
+Description=d2-web-server, the marathon registration site
+# Start once the guest's address 10.77.0.2 exists (METRICS_ADDR binds to it).
+After=network-online.target
+Wants=network-online.target
+# Give up after 5 failed starts in a minute instead of spinning forever.
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+# An unprivileged system user that owns nothing but the data folder.
+User=d2
+Group=d2
+# ADDR, DATA, METRICS_ADDR.
+EnvironmentFile=/etc/d2/env
+# Relative paths, if any, resolve inside the data folder.
+WorkingDirectory=/var/lib/d2
+# A symbolic link to the active release; an update swaps the link and restarts.
+ExecStart=/opt/d2/current/d2-web-server
+
+# Come back after a crash or a kill, but not after a clean stop.
+Restart=on-failure
+# Wait one second between a crash and the next start.
+RestartSec=1
+# ...except for exit statuses that a restart cannot fix. 2: a malformed start-up setting (for
+# example FAKE_NOW); starting again with the same settings fails the same way, so stop and show it.
+# 3: reserved for "the journal needs a person" (a journal the server refuses to replay); restarting
+# would only repeat the refusal, and a person must decide what to do with the file.
+RestartPreventExitStatus=2 3
+
+# SIGTERM first; if the server has a graceful shutdown it gets 10 seconds to finish.
+KillSignal=SIGTERM
+# After 10 seconds systemd sends SIGKILL.
+TimeoutStopSec=10
+
+# One socket per connection: this is the ceiling on simultaneous connections.
+LimitNOFILE=65536
+
+# stdout and stderr go to the system journal: journalctl -u d2
+StandardOutput=journal
+StandardError=journal
+# The name shown in front of every line in the system journal.
+SyslogIdentifier=d2
+# A flood of error lines must not eat the only CPU: at most 200 lines per 10 seconds.
+LogRateLimitIntervalSec=10s
+LogRateLimitBurst=200
+
+# The server needs the network and its data folder, nothing else.
+# No setuid program can give the process more rights than it started with.
+NoNewPrivileges=yes
+# No Linux capabilities at all (port 8080 needs none).
+CapabilityBoundingSet=
+# The whole file system is read-only for the service, except the paths below; /proc/self stays
+# readable, which the metrics need.
+ProtectSystem=strict
+# The only place the server may write: the data folder with the journal.
+ReadWritePaths=/var/lib/d2
+# /home, /root and /run/user are invisible.
+ProtectHome=yes
+# A private, empty /tmp.
+PrivateTmp=yes
+# No access to physical devices; only /dev/null, /dev/zero, /dev/urandom and the like.
+PrivateDevices=yes
+# /proc/sys and /sys are read-only: the server cannot change kernel settings.
+ProtectKernelTunables=yes
+# The control group tree is read-only.
+ProtectControlGroups=yes
+# Only IPv4 and IPv6 sockets; no Unix, netlink or raw packet sockets.
+RestrictAddressFamilies=AF_INET AF_INET6
+# The execution domain (personality) cannot be changed.
+LockPersonality=yes
+# No memory that is writable and executable at once: injected code cannot be run.
+MemoryDenyWriteExecute=yes
+# Only x86-64 system calls; the 32-bit entry points are blocked.
+SystemCallArchitectures=native
+
+[Install]
+# Start at boot, with the rest of the normal multi-user system.
+WantedBy=multi-user.target

@@ -214,3 +214,162 @@ Only `net-up` and `net-down` use `sudo`, and only for these commands:
 
 Nothing else changes on the laptop: no package is installed, no service is enabled, and nothing
 survives a reboot.
+
+## Deploying
+
+The server runs in the guest as the systemd service `d2` under the unprivileged user `d2`. One
+script puts a build there: `deploy/deploy.sh`. It never builds; it takes the executable that
+`./scripts/dev.sh build` left in `.bin/server` (today a dynamically linked glibc program that needs
+at most `GLIBC_2.34`; a statically linked build works the same way).
+
+```
+./scripts/dev.sh build
+deploy/deploy.sh                 # same as: deploy/deploy.sh push .bin/server
+```
+
+Running it is **owner-run**: it talks to the running virtual machine (start it first with
+`deploy/vm.sh start && deploy/vm.sh wait`). `D2_DRY_RUN=1 deploy/deploy.sh push .bin/server` prints
+all 12 steps with every command and contacts nothing. Each step prints one line `[N/12] …`
+followed by the commands it runs:
+
+| Step | What happens |
+|---|---|
+| 1 | Local checks: the file exists, `file` says `ELF 64-bit` and `x86-64` (anything else stops here), statically or dynamically linked, its SHA-256, the release id `<UTC YYYYMMDD-HHMMSS>-<first 12 hex digits of the SHA-256>`; `data/citizens.csv` must exist, a missing `data/citizens.bin` is a warning |
+| 2 | `ssh … d2-vm true`; a clear error if the guest does not answer |
+| 3 | If the service is active: `d2_state_version` and `d2_registrations_active` from `http://10.77.0.2:9101/metrics` (when the build has metrics) and the number of entries in `list` of `GET /api/state`; the size of the journal and the SHA-256 of exactly that many bytes |
+| 4 | `sudo cp --preserve` of the journal to `/var/lib/d2/backup/registrations.log.<time>`; only the newest 10 backups are kept |
+| 5 | `scp` of the executable to `/tmp`, `sudo install -D -o root -g root -m 0755` into `/opt/d2/releases/<release id>/`; for a dynamically linked build `ldd` in the guest, and a `not found` stops the deployment before anything is switched |
+| 6 | `citizens.csv` and `citizens.bin` (these two names, nothing else) are uploaded only if their SHA-256 differs; installed under a temporary name in `/var/lib/d2` and renamed onto the final name |
+| 7 | `d2.service` and `env` are installed if they differ, then `systemctl daemon-reload` and `systemctl enable d2` |
+| 8 | `/opt/d2/previous` is pointed at the release that was current; `/opt/d2/current` is replaced atomically (`ln -sfn` to `current.new`, then `mv -T` over `current`) |
+| 9 | A poller on the laptop requests `/api/state` every 20 ms (200 ms timeout) while `systemctl restart d2` runs; it stops after 10 successes in a row following a failure, or after 10 s, and prints "unavailable for about N ms" |
+| 10 | Verification: `systemctl is-active d2` is `active`, `/api/state` answers `200`, the counters after are at least the counters before, and the old bytes of the journal still have the old SHA-256 (a mismatch there is only a warning, because a later durability change may rewrite the journal at start) |
+| 11 | Only if step 10 failed: `current` and `previous` go back to what they were, restart, verify again, the last 30 lines of `journalctl -u d2`, the path of the journal backup, exit status 1 |
+| 12 | Release directories beyond the newest 5 are deleted, never the current or the previous one |
+
+A successful run ends with `verified`.
+
+## Updating
+
+An update is the same command with a new build: `./scripts/dev.sh build && deploy/deploy.sh`. A
+release directory is never changed after it is written; a new build gets a new directory, and the
+only thing that changes is where the link `/opt/d2/current` points. The data is uploaded only when
+it changed. The unit and the settings are installed only when they changed.
+
+The update is "stop, then start", not "start the new server next to the old one": two servers on
+the same data folder would each keep their own copy of the state in memory and could both hand out
+the same last place. The cost is a short gap, which step 9 measures.
+
+Measured unavailable time: not measured yet (owner: record the number printed by step 9 here).
+
+## Rolling back
+
+```
+deploy/deploy.sh rollback
+```
+
+It swaps `/opt/d2/current` and `/opt/d2/previous` (each atomically), restarts and verifies (steps 8
+to 10). Running it twice returns to where you started. A failed `push` rolls back by itself
+(step 11). The registration journal is never restored automatically: if it ever has to be, the copy
+taken before each update is in `/var/lib/d2/backup/`, and that decision is the owner's.
+
+`deploy/deploy.sh status` shows the current and previous release, the service state, the number
+of restarts, the counters and the journal size.
+
+## Where things live in the guest
+
+```
+/opt/d2/releases/<release id>/d2-web-server    one directory per build, owned by root, never changed afterwards
+/opt/d2/current -> releases/<release id>       the unit starts /opt/d2/current/d2-web-server
+/opt/d2/previous -> releases/<release id>      the release before; deploy/deploy.sh rollback goes back to it
+/etc/systemd/system/d2.service                 the unit (deploy/guest/d2.service)
+/etc/d2/env                                    the settings (deploy/guest/env; root, 0644)
+/var/lib/d2/citizens.csv, citizens.bin         reference data (owner d2, 0640)
+/var/lib/d2/registrations.log                  THE JOURNAL: written only by the server, never by a script
+/var/lib/d2/backup/registrations.log.<time>    a copy taken before every update, the newest 10 are kept
+```
+
+The executable belongs to root and the service runs as `d2`, so the server cannot modify its own
+program. The data folder is the only place it may write.
+
+The settings in `/etc/d2/env`:
+
+| Setting | Value | Why |
+|---|---|---|
+| `ADDR` | `0.0.0.0:8080` | every address of the guest; a port above 1023 needs no privilege |
+| `DATA` | `/var/lib/d2` | the data folder |
+| `METRICS_ADDR` | `10.77.0.2:9101` | the metrics endpoint, on the guest's link to the laptop; builds without metrics ignore it |
+
+**Where the two "journals" live.** The registration journal is `/var/lib/d2/registrations.log` on
+the guest's root file system (ext4 on a virtio disk). QEMU runs the disk with `cache=writeback`,
+which passes the guest's flush to the laptop's disk, so the server's `fsync` means the bytes are on
+the laptop's SSD. The system journal (journald) holds what the server prints; the first-boot
+configuration caps it at 64 MB, so logs cannot fill the 4 GB disk.
+
+## Reading the logs
+
+```
+deploy/vm.sh ssh sudo journalctl -u d2 -n 50          # the last 50 lines
+deploy/vm.sh ssh sudo journalctl -u d2 -f             # follow
+deploy/vm.sh ssh systemctl status d2                  # state, pid, last lines
+deploy/vm.sh ssh systemctl show d2 -p NRestarts -p ExecMainStatus   # restarts, last exit status
+```
+
+## What happens to a registration during an update
+
+- The program and the data are separate. An update replaces a link to the program; it never writes
+  into `/var/lib/d2/registrations.log`.
+- On start the server replays the journal, so the new build begins with exactly the registrations
+  the old one had acknowledged.
+- A registration that was being processed when SIGTERM arrived is in one of two states: its line is
+  fully on disk (it survives; the visitor may not have received the answer and will see `day_taken`
+  when retrying, and can find the registration by JMBG and e-mail), or it is not (it never happened
+  and the visitor got no confirmation). There is no state in which a confirmed registration is
+  lost. With the graceful shutdown that the `event-loop` topic plans (stop accepting, finish
+  requests in progress, exit), even the "no answer" case disappears; `TimeoutStopSec=10` already
+  leaves room for it.
+- Requests that arrive during the restart are refused by the kernel (connection refused) for the
+  measured gap. Polling visitors simply ask again 15 seconds later.
+- **Two servers must never run on the same data folder**: each would keep its own copy of the state
+  in memory and both would hand out the same last place. That is why the update is "stop, then
+  start" and not "start the new one next to the old one", and why zero-downtime tricks are rejected
+  here.
+
+## The options of the unit
+
+`deploy/guest/d2.service`, one sentence per option (the file carries the same comments):
+
+| Option | Why |
+|---|---|
+| `After=` / `Wants=network-online.target` | start once the guest's address exists, so `METRICS_ADDR` can bind to `10.77.0.2` |
+| `StartLimitIntervalSec=60`, `StartLimitBurst=5` | after 5 failed starts in a minute systemd gives up instead of spinning forever (`deploy/deploy.sh` runs `systemctl reset-failed` before every restart) |
+| `User=d2`, `Group=d2` | an unprivileged system user that owns nothing but the data folder |
+| `EnvironmentFile=/etc/d2/env` | the settings live in one file that the deploy script installs |
+| `WorkingDirectory=/var/lib/d2` | any relative path resolves inside the data folder |
+| `ExecStart=/opt/d2/current/d2-web-server` | the link to the active release; an update swaps the link and restarts |
+| `Restart=on-failure` | come back after a crash or a kill, but not after a clean stop |
+| `RestartSec=1` | one second between a crash and the next start |
+| `RestartPreventExitStatus=2 3` | no restart for failures a restart cannot fix: 2 is a malformed start-up setting (it would fail the same way every time), 3 is reserved for "the journal needs a person" (a journal the server refuses to replay must be looked at by the owner) |
+| `KillSignal=SIGTERM` | ask the server to stop first |
+| `TimeoutStopSec=10` | room for a graceful shutdown before systemd sends SIGKILL |
+| `LimitNOFILE=65536` | one socket per connection, so this is the ceiling on simultaneous connections |
+| `StandardOutput=` / `StandardError=journal` | what the server prints goes to the system journal (`journalctl -u d2`) |
+| `SyslogIdentifier=d2` | the name in front of every line in the system journal |
+| `LogRateLimitIntervalSec=10s`, `LogRateLimitBurst=200` | a flood of error lines must not eat the only CPU |
+| `NoNewPrivileges=yes` | no setuid program can give the process more rights than it started with |
+| `CapabilityBoundingSet=` (empty) | no Linux capabilities at all; port 8080 needs none |
+| `ProtectSystem=strict` | the whole file system is read-only for the service except `ReadWritePaths`; `/proc/self` stays readable, which the metrics need |
+| `ReadWritePaths=/var/lib/d2` | the only place the server may write |
+| `ProtectHome=yes` | `/home`, `/root` and `/run/user` are invisible |
+| `PrivateTmp=yes` | a private, empty `/tmp` |
+| `PrivateDevices=yes` | no physical devices, only pseudo devices such as `/dev/null` and `/dev/urandom` |
+| `ProtectKernelTunables=yes` | `/proc/sys` and `/sys` are read-only |
+| `ProtectControlGroups=yes` | the control group tree is read-only |
+| `RestrictAddressFamilies=AF_INET AF_INET6` | only IPv4 and IPv6 sockets; no Unix, netlink or raw sockets |
+| `LockPersonality=yes` | the execution domain cannot be changed |
+| `MemoryDenyWriteExecute=yes` | no memory that is writable and executable at once, so injected code cannot run |
+| `SystemCallArchitectures=native` | only x86-64 system calls; the 32-bit entry points are blocked |
+| `WantedBy=multi-user.target` | `systemctl enable d2` makes it start at boot |
+
+No memory limit and no CPU limit: we want to see how the server behaves on the whole machine.
+`deploy/vm.sh ssh systemd-analyze security d2` rates the sandbox.

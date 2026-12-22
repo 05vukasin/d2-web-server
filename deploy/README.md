@@ -1,6 +1,6 @@
 # deploy/
 
-The reference virtual machine and, later, the deployment of the server into it. The full guide is
+The reference virtual machine and the deployment of the server into it. The full guide is
 [docs/DEPLOYMENT.md](../docs/DEPLOYMENT.md).
 
 Steps marked **OWNER** change the laptop (they need `sudo`, download an image, or start a virtual
@@ -13,6 +13,9 @@ machine). Only the owner runs them; everyone else may run `help`, `seed` and any
 | `vm/user-data.tmpl` | cloud-init configuration for the first boot: the `ops` admin user with the generated SSH key, the `d2` service user, the directories, a journal size limit |
 | `vm/network-config` | the guest's static address `10.77.0.2/24` on `eth0`, no gateway, no DNS |
 | `vm/guard.nft` | nftables table `inet d2guard`, loaded by `net-up` (**OWNER**, sudo): the guest may not open connections to the laptop and its traffic is never routed onwards |
+| `deploy.sh` | deploys a build into the running machine (**OWNER**): `push [executable]`, `rollback`, `status`; `D2_DRY_RUN=1` prints all 12 steps and contacts nothing |
+| `guest/d2.service` | the systemd unit, installed as `/etc/systemd/system/d2.service` |
+| `guest/env` | the server's settings (`ADDR`, `DATA`, `METRICS_ADDR`), installed as `/etc/d2/env` |
 
 The machine's state (disk, keys, logs) lives outside the repository, in
 `${D2_VM_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/d2-vm}`, so all worktrees share one machine.
