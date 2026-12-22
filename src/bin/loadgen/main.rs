@@ -12,6 +12,7 @@
 //! 5. `probe.rs`    the `probe` sub-command: one exchange per request, exact byte counts
 //! 6. `run.rs`      the `run` sub-command: closed-loop and open-loop load, one result line
 //! 7. `limits.rs`   the `limits` and `kernel` sub-commands: operating-system limits and counters
+//! 8. `hold.rs`     the `hold` sub-command: keep many connections open while memory is read
 
 // Parts of these two (the histogram, failure counters, connect time) are used only by the load
 // modes that a later task adds; until then the compiler would call them dead code.
@@ -19,6 +20,7 @@
 mod exchange;
 #[allow(dead_code)]
 mod hist;
+mod hold;
 mod limits;
 mod probe;
 mod request;
@@ -38,6 +40,7 @@ usage:
   loadgen run ADDR --scenario NAME|mix (--conns C | --rate R [--workers W])
               [--warmup SECONDS] (--duration SECONDS | --requests N)
               [--headers browser|minimal] [--timeout MS]
+  loadgen hold ADDR --conns N --seconds SECONDS [--partial]
 
   ADDR     IP:PORT, for example 127.0.0.1:7878 (no host names)
   NAME     page, page-304, state, state-304, register-full, not-found
@@ -47,7 +50,9 @@ usage:
   R        open loop: 1 to 1000000 requests per second on a fixed schedule;
            W workers, 1 to 8192 (default 256)
   SECONDS  may have decimals; --warmup defaults to 2, --duration to 10
-  N        exactly N exchanges, no warm-up (closed loop only)
+  N        run: exactly N exchanges, no warm-up (closed loop only);
+           hold: N connections, 1 to 1000000, opened one after another and kept
+  --partial  hold: each connection sends half a request head and stops
   loadgen limits [--conns N] [--rate R]
   loadgen kernel
 
@@ -252,7 +257,24 @@ fn main() {
             println!("{}", limits::Kernel::read().absolute_line());
             exit(0);
         }
-        // Later tasks add `hold` and `floor` here.
+        "hold" => {
+            let partial = match args.iter().position(|a| a == "--partial") {
+                Some(i) => {
+                    args.remove(i);
+                    true
+                }
+                None => false,
+            };
+            let conns = number(&mut args, "--conns", 1, 1_000_000).unwrap_or_else(|| usage());
+            let hold = seconds(&mut args, "--seconds").unwrap_or_else(|| usage());
+            if args.len() != 1 {
+                usage();
+            }
+            let addr = address(&args[0]);
+            let ok = hold::run(&addr, conns as usize, hold, partial);
+            exit(if ok { 0 } else { 1 });
+        }
+        // Later tasks add `floor` here.
         _ => usage(),
     }
 }

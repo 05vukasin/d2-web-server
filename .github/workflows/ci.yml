@@ -54,3 +54,17 @@ jobs:
             rustc --version
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+      # strace is missing on some laptops; CI installs it so the system-call rows exist for everyone.
+      - name: Tools for the counters
+        run: (sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends strace brotli) || true
+      # Deterministic numbers, not timings (docs/COUNTERS.md); a counter over its ceiling in
+      # docs/budgets.tsv fails the job. pipefail makes that failure survive the pipe into tee.
+      - name: Deterministic counters and budgets
+        run: |
+          set -o pipefail
+          python3 scripts/harness.py selftest .bin/server
+          # The table goes into the summary also when a budget fails, then the job fails.
+          status=0
+          ./scripts/dev.sh counters --check docs/budgets.tsv | tee counters.txt || status=$?
+          { echo '### Counters'; cat counters.txt; } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"

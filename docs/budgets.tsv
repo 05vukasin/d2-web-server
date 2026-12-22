@@ -1,0 +1,8 @@
+key	max	comment
+binary_bytes	829904	the server executable
+page_head_bytes	152	
+page_body_bytes	35798	
+state_304_bytes	74	the whole "nothing new" answer
+state_body_bytes	2623	all places taken
+syscalls_state_304	99	PLACEHOLDER
+threads	17	
