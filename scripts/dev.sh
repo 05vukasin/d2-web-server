@@ -14,6 +14,7 @@
 #   ./scripts/dev.sh run              build, then run the server (ADDR and DATA are respected)
 #   ./scripts/dev.sh shot URL OUT.png [WIDTH,HEIGHT]   screenshot with headless Chromium
 #   ./scripts/dev.sh size             sizes that matter: binary, page, page gzipped
+#   .bin/loadgen is the load generator (docs/LOADGEN.md)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -32,6 +33,7 @@ build() {
     nice cargo build --release --quiet
     # The shared target directory is overwritten by whoever builds next, so keep our own copy.
     cp "$CARGO_TARGET_DIR/release/d2-web-server" "'"$ROOT"'/.bin/server"
+    cp "$CARGO_TARGET_DIR/release/loadgen" "'"$ROOT"'/.bin/loadgen"
   '
 }
 

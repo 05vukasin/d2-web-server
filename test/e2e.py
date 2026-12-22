@@ -227,6 +227,42 @@ def run(srv):
     check("a few silent connections do not block other clients", ok and time.time() - t < 1.0, time.time() - t)
     [c.close() for c in silent]
 
+    loadgen_checks(srv, Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / ".bin" / "server").resolve().parent / "loadgen")
+
+
+def loadgen_checks(srv, binary):
+    """The load generator (docs/LOADGEN.md) against the running server: exact sizes, 304, refusal."""
+    print("load generator")
+    if not binary.exists():
+        print(f"  skipped: {binary} does not exist")
+        return
+
+    def probe(*args):
+        p = subprocess.run([str(binary), "probe", *args], capture_output=True, text=True, timeout=60)
+        lines = [dict(f.split("=", 1) for f in line.split()[1:]) for line in p.stdout.splitlines()]
+        return p.returncode, lines
+
+    # A normal client: one GET /, read until the server closes. It advertises the same
+    # compression as loadgen's browser profile so that both get the same representation.
+    with socket.create_connection(("127.0.0.1", srv.port), timeout=5) as s:
+        s.sendall(b"GET / HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip, deflate, br, zstd\r\n\r\n")
+        size = 0
+        while chunk := s.recv(65536):
+            size += len(chunk)
+    code, lines = probe(f"127.0.0.1:{srv.port}")
+    by_name = {l.get("request"): l for l in lines}
+    page = by_name.get("page", {})
+    check("loadgen probe gets the same page size as a normal client",
+          code == 0 and len(lines) == 5 and page.get("status") == "200"
+          and int(page.get("head_bytes", -1)) + int(page.get("body_bytes", -1)) == size,
+          (code, size, lines))
+    s304 = by_name.get("state-304", {})
+    check("loadgen probe gets 304 with no body for the unchanged state",
+          s304.get("status") == "304" and s304.get("body_bytes") == "0", s304)
+    code, lines = probe("127.0.0.1:1")
+    check("loadgen probe reports a refused connection and exits with 1",
+          code == 1 and len(lines) == 5 and all(l.get("error") == "connect" for l in lines), (code, lines))
+
 
 if __name__ == "__main__":
     main()

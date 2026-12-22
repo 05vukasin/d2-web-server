@@ -1,0 +1,9 @@
+Connection: keep-alive
+User-Agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36
+Accept: */*
+Sec-Fetch-Site: same-origin
+Sec-Fetch-Mode: cors
+Sec-Fetch-Dest: empty
+Referer: http://127.0.0.1:7878/
+Accept-Encoding: gzip, deflate, br, zstd
+Accept-Language: sr-RS,sr;q=0.9,en-US;q=0.8,en;q=0.7
