@@ -14,6 +14,7 @@
 #   ./scripts/dev.sh run              build, then run the server (ADDR and DATA are respected)
 #   ./scripts/dev.sh shot URL OUT.png [WIDTH,HEIGHT]   screenshot with headless Chromium
 #   ./scripts/dev.sh size             sizes that matter: binary, page, page gzipped
+#   ./.bin/server --page              print the front end as served (joined by build.rs) and exit
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -50,8 +51,8 @@ case "${1:-}" in
   size)
     build
     printf 'binary            %8d bytes\n' "$(stat -c %s .bin/server)"
-    printf 'page              %8d bytes\n' "$(stat -c %s static/index.html)"
-    printf 'page, gzip -9     %8d bytes\n' "$(gzip -9c static/index.html | wc -c)"
+    printf 'page              %8d bytes\n' "$(.bin/server --page | wc -c)"
+    printf 'page, gzip -9     %8d bytes\n' "$(.bin/server --page | gzip -9c | wc -c)"
     ;;
   *) sed -n '2,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac

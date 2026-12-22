@@ -16,7 +16,7 @@ and bandwidth as possible, and to prove every claim with a measurement.
    through hand-written `extern "C"` declarations.
 2. **Language.** Code, identifiers, comments, commit messages, issues and pull requests are in
    English. Text shown to a visitor is in Serbian (Latin script) and lives in the front end
-   (`static/index.html`) and in `src/receipt.rs`, nowhere else. The API speaks in codes
+   (`static/`, joined at build time into one document) and in `src/receipt.rs`, nowhere else. The API speaks in codes
    (`"error":"full"`), never in sentences.
 3. **One build at a time.** Never run `cargo` directly. Use `./scripts/dev.sh` (`build`, `test`,
    `e2e`, `check`, `shot`). It shares one target directory between all worktrees and holds a
@@ -39,8 +39,9 @@ and bandwidth as possible, and to prove every claim with a measurement.
   take a worker or the server down.
 - Every user-visible behaviour is covered by a check in `test/e2e.py`; pure logic has unit tests
   next to the code.
-- Keep the front end one HTML document with no framework and no web fonts. Its transfer size is a
-  feature: measure it before and after (`./scripts/dev.sh size`).
+- Keep the front end one HTML document with no framework and no web fonts. Its source lives in
+  `static/` as small modules that `build.rs` joins into that one document (`docs/FRONTEND.md`).
+  Its transfer size is a feature: measure it before and after (`./scripts/dev.sh size`).
 
 ## Working on an issue
 
