@@ -3,13 +3,13 @@
 //! The request path, the limits and the statuses: `docs/HTTP.md`.
 
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::prepared::{self, Set, Wire};
 use crate::request::{self, Method, Parsed, Request};
-use crate::{errors, router};
+use crate::{client, errors, router};
 use crate::store::App;
 
 /// The longest a client may take to send its whole request, counted from the moment a worker
@@ -161,6 +161,8 @@ pub struct Worker {
     buf: Box<[u8; request::REQUEST_BUFFER]>,
     /// The response built for one request, sent with one `write_all`.
     out: Vec<u8>,
+    /// `TRUSTED_PROXY`, read once: the only peer whose `CF-Connecting-IP` is believed.
+    proxy: Option<IpAddr>,
 }
 
 impl Worker {
@@ -169,7 +171,7 @@ impl Worker {
         // Allocated zeroed and converted, so the 6 KB never pass through the stack. The vector
         // has exactly REQUEST_BUFFER bytes, so the conversion to the array type cannot fail.
         let buf = vec![0u8; request::REQUEST_BUFFER].into_boxed_slice().try_into().unwrap();
-        Worker { app, reader, buf, out: Vec::with_capacity(OUT_START) }
+        Worker { app, reader, buf, out: Vec::with_capacity(OUT_START), proxy: client::trusted_proxy() }
     }
 
     /// Serves one TCP connection: one request, one response, then close.
@@ -221,7 +223,10 @@ impl Worker {
                 // `set` borrows `self.reader`; `self.app` and `self.out` are different fields, so
                 // all three can be used here.
                 let set = self.reader.current(&self.app.published);
-                // rate-limit (#61): the limiter is asked here, before any answer is chosen.
+                // Who is asking (src/client.rs): the key the rate limits count by. Without a
+                // proxy this is the TCP peer, one comparison and no allocation.
+                let _client = client::key(client::address(&req, peer.ip(), self.proxy));
+                // rate-limit (#61): the limiter is asked here with `_client`, before any answer is chosen.
                 match answer_prepared(&req, set) {
                     // A prepared response is already the finished bytes: one write, no copy, no allocation.
                     Some(hot) => stream.write_all(hot.bytes()),

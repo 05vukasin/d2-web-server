@@ -670,6 +670,8 @@ def run(srv):
 
     section_clock(srv, code_103, people)
 
+    section_trusted_proxy(srv)
+
     section_accounts(srv, people)
 
     section_vip_edit_cancel(srv, people)
@@ -848,6 +850,42 @@ def section_clock(srv, petar_code, people):
     check("a malformed FAKE_NOW stops the server with exit code 2", p.returncode == 2, p.returncode)
 
     srv.start()
+
+
+def section_trusted_proxy(srv):
+    """TRUSTED_PROXY (src/client.rs): which mode is active is printed at start-up, a malformed
+    value stops the server, and a CF-Connecting-IP header, believed or not, changes no answer.
+    Whom the server believes is proved by the unit tests of src/client.rs; it shows in answers
+    only once the limits use it."""
+    print("trusted proxy")
+    folder = Path(tempfile.mkdtemp(prefix="marathon-e2e-proxy-"))
+    try:
+        srv.stop()
+        srv.start({"TRUSTED_PROXY": "127.0.0.1"}, log=folder / "proxy.log")
+        log = (folder / "proxy.log").read_text()
+        check("TRUSTED_PROXY prints the proxy mode at start-up",
+              "CF-Connecting-IP when the TCP peer is 127.0.0.1" in log, log)
+        plain = srv.request("GET", "/api/state")
+        ok = all(srv.request("GET", "/api/state", headers={"CF-Connecting-IP": value}) == plain
+                 for value in ("198.51.100.7", "2001:db8::1", "nope", "198.51.100.7, 203.0.113.9"))
+        with socket.create_connection(("127.0.0.1", srv.port), timeout=5) as s:
+            s.sendall(b"GET /api/state HTTP/1.1\r\nCF-Connecting-IP: 198.51.100.7\r\n"
+                      b"CF-Connecting-IP: 203.0.113.9\r\n\r\n")
+            twice = s.recv(64)
+        check("a CF-Connecting-IP header, once, twice or malformed, changes no answer",
+              ok and plain[0] == 200 and twice.startswith(b"HTTP/1.1 200"), (plain[0], twice))
+        srv.stop()
+
+        p = subprocess.run([str(srv.binary)], env=srv.env({"TRUSTED_PROXY": "proxy.example"}),
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+        check("a malformed TRUSTED_PROXY stops the server with exit code 2", p.returncode == 2, p.returncode)
+
+        srv.start(log=folder / "plain.log")
+        log = (folder / "plain.log").read_text()
+        check("without TRUSTED_PROXY the client is the TCP peer, and it says so",
+              "the TCP peer (TRUSTED_PROXY is not set)" in log, log)
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
 
 
 def section_accounts(srv, people):

@@ -23,7 +23,12 @@
    it is sent with one `write_all`. A `HEAD` is routed there as a `GET` and the body is cut off, so
    the handlers never see `HEAD` (`HEAD /api/mine` is the `GET` answer without its body,
    `HEAD /api/register` is `405`, an unknown path `404`).
-7. The connection is closed: one request per connection. A client that closes, or runs out of
+7. Before the answer is chosen, `client::address` decides who the client is, for the rate limits
+   (`src/client.rs`): the TCP peer, or, when that peer is exactly `TRUSTED_PROXY`, the address in
+   its `CF-Connecting-IP` header, if the header occurs once and holds one IP address. The parser
+   keeps that header's first value and counts its lines. Without `TRUSTED_PROXY` this is one
+   comparison; in every mode it allocates nothing and makes no system call.
+8. The connection is closed: one request per connection. A client that closes, or runs out of
    time, gets no answer.
 
 Reading a request allocates nothing; the cost of a whole request is below.

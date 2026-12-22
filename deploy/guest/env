@@ -8,3 +8,6 @@ DATA=/var/lib/d2
 # The metrics endpoint, reachable only from the laptop's side of d2tap0. Ignored by builds that
 # have no metrics yet.
 METRICS_ADDR=10.77.0.2:9101
+# Behind a tunnel on the laptop: believe CF-Connecting-IP only from this peer (src/client.rs).
+# No public tunnel for now, so it stays unset and the client is the TCP peer.
+#TRUSTED_PROXY=10.77.0.1

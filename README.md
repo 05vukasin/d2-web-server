@@ -39,6 +39,14 @@ moment; it keeps running from there. The server prints a warning with the shift 
 malformed value stops it with exit code 2. This makes the 48-hour rule and the statuses `locked` and
 `finished` reachable before the race.
 
+`TRUSTED_PROXY=10.77.0.1` names the one machine allowed to tell the server who the visitor is: from
+that TCP peer, and only from it, the `CF-Connecting-IP` header a Cloudflare tunnel writes is taken
+as the client's address (when it occurs once and holds one IP address; otherwise the client is the
+peer). Unset, the client is always the TCP peer. Set it only when the server is reachable solely
+through that proxy, or a visitor connecting from the proxy's address could choose their own.
+The server prints which mode is active; a value that is not one IP address stops it with exit
+code 2. The address is what the rate limits will count by (`src/client.rs`).
+
 Every pull request is checked by GitHub Actions with the same `./scripts/dev.sh check`, plus a
 size report in the job summary; no benchmarks run there because shared runners are too noisy.
 
