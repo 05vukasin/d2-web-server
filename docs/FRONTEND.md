@@ -66,10 +66,10 @@ starts or ends with white space.
 | File | First line | Top-level names it holds |
 |---|---|---|
 | `core.js` | `const $=id=>...` | `$`, `lcg`, `root`, `mq`, `isNight` |
-| `pixel.js` | banner "5x7 pixel font" | `G`, `cells`, `rect`, `textCells`, `runs`, `shape`, `svgShape`, `pixelButton` |
+| `pixel.js` | banner "5x7 pixel font" | `G`, `cells`, `textCells`, `runs`, `shape`, `svgShape`, `pixelButton` |
 | `clock.js` | banner "one clock" | `BEAT`, `beats`, `t`, `timer`, `inView`, `calm`, `still`, `beat`, `sync` and its listeners |
 | `logo.js` | banner "logo" | `word`, `logo`, `lit`, `spark` and its beat function |
-| `races.js` | banner "races as coins" | `races`, `coin`, `free`, `closed`, `coins`, `tokens`, `info`, `sel`, `days`, `drawTop`, `burst`, the click handler on the coins |
+| `races.js` | banner "races as coins" | `races`, `disc`, `COIN`, `makeCoin`, `drawRing`, `free`, `vfree`, `sum`, `closed`, `coins`, `twinkle` (a beat function), `tokens`, `info`, `sel`, `days`, `drawTop`, `burst`, the click handler on the coins |
 | `state.js` | banner "participants" | `people`, `ver`, `cfg`, `fin`, `entries`, `skew`, `hasMine`, `apply`, `ask`, `post` |
 | `text.js` | the comment that starts `/* "2027-04-17T09:00" ->` | `DAYS`, `when`, `ERR`, `errText`, `norm`, `esc` |
 | `list.js` | `const list=$('people'),q=$('q');` | `list`, `q`, `fresh`, `rows`, `none`, `show`, `X`, the cancel click handler |

@@ -380,3 +380,64 @@ page draws exactly the same DOM:
 
 `front sync` passes every step (a guest, an account, a VIP place, an edit to another race, the
 page's own cancel, 35 changes while the page did not ask, a restart, a registration after it).
+### #105: the coins built once and updated in place
+
+A coin was one SVG `<rect>` per cell in several layers plus one per place in the ring, and
+`drawTop()` and `drawPick()` threw all six coins away and parsed them again with `innerHTML` on
+every tap on a coin and on every change of the state. Now (`static/js/races.js`) the picture of a
+coin is four paths computed once and shared by all six coins, plus the digits; a coin is 13
+elements (the button, the `<svg>`, 5 paths of art, the ring's `<g>` and 5 ring paths: taken,
+free, free and dim at this beat, and the same two for the VIP places). `coins(el, cur, ok)` makes a
+row's coins the first time it is drawn (the popup's on first opening) and afterwards only sets
+`aria-pressed`, `disabled`, `aria-label` and the `d` of the ring paths that changed. The twinkle of
+the free dots is a beat function on the clock of #104 instead of one CSS animation per dot: a free
+dot is dim for 3 of every 14 beats, one beat after its neighbour.
+
+What a refresh that brings a change costs now: three buttons get three attributes each, and each
+ring is computed (one square per place) and its paths written only where the
+text changed; no HTML is parsed (`inner_click` 0) and no element is created or destroyed, so the
+focused or touched coin stays. On every beat the same ring computation runs for the visible coins,
+and in practice two or four `d` attributes per coin change.
+
+Measured with `./scripts/dev.sh front cost` on top of feea10d, before and after; the same at all
+three sizes unless noted:
+
+| Key | before | after |
+|---|---:|---:|
+| `page_bytes` | 45829 | 46260 |
+| `page_bytes_gz` | 16923 | 17086 |
+| `script_bytes` | 30525 | 31005 |
+| `script_bytes_gz` | 12390 | 12567 |
+| `style_bytes` | 10863 | 10814 |
+| `style_bytes_gz` | 3428 | 3414 |
+| `nodes` | 2935 | 358 |
+| `svg_nodes` | 2652 | 75 |
+| `anims` | 73 | 14 |
+| `inner_load` (390x844) | 267148 | 26846 |
+| `inner_click` | 129302 | 0 |
+| `inner_dialog` (390x844) | 144391 | 23739 |
+| `focus_after_coin` | false | true |
+| `nodes_dialog` | 5556 | 402 |
+| `anims_dialog` | 144 | 26 |
+
+All other keys are unchanged. The page is 156 B larger as gzip (16862 to 17018 in
+`./scripts/dev.sh size`) and 431 B as plain text: the old drawing was one short generator of
+markup, the new one needs the shared paths, the code that builds a coin once, the code that
+updates it, and the beat function. `docs/budgets.tsv` and `PLAIN_BUDGET` follow.
+
+`front shots` before and after, `front diff`: 0 differing pixels in 55 of 65 files, every coin
+included. The other ten are the files that differ between two runs of the same code (sections on
+#103 and #104): the 8 `qr` scenes, and the dialog and error scenes at 1280x800 and 844x390, where
+the JMBG and e-mail lines lie 1 px apart (y 452 to 546, below the coins at y 180 to 245).
+
+The motion is the same except for the twinkle's rhythm, which a 125 ms beat cannot hit exactly:
+
+| What | before | after |
+|---|---|---|
+| a free dot dim | 0.32 s of every 1.80 s | 0.375 s (3 beats) of every 1.75 s (14 beats) |
+| delay to the neighbouring dot | 0.13 s | 0.125 s (1 beat) |
+
+The dim spot travels in the same direction at nearly the same speed. With reduced motion every
+free dot is lit, as before, also when the setting changes while the page is open. Because the
+buttons are no longer rebuilt, their bobbing and a pressed coin's spinning ring no longer restart
+from the beginning on each tap and each refresh.

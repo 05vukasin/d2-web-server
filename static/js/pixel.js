@@ -10,7 +10,6 @@ Q:'.XXX.X...XX...XX...XX.X.XX..X..XX.X',' ':'...................................
 6:'..XX..X...X....XXXX.X...XX...X.XXX.',7:'XXXXX....X...X...X...X....X....X...',8:'.XXX.X...XX...X.XXX.X...XX...X.XXX.',
 9:'.XXX.X...XX...X.XXXX....X...X..XX..'};
 const cells=(ch,ox,oy)=>{const out=[];[...G[ch]].forEach((v,i)=>{if(v==='X')out.push([ox+i%5,oy+(i/5|0)])});return out};
-const rect=([x,y],c)=>`<rect x="${x}" y="${y}" width="1.02" height="1.02"${c?` fill="${c}"`:''}/>`;
 const textCells=(s,ox,oy)=>[...s].flatMap((ch,i)=>cells(ch,ox+i*6,oy));
 const runs=(set,W,H,ox,oy,pad=0)=>{let d='';for(let y=0;y<H;y++){let x=0;while(x<W){if(set[y*W+x]){let s=x;while(x<W&&set[y*W+x])x++;d+=`M${s+ox} ${y+oy}h${x-s+pad}v${1+pad}h${s-x-pad}z`}else x++}}return d};
 /* cells -> one path. The pad keeps the small overlap the single rectangles had, so the pixels come out the same. */

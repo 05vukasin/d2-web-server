@@ -1,6 +1,6 @@
 key	max	comment
 page_head_bytes	197	the gzip answer: Content-Encoding, Vary, a weak ETag and Cache-Control (#69); 206 before the lean head of #99
-page_body_bytes	17300	the page as gzip -9 (17209 with the line-format decoder of #39, +347; 16862 with the one 8 Hz clock of #104, +176; 16686 with VIP, editing and cancelling of #22, +1019; 15667 with the account views of #20; 14195 before them), rounded up to 100. With its 197 B of headers the page is over the first flight of 14480, which the owner accepted for the assignment's account and VIP views (test/size.py prints by how much)
+page_body_bytes	17400	the page as gzip -9 with the line-format decoder of #39 and the coins built once of #105 (to be set to the measured value; 16862 before both)
 state_304_bytes	60	the whole "nothing new" answer; 74 before the lean head of #99
 state_body_bytes	2631	all regular places taken; +8 B for "vip":5, the VIP places per race (#21). Every VIP registration adds 2 B (",1") to its list entry
 syscalls_state_304	11	10.0 in CI; one above, because futex moves with scheduling
