@@ -15,6 +15,11 @@ for where it is going.
 
 All data in this repository is synthetic. This is a school project, not an official registration.
 
+For the oral defence: [docs/ASSIGNMENT.md](docs/ASSIGNMENT.md) maps every requirement of the
+assignment to the code and its checks, [docs/WALKTHROUGH.md](docs/WALKTHROUGH.md) explains the code
+in reading order, [docs/PROTOCOL.md](docs/PROTOCOL.md) describes what goes over the network, and
+[docs/DEFENCE.md](docs/DEFENCE.md) is the demonstration script with likely questions.
+
 ## Run it
 
 ```
