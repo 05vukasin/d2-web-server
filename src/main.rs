@@ -3,6 +3,7 @@
 //! Suggested reading order: main.rs -> pool.rs -> http.rs -> router.rs -> assets.rs
 //! -> store.rs -> citizens.rs -> model.rs -> receipt.rs -> jmbg.rs -> date.rs -> crypto.rs
 
+mod accounts;
 mod assets;
 mod citizens;
 mod crypto;
