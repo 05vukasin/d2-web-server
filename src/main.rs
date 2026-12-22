@@ -82,6 +82,19 @@ fn main() -> std::io::Result<()> {
         return Err(e);
     }
 
+    // `salvage`: a command a person types once, after the server refused a journal that is
+    // damaged in the middle (status 3). It never listens on a port. It is an argument and not an
+    // environment variable on purpose: a variable could stay set in a service file and salvage
+    // at every start. Exit status 0: the server can start now; 3: the journal is foreign; 1:
+    // any other error (such as a server holding the folder), and then nothing has changed.
+    if std::env::args().nth(1).as_deref() == Some("salvage") {
+        if let Err(e) = store::salvage(&data) {
+            eprintln!("salvage failed: {}", e);
+            std::process::exit(if e.kind() == std::io::ErrorKind::InvalidData { 3 } else { 1 });
+        }
+        return Ok(());
+    }
+
     // Load the citizens database and replay every registration stored on disk.
     // Exit status 3 means the journal needs a person (damaged, or written by another version);
     // 1 stays for every other start-up error, such as a port in use.

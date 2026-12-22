@@ -181,7 +181,12 @@ before (the format is described at the top of `src/journal.rs`). An unfinished l
 trace of a crash in the middle of a write that no client was told about, is cut off at start and
 kept in `data/registrations.log.cut`. Damage anywhere else, or a journal in the old format without
 checksums, makes the server refuse to start with exit status 3 instead of guessing, and the file is
-left untouched for a person to restore or repair.
+left untouched for a person to restore or salvage. `DATA=<folder> ./d2-web-server salvage`, typed
+once by a person, never listens on a port and refuses to run while a server holds the folder. On a
+journal damaged in the middle it keeps every record whose checksum is correct, writes a clean journal
+(new id, same version) with the atomic replace described below, keeps the damaged file as
+`data/registrations.log.damaged`, and reports the lost lines by line number and byte offset only,
+never their contents. On an intact journal it changes nothing.
 At every start, and while running as soon as 256 records are no longer needed (cancellations,
 edits and the registrations they replaced), the journal is rewritten to its live content: a header
 that keeps the version and the next start number of every race, then the accounts and the live

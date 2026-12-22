@@ -171,7 +171,7 @@ pub fn scan(bytes: &[u8]) -> Scan {
         return out;
     }
 
-    let mut seqs = SeqCheck { base: 0, last: 0, in_snapshot: true };
+    let mut seqs = SeqCheck { base: 0, last: 0, in_snapshot: true, lenient: false };
     let mut pos = 0;
     let mut line_no = 0;
     while pos < bytes.len() {
@@ -204,6 +204,46 @@ pub fn scan(bytes: &[u8]) -> Scan {
     out
 }
 
+/// A line of a damaged journal that `scan_lenient` could not keep: where it is in the file, never
+/// what it holds (it may hold a JMBG, an e-mail address or a password hash).
+#[derive(Debug, PartialEq, Eq)]
+pub struct Lost {
+    /// Counted from 1, as in `Verdict::Damaged`.
+    pub line: usize,
+    /// Of its first byte, from the start of the file.
+    pub offset: usize,
+    /// Its bytes, the LF included.
+    pub len: usize,
+}
+
+/// Like `scan`, but never stops: every line that is intact (checksum correct) and understood is
+/// returned, every other line is listed as lost. Only for `salvage` (src/store.rs), which a
+/// person runs on a journal that `scan` calls `Damaged`. The same `intact` and `interpret` as
+/// `scan`; what differs: sequence numbers need not follow each other (around a lost line they
+/// cannot), and a header anywhere but on line 1 is lost. A line is the bytes up to and with an
+/// LF, so damage that removes or adds an LF changes the line count after it: the numbers refer
+/// to the damaged file as it is. Never panics, whatever the bytes are.
+pub fn scan_lenient(bytes: &[u8]) -> (Option<Header>, Vec<Record>, Vec<Lost>) {
+    let mut out = Scan { header: None, records: Vec::new(), good_len: 0, verdict: Verdict::Clean };
+    let mut seqs = SeqCheck { base: 0, last: 0, in_snapshot: false, lenient: true };
+    let mut lost = Vec::new();
+    let (mut pos, mut line_no) = (0, 0);
+    while pos < bytes.len() {
+        line_no += 1;
+        let rest = &bytes[pos..];
+        let len = rest.iter().position(|&b| b == b'\n').map_or(rest.len(), |end| end + 1);
+        // No LF (the end of the file), or longer than any record: lost without a look inside.
+        let kept = rest[len - 1] == b'\n'
+            && len <= MAX_RECORD
+            && intact(&rest[..len - 1]).is_some_and(|payload| interpret(payload, line_no, &mut out, &mut seqs).is_ok());
+        if !kept {
+            lost.push(Lost { line: line_no, offset: pos, len });
+        }
+        pos += len;
+    }
+    (out.header, out.records, lost)
+}
+
 /// Returns the payload of a line (LF already removed) when its checksum matches.
 fn intact(line: &[u8]) -> Option<&[u8]> {
     let tab = line.iter().rposition(|&b| b == b'\t')?;
@@ -228,11 +268,17 @@ struct SeqCheck {
     last: u64,
     /// Still right after the header, where snapshot records may stand.
     in_snapshot: bool,
+    /// `scan_lenient`: any seq above 0 is accepted. (0 never: a seq of 0 in a salvaged journal
+    /// would become its `base_seq`, and `scan` allows snapshot records only above 0.)
+    lenient: bool,
 }
 
 impl SeqCheck {
     /// `may_be_snapshot`: the record is of a kind a rewrite writes (`R` or `A`).
     fn accept(&mut self, seq: u64, may_be_snapshot: bool) -> Result<(), &'static str> {
+        if self.lenient {
+            return if seq > 0 { Ok(()) } else { Err("sequence number out of order") };
+        }
         // Snapshot records exist only after a rewrite, so never with base_seq 0.
         if self.in_snapshot && may_be_snapshot && self.base > 0 && seq == self.base {
             return Ok(());
@@ -408,23 +454,7 @@ impl Journal {
     /// Damage anywhere else, and a file this version cannot read, fail with
     /// ErrorKind::InvalidData: `main` then refuses to start. Messages never hold record contents.
     pub fn open(dir: &Path) -> io::Result<Opened> {
-        let dir_file = File::open(dir)?;
-        // One server per data folder. Two would each replay the journal, keep their own state and
-        // append: the same start number handed out twice, places filled twice, and a journal the
-        // next start refuses. `try_lock` is flock(fd, LOCK_EX | LOCK_NB) on Linux; it works on a
-        // directory handle and is released by the kernel when the process ends in any way,
-        // kill -9 included, so there is no lock file to clean up and no stale lock.
-        // The directory is locked, not the journal: a later task renames a new journal over the
-        // old one, and a lock on the old file would then protect nothing. And it is locked before
-        // the journal is read, or a second server could cut off as "unfinished" a record that the
-        // first one is in the middle of writing.
-        match dir_file.try_lock() {
-            Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) => {
-                return Err(io::Error::other(format!("another server is already using {}", dir.display())));
-            }
-            Err(std::fs::TryLockError::Error(e)) => return Err(e),
-        }
+        let dir_file = lock(dir)?;
         let path = dir.join(FILE_NAME);
         // A leftover of a rewrite that a crash interrupted before its rename (step 2 of
         // `rewrite`). The journal itself is complete, so the leftover is not needed; it is
@@ -438,35 +468,8 @@ impl Journal {
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
         let found = scan(&bytes);
-
-        match found.verdict {
-            Verdict::Clean | Verdict::TornTail => {}
-            Verdict::Damaged { line } => {
-                // A skipped line could have been a registration or a cancellation; only a person
-                // can tell which, so the server does not guess.
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "journal: {} is damaged at line {} and intact records follow it. A crash cannot \
-                         cause this, so the server will not guess what the line was. Restore a backup \
-                         or repair the file.",
-                        path.display(),
-                        line
-                    ),
-                ));
-            }
-            Verdict::Foreign { line, reason } => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "journal: {}, line {}: {}. The file is intact but this version of the server \
-                         cannot use it.",
-                        path.display(),
-                        line,
-                        reason
-                    ),
-                ));
-            }
+        if let Some(e) = refusal(&path, &found.verdict) {
+            return Err(e);
         }
 
         if found.verdict == Verdict::TornTail {
@@ -628,6 +631,63 @@ impl Journal {
         }
     }
 
+    /// Salvage only (src/store.rs): takes the lock on the data folder exactly as `open` does, so
+    /// it cannot run while a server uses the folder, and reads the journal without changing
+    /// anything. Returns the journal (only `replace_with` may be called on it), its bytes and
+    /// the strict scan. A missing journal is an error: there is nothing to salvage.
+    pub fn open_for_salvage(dir: &Path) -> io::Result<(Journal, Vec<u8>, Scan)> {
+        let dir_file = lock(dir)?;
+        let path = dir.join(FILE_NAME);
+        // Read-only: `replace_with` gives the new journal its own handle and drops it.
+        let mut file = File::open(&path)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        let found = scan(&bytes);
+        let journal = Journal {
+            file,
+            dir: dir_file,
+            path,
+            id: String::new(),
+            seq: 0,
+            len: 0,
+            records: 0,
+            failed: false,
+        };
+        Ok((journal, bytes, found))
+    }
+
+    /// Salvage only: gives the damaged journal a second name, `registrations.log.damaged` (or
+    /// `registrations.log.damaged-<unix time>` if that one is taken), then puts `header` and
+    /// `events` (each with `seq == header.base_seq`, snapshot records) in its place with
+    /// `replace_file`. Returns the second name.
+    ///
+    /// A hard link, not a rename: renaming the original away and then the new file in would
+    /// leave, after a crash between the two, no journal at all, and the next start would create
+    /// an empty one. With the link the original always has a name and is never deleted. If the
+    /// link fails (a file system without hard links), nothing has changed.
+    pub fn replace_with(&mut self, header: &Header, events: &[Event]) -> io::Result<PathBuf> {
+        let mut content = encode_header(header);
+        for event in events {
+            content.extend(encode_event(header.base_seq, event)?); // before anything is touched
+        }
+        let mut damaged = self.path.clone().into_os_string();
+        damaged.push(".damaged");
+        let mut damaged = PathBuf::from(damaged);
+        if let Err(e) = std::fs::hard_link(&self.path, &damaged) {
+            if e.kind() != io::ErrorKind::AlreadyExists {
+                return Err(e);
+            }
+            // An earlier salvage left its original: keep both.
+            let mut other = damaged.into_os_string();
+            other.push(format!("-{}", crate::date::now()));
+            damaged = PathBuf::from(other);
+            std::fs::hard_link(&self.path, &damaged)?;
+        }
+        // The directory sync at the end of `replace_file` also puts the new name on disk.
+        self.replace_file(&content)?;
+        Ok(damaged)
+    }
+
     /// Puts `content` in place of the journal, atomically, and returns a handle to the new file
     /// (read and append, like the one `open` makes). The steps and what a crash (kill -9 or a
     /// power cut) at any point leaves at the next start:
@@ -683,6 +743,54 @@ impl Journal {
         }
         Ok(file)
     }
+}
+
+/// Opens the data directory and takes the exclusive lock on it: one server (or one salvage) per
+/// data folder. Two servers would each replay the journal, keep their own state and append: the
+/// same start number handed out twice, places filled twice, and a journal the next start
+/// refuses. `try_lock` is flock(fd, LOCK_EX | LOCK_NB) on Linux; it works on a directory handle
+/// and is released by the kernel when the process ends in any way, kill -9 included, so there is
+/// no lock file to clean up and no stale lock.
+///
+/// The directory is locked, not the journal: a rewrite renames a new journal over the old one,
+/// and a lock on the old file would then protect nothing. And it is locked before the journal is
+/// read, or a second server could cut off as "unfinished" a record that the first one is in the
+/// middle of writing. The returned handle holds the lock; see `Journal::dir`.
+fn lock(dir: &Path) -> io::Result<File> {
+    let dir_file = File::open(dir)?;
+    match dir_file.try_lock() {
+        Ok(()) => Ok(dir_file),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            Err(io::Error::other(format!("another server is already using {}", dir.display())))
+        }
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
+/// Why the server must not start on a journal with this verdict, as an error of kind
+/// InvalidData (exit status 3 in `main`), or `None` when it may. Shared by `Journal::open` and
+/// the salvage, so both print the same words. The message never holds record contents.
+pub fn refusal(path: &Path, verdict: &Verdict) -> Option<io::Error> {
+    let msg = match verdict {
+        Verdict::Clean | Verdict::TornTail => return None,
+        // A skipped line could have been a registration or a cancellation; only a person can
+        // tell which, so the server does not guess. Salvage keeps the rest; a person runs it.
+        Verdict::Damaged { line } => format!(
+            "journal: {} is damaged at line {} and intact records follow it. A crash cannot cause \
+             this, so the server will not guess what the line was. Restore a backup, or run \
+             \"{} salvage\" to keep every intact record.",
+            path.display(),
+            line,
+            std::env::args().next().unwrap_or_else(|| "d2-web-server".to_string())
+        ),
+        Verdict::Foreign { line, reason } => format!(
+            "journal: {}, line {}: {}. The file is intact but this version of the server cannot use it.",
+            path.display(),
+            line,
+            reason
+        ),
+    };
+    Some(io::Error::new(io::ErrorKind::InvalidData, msg))
 }
 
 /// Deletes a file; a file that is not there is not an error.
@@ -963,6 +1071,49 @@ mod tests {
         assert_eq!(s.verdict, Verdict::Damaged { line: 3 });
         assert_eq!(s.good_len, lines[0].len() + lines[1].len());
         assert_eq!(s.records.len(), 1);
+    }
+
+    /// Two damaged lines in the middle (lines 4 and 8): every other record comes back, and the
+    /// two lost lines are named by line number, offset and length.
+    #[test]
+    fn lenient_scan_keeps_everything_intact() {
+        let lines = sample_lines();
+        let mut bytes = lines.concat();
+        let start = |n: usize| lines[..n - 1].iter().map(|l| l.len()).sum::<usize>();
+        for n in [4, 8] {
+            bytes[start(n) + 2] ^= 0x01; // a digit of the seq: the checksum no longer matches
+        }
+        assert_eq!(scan(&bytes).verdict, Verdict::Damaged { line: 4 });
+        let (head, records, lost) = scan_lenient(&bytes);
+        assert_eq!(head, Some(header(0)));
+        let kept: Vec<Vec<u8>> = records.iter().map(encode_record).collect();
+        let expected: Vec<Vec<u8>> =
+            lines.iter().enumerate().filter(|(i, _)| ![0, 3, 7].contains(i)).map(|(_, l)| l.clone()).collect();
+        assert_eq!(kept, expected);
+        assert_eq!(
+            lost,
+            [4, 8].map(|n| Lost { line: n, offset: start(n), len: lines[n - 1].len() })
+        );
+        // An intact journal loses nothing.
+        let (_, records, lost) = scan_lenient(&lines.concat());
+        assert_eq!((records.len(), lost.len()), (lines.len() - 1, 0));
+    }
+
+    #[test]
+    fn lenient_scan_survives_every_single_bit_flip() {
+        let lines = sample_lines();
+        let bytes = lines.concat();
+        let mut copy = bytes.clone();
+        for bit in 0..bytes.len() * 8 {
+            copy[bit / 8] ^= 1 << (bit % 8);
+            let (head, records, lost) = scan_lenient(&copy);
+            assert!(head.is_none() || head == Some(header(0)), "bit {}", bit);
+            for r in &records {
+                assert!(lines[1..].contains(&encode_record(r)), "bit {}", bit);
+            }
+            assert!(!lost.is_empty(), "bit {}", bit);
+            copy[bit / 8] ^= 1 << (bit % 8);
+        }
     }
 
     #[test]
