@@ -58,6 +58,7 @@ python3 test/fill.py empty    # cancel what the script registered
 | `src/model.rs` | races, shirts, a registration |
 | `src/receipt.rs` | the text receipt (Serbian) |
 | `src/jmbg.rs`, `src/date.rs`, `src/crypto.rs` | control digit, calendar and Belgrade time, SHA-256 and random tokens |
+| `src/sys.rs` | epoll, eventfd, signalfd, accept4 and limits: the only `unsafe` code, behind a safe interface |
 | `static/index.html` | the whole front end: one document, no framework, no web fonts |
 | `test/e2e.py` | end-to-end test of the API against the real binary |
 | `test/fill.py`, `test/gen_citizens.py` | fill the races; generate the 8-million-citizen test database |
