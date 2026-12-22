@@ -55,7 +55,7 @@ starts or ends with white space.
 |---|---|---|
 | `base.css` | `:root{` | custom properties, theme, body, `#bg`, `.gut`, `svg` |
 | `top.css` | the banner comment "first screen" | `.top`, `#logo`, coins (`.tok`), `#info`, `.pbtn` |
-| `dialog.css` | the banner comment "popup" | `dialog`, `.shape`, `.view`, `.x`, `.pick`, `.sizes`, `.px`, `.chip`, `.field`, `.err`, `#done`, `#qrv`, `.qr` |
+| `dialog.css` | the banner comment "popup" | `dialog`, `.shape`, `.view`, `.x`, `.pick`, `.sizes`, `.px`, `.chip`, `.field`, `.err`, `#done`, `#qrv`, `.qr`, `#me`, `.ttl`, `#found`, `.tk`, `.st` |
 | `list.css` | the banner comment "list panel" | `.panel` to `.note`, `.spark` |
 | `motion.css` | the line that defines the keyframes named `bob` | all keyframes, the reduced-motion rule, `[hidden]` |
 
@@ -73,9 +73,10 @@ starts or ends with white space.
 | `form.js` | banner "popup form" | `dlg`, `form`, `done`, `qrv`, `pick`, `sizes`, `err`, `race`, `size`, `go`, `submit`, `mineList`, `setGo`, `drawPick`, `frame`, `views`, `openForm` |
 | `ticket.js` | the comment that starts `/* QR is drawn from the same cells` | `qrLib`, `loadQR`, `showQR`, click handlers of `#qrv`, `#go`, `#close` |
 | `register.js` | the comment that starts `/* JMBG: DDMMGGGRRBBBK` | `jmbg`, `age`, `mark`, `shake`, the submit handler |
+| `lookup.js` | banner "my registrations" | `MAIL`, `my`, `found`, `mErr`, `me`, `ST`, `openMy`, `ticketRow`, click handler of `#me`, submit handler of `#my` |
 | `scene.js` | banner "background scene" | `P`, `KEYS`, `toU32`, `pal`, `PAL`, `I`, `bg`, `bx`, `S`, `t`, `build`, `SPR`, `render`, `tick`, `sync` and its listeners |
 | `edge.js` | banner "crumbling diagonal edge" | `edge` |
-| `boot.js` | `let lastW=0;` | `lastW`, the ResizeObserver on body, the four start-up calls, the 15 second timer |
+| `boot.js` | `let lastW=0;` | `lastW`, the ResizeObserver on body, the four start-up calls, the 15 second timer, opening `#moje` |
 
 `ticket.js` is named so on purpose: `static/qr.js` is the third-party QR library, served on its own.
 

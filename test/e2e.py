@@ -190,6 +190,7 @@ def run(srv):
     status, _, found = srv.json("POST", "/api/lookup", {"jmbg": ANA["jmbg"], "email": ANA["email"]})
     check("lookup by JMBG and e-mail finds both", status == 200 and len(found) == 2, found)
     check("lookup with the wrong e-mail finds nothing", srv.json("POST", "/api/lookup", {"jmbg": ANA["jmbg"], "email": "x@example.rs"})[2] == [])
+    section_lookup(srv)
 
     print("cancelling")
     status, _, d = srv.json("POST", "/api/mine/cancel", {"num": 101})
@@ -238,7 +239,8 @@ def run(srv):
     check("garbage request line answers 400", raw(srv.port, b"GARBAGE\r\n\r\n").startswith(b"HTTP/1.1 400"))
     check("oversized header answers 431", raw(srv.port, b"GET / HTTP/1.1\r\nX: " + b"a" * 9000 + b"\r\n\r\n").startswith(b"HTTP/1.1 431"))
     check("oversized body answers 413", raw(srv.port, b"POST /api/register HTTP/1.1\r\nContent-Length: 999999\r\n\r\n").startswith(b"HTTP/1.1 413"))
-    check("header names are case-insensitive", raw(srv.port, b"POST /api/lookup HTTP/1.1\r\ncontent-length: 3\r\n\r\na=b").startswith(b"HTTP/1.1 200"))
+    body = urllib.parse.urlencode({"jmbg": ANA["jmbg"], "email": ANA["email"]}).encode()
+    check("header names are case-insensitive", raw(srv.port, b"POST /api/lookup HTTP/1.1\r\ncontent-length: %d\r\n\r\n%s" % (len(body), body)).startswith(b"HTTP/1.1 200"))
     silent = [socket.create_connection(("127.0.0.1", srv.port)) for _ in range(4)]
     t = time.time()
     ok = srv.request("GET", "/api/state")[0] == 200
@@ -248,6 +250,21 @@ def run(srv):
     section_clock(srv, code_103, people)
 
     loadgen_checks(srv, Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / ".bin" / "server").resolve().parent / "loadgen")
+
+
+def section_lookup(srv):
+    """"My registrations" by JMBG and e-mail: malformed fields are named, not answered with []."""
+    print("lookup")
+    status, _, d = srv.json("POST", "/api/lookup", {"jmbg": "0101990715558", "email": ANA["email"]})
+    check("lookup rejects a malformed JMBG", (status, d) == (400, {"error": "bad_jmbg"}), (status, d))
+    status, _, d = srv.json("POST", "/api/lookup", {"jmbg": ANA["jmbg"], "email": "ana@example"})
+    check("lookup rejects a malformed e-mail", (status, d) == (400, {"error": "bad_email"}), (status, d))
+    status, _, found = srv.json("POST", "/api/lookup", {"jmbg": ANA["jmbg"], "email": ANA["email"]})
+    keys = {"num", "name", "race", "shirt", "fee", "ref", "status"}
+    check("lookup lists number, race, shirt, fee and status", status == 200 and found and keys <= set(found[0]), (status, found))
+    # Marko is in the citizens file but has not registered (yet: the race for the last places comes later).
+    status, _, found = srv.json("POST", "/api/lookup", {"jmbg": "1206985714747", "email": "marko@example.rs"})
+    check("lookup of a person with no registration is an empty list", (status, found) == (200, []), (status, found))
 
 
 def section_clock(srv, petar_code, people):

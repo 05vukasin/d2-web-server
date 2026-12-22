@@ -51,6 +51,8 @@ python3 test/fill.py empty    # cancel what the script registered
 - After registering, the runner gets a text receipt and a QR code for the cash desk.
 - A registration can be cancelled from the same device (HttpOnly cookie) or with the code
   printed on the receipt, until 48 hours before the start.
+- MOJE PRIJAVE (also `/#moje`) lists a person's registrations by JMBG and e-mail, each with its
+  status: in processing, locked in the last 48 hours, or finished.
 - Everything survives a restart: each change is appended to a journal and fsynced before
   the client gets its answer.
 
@@ -89,7 +91,7 @@ python3 test/fill.py empty    # cancel what the script registered
 | `GET /api/mine` | registrations this device holds a cookie for |
 | `POST /api/mine/cancel` (`num`, optional `code`) | cancels a registration |
 | `GET /api/mine/receipt/<num>` | the receipt as a text file |
-| `POST /api/lookup` (`jmbg, email`) | all registrations of one person, with status |
+| `POST /api/lookup` (`jmbg, email`) | all registrations of one person, with status (`open`, `locked`, `finished`); `400 bad_jmbg` / `bad_email` for a malformed field |
 
 Errors are JSON with a short code, for example `{"error":"day_taken"}`; the front end turns codes
 into Serbian text. The user interface is in Serbian; code, comments and documentation are in English.

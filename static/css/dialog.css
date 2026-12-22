@@ -43,3 +43,16 @@ dialog::backdrop{background:rgb(5 7 15/.6)}
 #qrv .sizes{margin-bottom:10px}
 .qr{width:min(72%,240px);margin:4px auto 12px;animation:pop .3s steps(4)}
 
+/* "my registrations": the button under the main one, a "press start" prompt */
+#me{all:unset;cursor:pointer;font-size:12px;letter-spacing:.06em;padding:6px 10px;background:var(--shade);color:#fff}
+#me::before{content:">";color:var(--pink);margin-right:1ch;animation:blink 1s steps(1) infinite}
+#me:focus-visible{outline:var(--p) solid var(--yel);outline-offset:2px}
+.ttl{margin:0;font-size:11px;letter-spacing:.12em;color:var(--soft);text-align:center}
+#found .none{text-align:center;margin:8px 0}
+.tk{padding:10px 0;border-bottom:2px dashed var(--line)}
+.tk p{margin:0;display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px}
+.tk i{width:10px;height:10px;background:var(--c);flex:none}
+.tk b{color:var(--c)}
+.st{font-size:11px;font-weight:700;padding:2px 6px;color:#121826;background:var(--grn)}
+.st.locked{background:var(--yel)}
+.st.finished{background:var(--line);color:var(--soft)}
