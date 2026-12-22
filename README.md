@@ -112,7 +112,6 @@ python3 test/fill.py empty    # cancel what the script registered
 | `src/citizens.rs` | citizens database: small CSV plus a 3-bytes-per-person binary file |
 | `src/journal.rs` | the journal: record format, scanner, opening with repair of an unfinished last record, appending |
 | `src/crc32.rs` | CRC-32, the checksum at the end of every journal line |
-| `src/citizens.rs` | citizens database: small CSV plus a 5-bytes-per-person binary file |
 | `src/model.rs` | races, shirts, a registration |
 | `src/receipt.rs` | the text receipt (Serbian) |
 | `src/qr.rs` | the QR code for the cash desk: one fixed symbol, encoder and tests |
@@ -143,8 +142,7 @@ python3 test/fill.py empty    # cancel what the script registered
 | `GET /api/mine` | registrations this device holds a cookie for, each with its QR matrix (`qr`: 21 rows as 6 hex digits each) |
 | `POST /api/mine/cancel` (`num`, optional `code`) | cancels a registration; after an edit by an account the code on the receipt works with the new number |
 | `GET /api/mine/receipt/<num>` | the receipt as a text file |
-| `POST /api/lookup` (`jmbg, email`) | all registrations of one person, with status (`open`, `locked`, `finished`); `400 bad_jmbg` / `bad_email` for a malformed field |
-| `POST /api/lookup` (`jmbg, email`) | all registrations of one person, with status (without `qr`) |
+| `POST /api/lookup` (`jmbg, email`) | all registrations of one person, with status (`open`, `locked`, `finished`) and without `qr`; `400 bad_jmbg` / `bad_email` for a malformed field |
 | `POST /api/account/register` (`username, password, name, jmbg, email`) | `201 {"account":{"username","name"}}` and the session cookie; `400 bad_username` / `bad_password` / `bad_jmbg` / `bad_email`, `403 unknown_citizen` / `name_mismatch`, `409 username_taken` / `jmbg_taken`, `503 accounts_full` |
 | `POST /api/account/login` (`username, password`) | `200`, the same body and the session cookie; `403 bad_login` for an unknown user and a wrong password alike |
 | `POST /api/account/logout` | always `200 {"ok":true}`; ends the session and deletes the cookie |
@@ -171,11 +169,6 @@ The file carries a format version: a file of another format version stops the se
 message that says how to rebuild it. A missing `citizens.bin` is fine: only `citizens.csv` is used.
 [docs/CITIZENS.md](docs/CITIZENS.md) shows, with `test/citizens_bound.py`, that the data holds
 20.1 bits per person, so the 24.5-bit file is 22 % above its information bound.
-`data/registrations.log` is the journal.
-8,104,195 made-up citizens born 1962 to 2008, in 40.6 MB (40,592,540 bytes). It is not in git;
-rebuild it with `python3 test/gen_citizens.py` (needs numpy, about 10 to 25 seconds). Every person
-is a pure function of their JMBG and a fixed seed, so the file always comes out identical, with
-SHA-256 `840acfd636cb1eacf0db3d2472f890acccc3c8d8840f9073c87be797537c28b2`.
 `data/registrations.log` is the journal: a header line, then one line per registration or
 cancellation, each ending with its CRC-32 and carrying a sequence number one higher than the line
 before (the format is described at the top of `src/journal.rs`). An unfinished last record, the

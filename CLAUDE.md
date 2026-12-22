@@ -44,8 +44,10 @@ and bandwidth as possible, and to prove every claim with a measurement.
   Its transfer size is a feature: measure it before and after (`./scripts/dev.sh size`).
   `./scripts/dev.sh size` (also the last step of `check`) fails when the page is over its ceiling in
   `docs/budgets.tsv` or in `test/size.py`; a pull request that shrinks the page lowers the ceiling,
-  one that grows it raises the ceiling and says how many bytes it added and why. The gzip page
-  (headers included) must stay under the first TCP flight of 14,480 B, at empty and at full state.
+  one that grows it raises the ceiling and says how many bytes it added and why. The first TCP
+  flight is 14,480 B: the gzip page (headers included) fitted in it until the account and VIP views
+  of the assignment were added, which the owner accepted; `size` prints how far over it is, and
+  getting back under that line is worth more than any other saving on the page.
 
 ## Working on an issue
 
