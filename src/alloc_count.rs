@@ -67,6 +67,7 @@ mod tests {
     const BUDGET_STATE_HEAD: u64 = 0;
     const BUDGET_PAGE_200: u64 = 0;
     const BUDGET_PAGE_304: u64 = 0;
+    const BUDGET_STATE_SINCE_CURRENT: u64 = 0;
     const BUDGET_REGISTER_REJECTED: u64 = 42;
 
     /// The header lines a real browser sends (the `browser` profile of the load generator).
@@ -209,6 +210,17 @@ mod tests {
         let req = request("GET / HTTP/1.1", &[&if_none_match], "");
         let (response, allocs, bytes) = measure(&app, &req);
         report("page-304", &response, allocs, bytes, 304, BUDGET_PAGE_304);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `GET /s/<current>`, "anything new?" when nothing is: the prepared 204. A new server is at
+    /// version 0.
+    #[test]
+    fn alloc_state_since_current() {
+        let (app, dir) = open_app("state-since-current");
+        let req = request("GET /s/0 HTTP/1.1", &[], "");
+        let (response, allocs, bytes) = measure(&app, &req);
+        report("state-since-current", &response, allocs, bytes, 204, BUDGET_STATE_SINCE_CURRENT);
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -4,9 +4,9 @@ This is the one description of how the server sends the public state: the races 
 list. The encoder is `src/wire.rs`; the reference decoder is `decode_state` in `test/e2e.py`;
 both are checked against the same test vectors, `test/state_vectors.txt`.
 
-`GET /s` answers the whole state in this format. `GET /api/state` (JSON) stays as it is, as the
-readable view and as the oracle the end-to-end test compares `/s` with; the page moves to `/s` in
-a later task (#39).
+`GET /s` answers the whole state in this format, and `GET /s/<N>` what changed since version N
+(below). `GET /api/state` (JSON) stays as it is, as the readable view and as the oracle the
+end-to-end test compares `/s` with; the page moves to `/s` in a later task (#39).
 
 ## In one sentence
 
@@ -63,14 +63,21 @@ So 0, 1 and 2 are regular places and 4, 5 and 6 are VIP places; 3 and 7 are unus
 
 ### Records
 
-- `put` adds the entry with that start number, or replaces the entry with that number where it
-  is. Applying it twice gives the same list.
+- `put` adds the entry with that start number at the end of the list, or replaces the entry with
+  that number where it is. Applying it twice gives the same list.
 - `remove` deletes the entry with that start number, if there is one. Also idempotent.
 
 A full state contains only `put` records, in the order of the server's list. Lists of changes
-(`GET /s/<N>`, #38) use both.
+(`GET /s/<N>`) use both: a registration is a `put`, a cancellation a `remove`.
 
-An empty body means "nothing new".
+**An edit is a `remove` and a `put`.** An edit that changes the race also changes the start number
+(every race has its own block of numbers), so it is sent as `-<old>` followed by a `put` of the new
+number, and a decoder adds that entry at the end of its list. The server's list does the same: an
+edit to another number moves the registration to the end (`State::apply_edit`). So the order a
+decoder builds from changes is always the order of the server's list, with no record type for
+edits. An edit of the shirt only keeps the number and changes nothing public: no record.
+
+"Nothing new" has no body at all (a 204, below).
 
 ## Rules that keep the format safe and extensible
 
@@ -125,7 +132,7 @@ HTTP/1.1 200 OK\r\nConnection: close\r\nCache-Control: max-age=5\r\nContent-Leng
 | `Cache-Control: max-age=5` | a cache (a CDN or the browser) may answer for 5 seconds; this also merges the questions of several tabs of one browser. An answer up to 5 s old is safe: the next one brings the change. |
 | `Content-Length` | tells a complete answer from a cut one |
 | no `Content-Type` | RFC 9110 section 8.3 is a SHOULD. The page reads the body as text, and it always starts with `1`, so no browser sniffs it as HTML. |
-| no `ETag` | a later task (#38) puts the version into the URL (`/s/<N>`), so a validator would only add bytes to every question |
+| no `ETag` | the version is in the URL of the questions (`/s/<N>`), so a validator would only add bytes to every question |
 | no `Date` | RFC 9110 section 6.6.1 says an origin with a clock MUST send it. We knowingly do not: a Date would change every second, and the answer is built once per version of the state. Caches use the time they received it. |
 
 Every header today has a space after the colon, which RFC 9112 section 5 makes optional. Both the
@@ -142,6 +149,85 @@ Sizes today, read off a raw socket (head + body, plain; the body after `gzip -9`
 
 The head of `/s` would be 79 B (empty) and 81 B (full) without the reason phrase and the spaces
 after the colons.
+
+## GET /s/N: what changed since version N
+
+A page that holds the state of version N asks `GET /s/<N>` every few seconds. Almost always
+nothing has changed, so that answer is the one to make short. N is 1 to 10 ASCII digits; V is the
+current version.
+
+| Request | Answer |
+|---|---|
+| N = V | `204`, no body: nothing new |
+| N < V, at most 32 changes back, and the changes shorter than the full state | `200`, body: header `10<V>` (no flags: keep your copy) and the records of changes N+1 to V in order |
+| anything else: N > V, N more than 32 back, changes not shorter, a value above `u32::MAX`, leading zeros | the same bytes as `GET /s`: the full state (RESET) |
+| `/s/`, `/s/abc`, `/s/-1`, eleven or more digits, anything after the digits | `404`, like any unknown path |
+
+A change that touched nothing public (a new account, an edit of the shirt only) still counts as a
+version: the answer for it is the header alone, `10<V>\n`.
+
+Examples from `test/e2e.py`. Version 2 to 3, Petar registers (21 bytes; "ć" is two):
+
+```
+103\n1020Petar Simić\n
+```
+
+Two cancellations, from version 3: `105\n-101\n-102\n`.
+
+### How it is answered
+
+Every answer is prepared in advance, in the same `prepare` (`src/store.rs`) that builds `/s`:
+`/s/<V>` (the 204) and `/s/<V-1>`, `/s/<V-2>`, ... as long as the list of changes is shorter than
+the full state, at most 32 of them. They are answered before the router, like every prepared
+target, without allocating (`alloc_state_since_current` in `src/alloc_count.rs` counts 0). The
+store keeps the public records of the last 32 changes (`State.recent`, one entry per journal
+record, empty for a change with nothing public). A well-formed N with no entry is answered by the
+router with the prepared `/s` (`router::state_since`), which checks the digits byte by byte.
+
+The version is the journal's sequence number, so it survives a restart. The recent records are
+rebuilt from the journal when the server starts, but only from the records after the journal's
+last rewrite; a rewrite (at start, whenever the journal holds a cancellation or an edit) keeps the live registrations, not their
+history. A page further back than that simply gets the full state.
+
+### The answers byte by byte
+
+Nothing new, 72 bytes:
+
+```
+HTTP/1.1 204 No Content\r\nConnection: close\r\nCache-Control: max-age=5\r\n\r\n
+```
+
+One change, 84 + 21 = 105 bytes:
+
+```
+HTTP/1.1 200 OK\r\nConnection: close\r\nCache-Control: max-age=5\r\nContent-Length: 21\r\n\r\n
+103\n1020Petar Simić\n
+```
+
+| Part | Why |
+|---|---|
+| `204` | "no content" is exactly "nothing new", and a 204 needs no `Content-Length` (RFC 9110 section 8.6 forbids it). The reason phrase `No Content` is what the response writer adds today (#99 decides it for all answers). |
+| `Connection: close` | as for `GET /s`: the server closes after one answer and must say so |
+| `Cache-Control: max-age=5` | the version is in the URL, so one URL has the same right answer for everybody and any cache may give it. An old "nothing new" delays news by at most 5 s; an old list of changes brings the page to an older version, from which it simply asks again. |
+| no `ETag` | the version in the URL is the validator; a second one would only add bytes to every question and to every request (`If-None-Match`) |
+| no `Content-Type`, no `Date` | as for `GET /s` |
+
+Sizes, read off a raw socket (head + body). The JSON question they replace is
+`GET /api/state` with a 35-byte `If-None-Match` header in every request:
+
+| Question | Line format | JSON (`/api/state`) |
+|---|---|---|
+| nothing new | 72 + 0 = 72 B (no validator in the request) | 74 B (the 304), + 35 B in the request |
+| one change (a registration) | 84 + 21 = 105 B | the whole state again: 2,789 B at 90 places |
+| too far back | the full state: 1,965 B at 90 places, 148 B empty | 2,789 B / 432 B |
+
+Without the reason phrase and the spaces after the colons (#99) "nothing new" would be 60 bytes.
+
+Memory, counted by `changes_memory_at_full_state` in `src/store.rs` (not measured as RSS): at
+full state with the longest records (90 places, names of 22 bytes, the last 32 changes all
+registrations) the 33 prepared answers are 17,205 B of response bytes, their targets and slots in
+the sorted list of the set 5,445 B, and the 32 recent records 1,632 B: 24,282 B in all. They are
+rebuilt with every change, a few hundred times in the life of the site.
 
 ## Why lines and not binary
 
@@ -163,13 +249,17 @@ the binary rows are the recorded reason, nothing that is built.
 ## The test vectors
 
 `test/state_vectors.txt` lists cases. Each starts from an empty server, applies `put <num> <code>
-<name>` and `remove <num>` lines (each is one change, so the version is their count), optionally
-`skew <seconds>`, and ends with `full <message>`: the exact body of `GET /s` for that state, with
-a line feed written as `\n` (and a tab as `\t`, a backslash as `\\`). The cases: empty; three
-registrations; a cancellation; an edit that keeps its place; a name with a tab; a name with `<`
-and `&`; the longest name in `data/citizens.csv` (22 bytes); VIP places; the test clock.
+<name>`, `edit <old> <num> <code> <name>` and `remove <num>` lines (each is one change, so the
+version is their count), optionally `skew <seconds>`, may ask `since <N> <message>` (the exact body
+of `GET /s/<N>` at that point, `(nothing)` for the 204), and ends with `full <message>`: the exact
+body of `GET /s` for that state, with a line feed written as `\n` (and a tab as `\t`, a backslash
+as `\\`). The cases: empty; three registrations; a cancellation; a put that keeps its place; a
+name with a tab; a name with `<` and `&`; the longest name in `data/citizens.csv` (22 bytes); VIP
+places; the test clock; an edit to another race (remove and put, the entry goes to the end);
+changes that are not shorter than the full state (the answer is the full state).
 
 - `vectors_match_the_encoder` in `src/wire.rs` encodes each case and compares byte for byte.
 - "the Python decoder passes the shared vectors" in `test/e2e.py` decodes each message and
-  compares the list, the races, the version and the skew.
+  compares the list, the races, the version and the skew; a `since` message is applied to the
+  list as it was at version N.
 - The page's decoder (#39) will read the same file.

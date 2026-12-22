@@ -114,6 +114,15 @@ pub fn answer_dynamic(req: &Request, app: &App, set: &Set, out: &mut Vec<u8>) {
         return;
     }
     let head = req.method == Method::Head;
+    // `GET /s/<N>` for an N with no prepared answer: the full state, already built.
+    if matches!(req.method, Method::Get | Method::Head) {
+        if let Some(full) = router::state_since(req.path, set) {
+            let len = if head { full.head_len() } else { full.bytes().len() };
+            out.clear();
+            out.extend_from_slice(&full.bytes()[..len]);
+            return;
+        }
+    }
     // `Request` is `Copy`: the copy shares the same slices of the buffer.
     let as_get = Request { method: if head { Method::Get } else { req.method }, ..*req };
     let head_len = build(out, &router::route(&as_get, app));
