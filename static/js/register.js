@@ -9,6 +9,9 @@ function jmbg(v){
 }
 const age=(b,on)=>on.getFullYear()-b.getFullYear()-((on.getMonth()<b.getMonth()||(on.getMonth()===b.getMonth()&&on.getDate()<b.getDate()))?1:0);
 const mark=(id,bad)=>$(id).classList.toggle('bad',bad);
+/* A pasted JMBG often brings a space or a quote. A length limit on the field would cut the last
+   digit off instead, so the field has none: keep the digits, at most 13, as the visitor types. */
+for(const id of['f-jmbg','m-jmbg','a-j'])$(id).oninput=e=>{const t=e.target,v=t.value.replace(/\D/g,'').slice(0,13);if(v!==t.value)t.value=v};
 const shake=(b=submit)=>b.animate([{transform:'translateX(-6px)'},{transform:'translateX(6px)'},{transform:'none'}],{duration:240,easing:'steps(3)'});
 form.addEventListener('submit',async e=>{
   e.preventDefault();
