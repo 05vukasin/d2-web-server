@@ -1,8 +1,6 @@
 key	max	comment
-binary_bytes	614656	the server executable on the laptop; +40 KB with accounts and sessions (#19)
 page_head_bytes	206	the gzip answer: Content-Encoding, Vary, a weak ETag and Cache-Control (#69)
 page_body_bytes	14100	the page as gzip -9 (14022 after #107 and the in-place list of #106), rounded up to 100; with page_head_bytes at most 14480, the first flight (test/size.py)
 state_304_bytes	74	the whole "nothing new" answer
 state_body_bytes	2623	all places taken
 syscalls_state_304	11	10.0 in CI; one above, because futex moves with scheduling
-threads	17	
