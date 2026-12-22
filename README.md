@@ -23,6 +23,8 @@ All data in this repository is synthetic. This is a school project, not an offic
 ./scripts/dev.sh front cost   # what the page costs in a browser (docs/CLIENT_COST.md)
 ```
 
+Building needs Rust 1.89 or newer (`File::try_lock`, which locks the data folder).
+
 `ADDR` and `DATA` change the listening address and the data folder:
 `ADDR=127.0.0.1:8080 DATA=/tmp/try ./scripts/dev.sh run`.
 
@@ -57,6 +59,12 @@ python3 test/fill.py empty    # cancel what the script registered
   status: in processing, locked in the last 48 hours, or finished.
 - Everything survives a restart: each change is appended to a checksummed journal in one write
   and fdatasynced before the state in memory changes and the client gets its answer.
+- One server per data folder: at start the server takes an exclusive lock (`flock`) on the data
+  folder, and a second server on the same folder stops with `cannot start: another server is
+  already using <dir>` and exit status 1. The kernel drops the lock when the process ends, even on
+  `kill -9`, so there is no lock file to clean up. `kill -9` is a supported way to stop the server:
+  `test/durability.py` kills it in the middle of a burst of registrations and checks that every
+  acknowledged one is still there.
 
 ## Layout
 

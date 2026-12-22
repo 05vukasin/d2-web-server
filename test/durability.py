@@ -1,5 +1,7 @@
 """Durability checks of the journal (data/registrations.log): its checksummed format, the repair
-of an unfinished last record, and the refusal to start on damage or on an old format.
+of an unfinished last record, the refusal to start on damage or on an old format, one server per
+data folder, kill -9 in the middle of a burst of registrations, and a write that fails half way
+as on a full disk.
 
 test/e2e.py calls `run(binary)`; every check here uses data folders of its own. The checksums
 are verified with `zlib.crc32`, an implementation independent of src/crc32.rs, so these checks
@@ -8,10 +10,16 @@ also prove the server's CRC-32.
 The folders live in the system temporary directory, which is often a RAM disk: fdatasync returns
 at once there. These checks are about logic, not about what fsync costs.
 """
+import csv
+import http.client
+import resource
 import shutil
+import signal
 import stat
 import subprocess
 import tempfile
+import threading
+import time
 import zlib
 from pathlib import Path
 
@@ -69,6 +77,11 @@ def run(binary):
     folders = []
     try:
         _run(binary, folders)
+        started = time.monotonic()
+        second_instance(binary, folders)
+        kill_test(binary, folders)
+        full_disk(binary, folders)
+        print(f"  (lock, kill and full-disk checks took {time.monotonic() - started:.1f} s)")
     finally:
         for data in folders:
             shutil.rmtree(data, ignore_errors=True)
@@ -182,3 +195,158 @@ def _run(binary, folders):
     check("the version continues after a restart",
           status == 201 and len(after) == 6 and after[:5] == lines and int(after[-1].split(b"\t")[1]) == 5
           and crc_ok(after[-1]), (status, [l[:12] for l in after]))
+
+
+def fresh(folders):
+    data = new_folder()
+    folders.append(data)
+    return data
+
+
+def second_instance(binary, folders):
+    """flock on the data directory: a second server on the same folder must not start."""
+    data = fresh(folders)
+    srv = Server(binary, data)
+    srv.start()
+    try:
+        code, err = refused(binary, data)  # its own free port: only the folder is shared
+        check("a second server on the same data folder refuses to start",
+              code == 1 and f"cannot start: another server is already using {data}" in err, (code, err))
+        status, _, d = srv.json("GET", "/api/state")
+        check("the first server keeps answering", status == 200 and d["list"] == [], (status, d))
+    finally:
+        srv.stop()
+
+
+def everyone():
+    """All people of data/citizens.csv as registration forms. Person i asks for race
+    ("21", "10", "42")[i % 3]."""
+    with open(ROOT / "data" / "citizens.csv", encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+    return [{"name": f"{r['first_name']} {r['last_name']}", "jmbg": r["jmbg"], "email": f"p{i}@example.rs",
+             "race": ("21", "10", "42")[i % 3], "shirt": "M"} for i, r in enumerate(rows)]
+
+
+# What the kill test does NOT prove: SIGKILL ends the process, but the operating system keeps
+# running and still holds everything the process wrote, synced or not. The test therefore proves
+# the order of the steps (write to the journal, then answer) and the recovery code. It cannot
+# prove that data survives a power cut; only pulling the power of a real or virtual machine can.
+THREADS = 8
+THRESHOLDS = (1, 7, 23, 50, 80)
+
+
+def kill_test(binary, folders):
+    people = everyone()
+    # The last 8 people are kept out of the burst. The burst then holds 112 people: 38 ask for the
+    # half marathon (30 places), 37 for the 10 km (40 places), 37 for the marathon (20 places).
+    # The 10 km never fills, so a reserved person asking for it can always register afterwards.
+    burst, reserve = people[:-THREADS], people[-THREADS:]
+    later = next(p for p in reserve if p["race"] == "10")
+    for threshold in THRESHOLDS:
+        kill_round(binary, fresh(folders), threshold, burst, later)
+
+
+def kill_round(binary, data, threshold, burst, later):
+    srv = Server(binary, data)
+    srv.start()
+    acked, lock, stop = {}, threading.Lock(), threading.Event()
+
+    def client(people):
+        for p in people:
+            if stop.is_set():
+                return
+            try:
+                status, _, d = srv.json("POST", "/api/register", p)
+            except (OSError, http.client.HTTPException, ValueError):
+                continue  # the server died under this request: it was not acknowledged
+            if status == 201:
+                with lock:
+                    acked[d["registration"]["num"]] = d["registration"]["name"]
+
+    threads = [threading.Thread(target=client, args=(burst[i::THREADS],)) for i in range(THREADS)]
+    try:
+        for t in threads:
+            t.start()
+        # The threshold of 80 may not be reached if the races fill in an unlucky order: then the
+        # kill comes when every client has finished.
+        while len(acked) < threshold and any(t.is_alive() for t in threads):
+            time.sleep(0.001)
+        srv.proc.kill()  # SIGKILL: the server cannot catch it, finish a write or clean up
+        srv.proc.wait()
+    finally:
+        stop.set()
+        for t in threads:
+            t.join()
+        if srv.proc.poll() is None:
+            srv.proc.kill()
+            srv.proc.wait()
+    # A 201 that a client read after the kill was still sent before it, so it counts.
+    acked = dict(acked)
+
+    srv.start()  # the same folder
+    try:
+        rows = srv.json("GET", "/api/state")[2]["list"]
+        status, _, d = srv.json("POST", "/api/register", later)
+        new = d.get("registration", {}).get("num") if d else None
+        after = srv.json("GET", "/api/state")[2]["list"]
+    finally:
+        srv.stop()
+    listed = {r[0]: r[1] for r in rows}
+    tag = f"(killed after {len(acked)} acknowledged, threshold {threshold})"
+    check(f"kill -9: every acknowledged registration is there after the restart {tag}",
+          all(listed.get(num) == name for num, name in acked.items()),
+          {num: (name, listed.get(num)) for num, name in acked.items() if listed.get(num) != name})
+    check(f"kill -9: nothing is listed twice {tag}", len(listed) == len(rows), sorted(r[0] for r in rows))
+    check(f"kill -9: at most one unacknowledged registration per client thread appears {tag}",
+          0 <= len(rows) - len(acked) <= THREADS, (len(rows), len(acked)))
+    race = next((r[2] for r in after if r[0] == new), None)
+    same_race = [r[0] for r in rows if r[2] == race]
+    check(f"kill -9: the next start number is new {tag}",
+          status == 201 and race is not None and all(new > n for n in same_race), (status, new, same_race))
+
+
+def full_disk(binary, folders):
+    """A limit on the size of any file the server writes (RLIMIT_FSIZE) makes the kernel refuse
+    a write half way, as a full disk does: the first bytes are accepted, the rest fails with
+    EFBIG. It needs no root rights and no special file system. SIGXFSZ, which the kernel also
+    sends, is ignored, and an ignored signal stays ignored across exec."""
+    data = fresh(folders)
+    path = data / JOURNAL
+    srv = Server(binary, data)
+    srv.start()  # once without the limit, to measure the header the server writes
+    srv.stop()
+    header_len = path.stat().st_size
+    hard = resource.getrlimit(resource.RLIMIT_FSIZE)[1]
+
+    def limited():
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        # A registration record takes about 150 bytes: 60 are accepted, the rest is refused.
+        resource.setrlimit(resource.RLIMIT_FSIZE, (header_len + 60, hard))
+
+    person, other = PEOPLE[0], PEOPLE[1]
+    srv.start(preexec_fn=limited)
+    try:
+        before = path.read_bytes()
+        status, _, d = register(srv, person)
+        check("full disk: the client is told it failed", status == 500 and d == {"error": "storage"}, (status, d))
+        check("full disk: nothing changed in memory", numbers(srv) == [], numbers(srv))
+        check("full disk: no half record stays in the file", path.read_bytes() == before,
+              (len(before), path.stat().st_size))
+        status, _, d = register(srv, other)
+        check("full disk: a second attempt fails the same way and the file is still clean",
+              status == 500 and d == {"error": "storage"} and path.read_bytes() == before and numbers(srv) == [],
+              (status, d, path.stat().st_size))
+        # Space is back: lift the limit of the running server.
+        resource.prlimit(srv.proc.pid, resource.RLIMIT_FSIZE, (resource.RLIM_INFINITY, hard))
+        status, _, d = register(srv, person)
+        num = d.get("registration", {}).get("num") if d else None
+        check("space is back: the next registration succeeds", status == 201, (status, d))
+    finally:
+        srv.stop()
+    srv.start()
+    try:
+        listed = numbers(srv)
+    finally:
+        srv.stop()
+    check("full disk: after a restart exactly the successful registration is there",
+          num is not None and listed == [num], (num, listed))

@@ -306,8 +306,10 @@ pub const FILE_NAME: &str = "registrations.log";
 pub struct Journal {
     /// Opened for reading and appending (O_APPEND: every write goes to the current end).
     file: File,
-    /// The data directory, kept open: a directory is synced through a handle to it, and the
-    /// later durability tasks (the lock, the rewrite) need it again after creating a file.
+    /// The data directory, kept open: a directory is synced through a handle to it, and this
+    /// handle holds the exclusive lock that keeps a second server out of the folder. The kernel
+    /// ties the lock to the open handle, so the field must live (never be reopened or dropped) as
+    /// long as the server runs. Nothing reads it after `open`, hence the `allow`.
     #[allow(dead_code)]
     dir: File,
     #[allow(dead_code)] // read by the later durability tasks
@@ -337,6 +339,22 @@ impl Journal {
     /// ErrorKind::InvalidData: `main` then refuses to start. Messages never hold record contents.
     pub fn open(dir: &Path) -> io::Result<Opened> {
         let dir_file = File::open(dir)?;
+        // One server per data folder. Two would each replay the journal, keep their own state and
+        // append: the same start number handed out twice, places filled twice, and a journal the
+        // next start refuses. `try_lock` is flock(fd, LOCK_EX | LOCK_NB) on Linux; it works on a
+        // directory handle and is released by the kernel when the process ends in any way,
+        // kill -9 included, so there is no lock file to clean up and no stale lock.
+        // The directory is locked, not the journal: a later task renames a new journal over the
+        // old one, and a lock on the old file would then protect nothing. And it is locked before
+        // the journal is read, or a second server could cut off as "unfinished" a record that the
+        // first one is in the middle of writing.
+        match dir_file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(io::Error::other(format!("another server is already using {}", dir.display())));
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(e),
+        }
         let path = dir.join(FILE_NAME);
         // One handle for both reading and appending. Mode 0600 (applied only when the file is
         // created here): the journal holds JMBGs and e-mail addresses, other local users must
