@@ -42,7 +42,18 @@ function frame(){
   el.innerHTML=svgShape(s,{fill:'var(--card)',line:'var(--ink)',shadow:'var(--pink)',deb:'var(--pink)',size:`width="${s.W*cell}" height="${s.H*cell}"`});
 }
 new ResizeObserver(frame).observe(dlg);
-function views(v){form.hidden=v!=='form';done.hidden=v!=='done';qrv.hidden=v!=='qr';my.hidden=v!=='my';auth.hidden=v!=='acct'}
+/* A status line reads text out; emptied first, so that the same sentence is read again. */
+const say=(el,text)=>{el.textContent='';requestAnimationFrame(()=>el.textContent=text)};
+/* The popup is named after its view. A new view moves focus to the popup itself, because the
+   button that was pressed may have been hidden with the old view, and focus on a hidden element
+   is lost. text: what #say reads out. */
+const NAMES={form:'Prijava na trku',done:'Prijava je uspela',qr:'Moj QR kod',my:'Moje prijave'};
+function views(v,text=''){
+  form.hidden=v!=='form';done.hidden=v!=='done';qrv.hidden=v!=='qr';my.hidden=v!=='my';auth.hidden=v!=='acct';
+  dlg.setAttribute('aria-label',NAMES[v]||(mode?'Novi nalog':'Ulaz'));
+  if(dlg.open)dlg.focus();
+  say($('say'),text);
+}
 /* Logged in: the server takes name, JMBG and e-mail from the account, so only race and shirt are
    asked. x: the account registration to change (IZMENI), with its race and shirt chosen. */
 function openForm(x){

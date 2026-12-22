@@ -41,7 +41,7 @@ function coins(el,cur,ok){
   if(!el.cs){el.cs=races.map(makeCoin);el.append(...el.cs.map(c=>c.b))}
   el.cs.forEach((c,i)=>{
     const r=c.r;c.b.setAttribute('aria-pressed',i===cur);c.b.disabled=!ok(r,i);
-    c.b.setAttribute('aria-label',`${r.name}, ${free(r)} slobodnih mesta, ${vfree(r)} VIP`);drawRing(c);
+    c.b.setAttribute('aria-label',closed(r)?r.name+', prijave zatvorene':`${r.name}, ${free(r)} slobodnih mesta, ${vfree(r)} VIP`);drawRing(c);
   });
 }
 /* the twinkle runs on the clock; the popup's coins only while its form is shown */
@@ -51,11 +51,12 @@ calm.addEventListener('change',twinkle);
 const tokens=$('tokens'),info=$('info');
 let sel=-1;
 function days(d){return Math.max(0,Math.ceil((d-48*3600e3-(Date.now()+skew*1e3))/864e5))}
+/* #info is a status line that a screen reader reads out when it changes: written only when the
+   text is new, so a refresh that changes nothing says nothing. */
 function drawTop(){
   coins(tokens,sel,()=>1);tokens.classList.toggle('sel',sel>=0);
-  if(sel<0){info.textContent=`3 TRKE · ${sum(free)} SLOBODNIH MESTA · ${sum(vfree)} VIP`;return}
-  const r=races[sel];
-  info.textContent=`${r.km} KM · ${r.day} · ${free(r)} SLOBODNO · ${vfree(r)} VIP · ${closed(r)?'PRIJAVE ZATVORENE':`PRIJAVE JOŠ ${days(r.start)} D`}`;
+  const r=races[sel],s=r?`${r.km} KM · ${r.day} · ${free(r)} SLOBODNO · ${vfree(r)} VIP · ${closed(r)?'PRIJAVE ZATVORENE':`PRIJAVE JOŠ ${days(r.start)} D`}`:`3 TRKE · ${sum(free)} SLOBODNIH MESTA · ${sum(vfree)} VIP`;
+  if(info.textContent!==s)info.textContent=s;
 }
 function burst(el,color){
   if(still())return;

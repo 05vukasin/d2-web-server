@@ -77,10 +77,10 @@ starts or ends with white space.
 | `races.js` | banner "races as coins" | `races`, `disc`, `COIN`, `makeCoin`, `drawRing`, `free`, `vfree`, `sum`, `closed`, `coins`, `twinkle` (a beat function), `tokens`, `info`, `sel`, `days`, `drawTop`, `burst`, the click handler on the coins |
 | `state.js` | banner "participants" | `people`, `ver`, `cfg`, `fin`, `entries`, `skew`, `mineHere`, `held`, `lone`, `cut`, `got`, `hasMine`, `apply`, `ask`, `stale`, `redraw`, `own`, `put`, `post`, and when to ask: `BASE`, `CAP`, `FRESH`, `wait`, `poll`, `due`, `asked`, `later`, `plan`, `wake`, `here` |
 | `text.js` | the comment that starts `/* "2027-04-17T09:00" ->` | `DAYS`, `when`, `ERR`, `errText`, `norm`, `esc` |
-| `list.js` | `const list=$('people'),q=$('q');` | `list`, `q`, `fresh`, `rows`, `none`, `show`, `X`, the cancel click handler |
-| `form.js` | banner "popup form" | `dlg`, `form`, `done`, `qrv`, `pick`, `sizes`, `err`, `race`, `size`, `go`, `submit`, `mineList`, `setGo`, `drawPick`, `frame`, `views`, `openForm` |
+| `list.js` | `const list=$('people'),q=$('q');` | `list`, `q`, `fresh`, `rows`, `none`, `show`, `qt` and the search box's listener, `X`, `drop`, the cancel click handler |
+| `form.js` | banner "popup form" | `dlg`, `form`, `done`, `qrv`, `pick`, `sizes`, `err`, `race`, `size`, `go`, `submit`, `mineList`, `setGo`, `drawPick`, `frame`, `say`, `NAMES`, `views`, `openForm` |
 | `ticket.js` | the comment that starts `/* The server sends the finished QR matrix` | `showQR`, click handlers of `#qrv`, `#go`, `#close` |
-| `register.js` | the comment that starts `/* JMBG: DDMMGGGRRBBBK` | `jmbg`, `age`, `mark`, `shake`, the submit handler |
+| `register.js` | the comment that starts `/* JMBG: DDMMGGGRRBBBK` | `jmbg`, `age`, `mark`, `why`, `fail`, `FIELD`, `shake`, the submit handler |
 | `lookup.js` | banner "my registrations" | `MAIL`, `my`, `found`, `mErr`, `me`, `ST`, `openMy`, `ticketRow`, click handler of `#me`, submit handler of `#my` |
 | `acct.js` | banner "account" | `flag`, `acct`, `acctRegs`, `mode`, `relog`, `auth`, `aErr`, `sw`, `aGo`, `fetchAcct`, `gone`, `drawMy`, `openAcct`, `logout`, click handler of the `data-a` chips, submit handler of `#acct` |
 | `scene.js` | banner "background scene" | `P`, `KEYS`, `toU32`, `pal`, `PAL`, `I`, `bg`, `bx`, `S`, `build`, `SPR`, `render` (a beat function), its theme listeners |

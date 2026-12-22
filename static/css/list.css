@@ -23,7 +23,7 @@ li span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 li.mine b{color:var(--pink)}
 .cx{all:unset;cursor:pointer;display:flex;align-items:center;gap:6px;min-width:44px;min-height:44px;justify-content:flex-end;margin:-4px 0 -4px -20px;padding:0 6px;font:700 12px/1 var(--mono);color:var(--pink);letter-spacing:.08em;transition:transform .12s steps(2)}
 .cx svg{width:12px;height:12px}
-.cx[aria-pressed=true]{animation:blink .5s steps(1) infinite;margin-left:0}
+.cx.armed{animation:blink .5s steps(1) infinite;margin-left:0}
 .cx:focus-visible{outline:var(--p) solid var(--pink)}
 .tok,.pbtn,.x,.chip,.cx,#me{touch-action:manipulation}
 .note{color:var(--soft);font-size:12px;margin:22px 0 0}

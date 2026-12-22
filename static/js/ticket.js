@@ -4,7 +4,7 @@
    The colours are literal on purpose, not var(--ink)/var(--card): those swap in the night theme,
    and a QR code must stay dark on light for scanners. */
 function showQR(p){
-  views('qr');const mine=mineList(),r=races[p.r],n=21,z=4,q=p.qr||'',set=[];
+  views('qr','QR kod za prijavu '+p.num+'.');const mine=mineList(),r=races[p.r],n=21,z=4,q=p.qr||'',set=[];
   for(let y=0;y<n;y++){const row=parseInt(q.substr(y*6,6),16);for(let x=0;x<n;x++)set.push(row>>(n-1-x)&1)}
   const svg=q.length===n*6?`<svg class="qr" viewBox="0 0 ${n+2*z} ${n+2*z}" shape-rendering="crispEdges" role="img" aria-label="QR kod za prijavu ${p.num}"><rect width="${n+2*z}" height="${n+2*z}" fill="#fff"/><path d="${runs(set,n,n,z,z)}" fill="#121826"/></svg>`:'<p class="err">QR trenutno ne može da se prikaže.</p>';
   qrv.innerHTML=`${mine.length>1?`<div class="sizes">${mine.map(m=>`<button type="button" class="chip px" data-num="${m.num}" aria-pressed="${m===p}">${m.num}</button>`).join('')}</div>`:''}${svg}

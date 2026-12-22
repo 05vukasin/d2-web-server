@@ -58,6 +58,14 @@
   const unnamed = scope => [...scope.querySelectorAll('button, a[href], input, [role=img]')]
     .filter(el => visible(el) && !el.getAttribute('aria-label') && !el.getAttribute('aria-labelledby')
       && !el.textContent.trim() && !(el.labels && el.labels.length)).map(name);
+  // What a keyboard and a screen reader meet: every control Tab reaches in `scope`, in document
+  // order (the page has no positive tabindex, so that is the Tab order), with the name a screen
+  // reader announces (aria-label, else its <label>, else its text); the live regions; who has focus.
+  const said = el => el.getAttribute('aria-label') || (el.labels && el.labels[0] ? el.labels[0].textContent : el.textContent).trim();
+  const tabOrder = scope => [...scope.querySelectorAll('button, a[href], input, [tabindex]')]
+    .filter(el => visible(el) && !el.disabled && el.tabIndex >= 0).map(el => name(el) + '=' + said(el)).join(' | ');
+  const live = () => [...document.querySelectorAll('[role=status], [role=alert], [aria-live]')].map(el => el.id).join(' ');
+  const focused = () => document.activeElement ? name(document.activeElement) : 'none';
   const anims = () => document.getAnimations().filter(a => a.playState === 'running').length;
   // Minus the two injected scripts and the logo's pink sparkle, which is shown half of the time.
   const nodes = () => document.querySelectorAll('*').length - 2 - document.querySelectorAll('#logo .f').length;
@@ -77,11 +85,20 @@
     await openDialog();
     res.small_targets_own = st.concat(smallTargets(dlg));
     res.unnamed_own = un.concat(unnamed(dlg));
+    res.tab_dialog_own = tabOrder(dlg);
     // Wake-ups while the popup is open: the same 4 s count as the idle window.
     f.raf = f.timer = 0;
     await wait(4000);
     res.raf_s_dialog = f.raf / 4; res.timer_s_dialog = f.timer / 4;
     dlg.close();
+    // The two-step cancel from the keyboard: the first press arms the row's button, its name says
+    // what the second press does and the list's status line says it once; after 3 s it is idle.
+    await wait(50);
+    const cx = sel('#people .cx');
+    cx.focus(); cx.click(); await wait(100);
+    res.arm = `${focused()} armed=${cx.classList.contains('armed')} name=${said(cx)} | count=${$('count').textContent}`;
+    await wait(3200);
+    res.arm += ` | after 3 s: armed=${cx.classList.contains('armed')} name=${said(cx)}`;
     await fetch('/__probe', {method: 'POST', body: JSON.stringify(res)});
     return;
   }
@@ -107,6 +124,8 @@
   await wait(200);
 
   const closedSmall = smallTargets(document), closedUnnamed = unnamed(document);
+  res.tab_order = tabOrder(document);
+  res.live = live();
   res.overflow_x = root.scrollWidth - innerWidth;
 
   let tok = sel('#tokens .tok');
@@ -127,6 +146,13 @@
   q.value = first.querySelector('b').textContent[0]; q.dispatchEvent(new Event('input'));
   q.value = ''; q.dispatchEvent(new Event('input'));
   res.row_kept = sel('#people li:not(.none)').__m === 1;
+  // A search is read out once, half a second after the last keystroke.
+  q.value = 'a'; q.dispatchEvent(new Event('input'));
+  const early = $('count').textContent;
+  await wait(700);
+  res.search_say = `at once: "${early}", after 0.7 s: "${$('count').textContent}"`;
+  q.value = ''; q.dispatchEvent(new Event('input'));
+  await wait(700);
 
   f.inner = 0; await openDialog();
   res.inner_dialog = f.inner;
@@ -136,6 +162,23 @@
   res.view_overflow_x = Math.max(0, ...[...document.querySelectorAll('.view')].filter(visible).map(v => v.scrollWidth - v.clientWidth));
   res.small_targets = closedSmall.concat(smallTargets(dlg));
   res.unnamed = closedUnnamed.concat(unnamed(dlg));
+  res.dialog_name = `${dlg.getAttribute('aria-label')}, focus on ${focused()}`;
+  res.tab_dialog = tabOrder(dlg);
+  // Submitting the empty form, then fixing one thing at a time: where focus goes, what the alert
+  // says, which inputs are aria-invalid. Each step fails on the client, so nothing is sent.
+  const step = async () => {
+    $('submit').click();
+    const emptied = $('err').textContent === '';
+    await wait(100);
+    return `${focused()}: ${$('err').textContent}${emptied ? '' : ' (NOT emptied first)'} [${[...dlg.querySelectorAll('[aria-invalid=true]')].map(e => e.id).join(',')}]`;
+  };
+  const walk = [await step()];
+  sel('#pick .tok:enabled').click(); walk.push(await step());
+  sel('#sizes .chip').click(); walk.push(await step());
+  walk.push(await step());  // the same error again: still read out, because #err is emptied first
+  $('f-name').value = 'Pera Perić'; walk.push(await step());
+  $('f-jmbg').value = '0101990710008'; walk.push(await step());
+  res.err_walk = walk.join(' / ');
   dlg.close();
   await wait(50);
   res.focus_after_close = !!document.activeElement && document.activeElement.id === 'go';

@@ -106,6 +106,12 @@ their bounding box.
 | `small_targets` | visible controls that are hard to hit | every visible `button, a[href], input` narrower than 44 px or lower than 36 px: the whole page with the popup closed, plus the popup alone while it is open; a count and the `id` or class of each |
 | `unnamed` | controls a screen reader cannot name | every visible `button, a[href], input, [role=img]` with no `aria-label`, no text and no `<label>`, scanned the same way; a count and a list |
 | `small_targets_own`, `unnamed_own` | the same two scans when the browser owns a registration | one extra load at 390x844 with `?own=1`; the open popup shows the QR code |
+| `tab_order`, `tab_dialog`, `tab_dialog_own` | what Tab reaches and what a screen reader calls each stop: the page with the popup closed, the popup on the form, the popup on the QR code (`?own=1`) | every visible, enabled `button, a[href], input, [tabindex]` with `tabIndex >= 0`, in document order (the page has no positive `tabindex`, so that is the Tab order), as `id-or-class=name`; the name is `aria-label`, else the text of the `<label>`, else the text. Printed, not limited |
+| `live` | the status and alert lines a screen reader listens to | `id` of every `[role=status], [role=alert], [aria-live]` |
+| `search_say` | the search result is read out once, after typing stops | type `a`: `#count` at once and 0.7 s later |
+| `dialog_name` | the popup's name and where focus is, 600 ms after `go.focus(); go.click()` | `aria-label` of `#dlg`, `document.activeElement` |
+| `err_walk` | where focus goes after a failed submit, what `#err` says, which inputs are `aria-invalid` | submit the empty form, then choose a race, a shirt, submit the same error again, a name, a valid JMBG; each step fails on the client, so nothing reaches the server. A step says `(NOT emptied first)` if `#err` was not emptied before the new text (an alert with unchanged text is not read again) |
+| `arm` | the two-step cancel from the keyboard | in the `?own=1` load after the popup closed: focus and press the list's cancel button once; its class, its name and `#count`, then the same 3.2 s later |
 | `raf_s_dialog`, `timer_s_dialog` | `raf_s` and `timer_s` while the popup is open | in the `?own=1` load, after the two scans: a 4 s window with the popup open |
 | `asks_h_idle`, `asks_h_hidden`, `asks_h_active` | questions (`GET /s/<N>`) the page asks in one hour: visible and left alone from loading, hidden, touched every 2 s | the extra load on the simulated clock; questions the browser answers from its cache count too |
 | `wakes_h_hidden` | timer callbacks of the questions during the hidden hour | the same load |
@@ -537,3 +543,36 @@ after the server answers it, `Proxy.hold`), logging in, a VIP registration throu
 an edit to another race, a cancel through the account and logging out. Each also compares the
 rows marked as the visitor's own, the label of the big button and the numbers under MOJE PRIJAVE
 with what the server holds. The logging-in and logging-out steps no longer expect a question.
+
+### #108: the page with a keyboard and a screen reader
+
+Names, order, focus and announcements; nothing a sighted mouse or touch user sees changed, except
+that the focus ring of the coins, the pixel buttons and the close button has a dark ring around the
+yellow one (it showed badly on the white card and the day sky), and that with reduced motion a
+focused field has a solid pink line instead of standing pink dashes. The probe reports the new
+keys in "Keys" (`tab_order`, `tab_dialog`, `tab_dialog_own`, `live`, `search_say`, `dialog_name`,
+`err_walk`, `arm`); they are printed, not limited.
+
+Measured with `./scripts/dev.sh front cost` before and after, the same at all three sizes unless
+noted; every other key is unchanged:
+
+| Key | before | after |
+|---|---:|---:|
+| `page_bytes` | 50179 | 51828 |
+| `page_bytes_gz` | 18868 | 19513 |
+| `script_bytes` | 34880 | 36201 |
+| `script_bytes_gz` | 14321 | 14879 |
+| `style_bytes` | 10814 | 11026 |
+| `style_bytes_gz` | 3414 | 3472 |
+| `nodes` | 359 | 362 |
+| `inner_load` (390x844) | 26846 | 28226 |
+| `nodes_dialog` | 403 | 406 |
+
+The three nodes are the `<h1>` around the logo and the two status lines `#count` and `#say`;
+`inner_load` grew by the name of each row's coloured square (`21 km`, `21 km VIP`), 30 characters
+per row. `front shots` before and after, `front diff`: 0 differing pixels in every `page`, `sel`,
+`list`, `own` and `old` file (33 of 65). The other 32 are the scenes in which the popup is open and
+a control has keyboard focus: `dialog` and `my` differ only in a 64 px square around the close
+button (its new ring), `error` in the box from the first coin to the close button (the failed
+submit now moves focus to the first coin, with its ring), and `qr` also in the QR code and its
+reference, which differ between two runs of the same code (section on #105).
