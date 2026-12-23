@@ -25,7 +25,7 @@ every command before running it, so every QEMU option can be read and explained.
 |---|---|---|
 | Hypervisor | plain `qemu-system-x86_64` with KVM, driven by the script | libvirt is not installed and would add a daemon and XML; one visible command line can be explained at the defence |
 | Guest | Debian 13 "genericcloud" amd64, pinned build `20261217-2695` | systemd and glibc, as on a typical cheap cloud server; has cloud-init and virtio drivers; the server is deployed as the statically linked `.bin/server-static` (musl inside), so it does not depend on the guest's glibc at all (the default `.bin/server` needs `GLIBC_2.34` or newer) |
-| Image format | the raw disk from `debian-13-genericcloud-amd64.tar.xz` (218 MB download, 3.0 GB sparse) | needs no `qemu-img`; a raw file is the simplest thing to explain |
+| Image format | the raw disk from `debian-13-genericcloud-amd64-<build>.tar.xz` (218 MB download, 3.0 GB sparse) | needs no `qemu-img`; a raw file is the simplest thing to explain |
 | Disk size | 4 GiB (`truncate -s 4G`), the guest grows its root partition on first boot | the system uses about 1.1 GB (estimate), the citizens file 40.6 MB |
 | First-boot setup | cloud-init, NoCloud data source, seed on a vfat image labelled `CIDATA` built with `mkfs.vfat` and `mcopy` | no root, no ISO tools ([NoCloud](https://docs.cloud-init.io/en/latest/reference/datasources/nocloud.html)) |
 | Network | one tap device `d2tap0`, laptop `10.77.0.1/24`, guest `10.77.0.2/24`, static, vhost-net | a real interface Wireshark can capture (below) |
@@ -126,7 +126,7 @@ command is a bash script or a plain program.
    deploy/vm.sh fetch
    ```
 
-   Expected: curl's progress, then `debian-13-genericcloud-amd64.tar.xz: OK`, then the extraction of
+   Expected: curl's progress, then `debian-13-genericcloud-amd64-<build>.tar.xz: OK`, then the extraction of
    `disk.raw` (a few seconds). `ls -ls ~/.local/share/d2-vm/base/disk.raw` shows a 3.0 GB file that
    occupies about 1 GB.
 

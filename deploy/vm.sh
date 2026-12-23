@@ -20,7 +20,8 @@ DISK_SIZE="${D2_DISK_SIZE:-4G}"
 VCPU_CPU="${D2_VCPU_CPU:-14}"  # the guest's one vCPU thread; its sibling 15 stays free
 IO_CPUS="${D2_IO_CPUS:-12,13}" # QEMU's other threads (I/O, vhost, main loop)
 IMAGE_BUILD="${D2_IMAGE_BUILD:-20261217-2695}"
-IMAGE_FILE="debian-13-genericcloud-amd64.tar.xz"
+# In a dated build folder every file carries the build in its name (only "latest/" has plain names).
+IMAGE_FILE="debian-13-genericcloud-amd64-$IMAGE_BUILD.tar.xz"
 IMAGE_DIR_URL="https://cloud.debian.org/images/cloud/trixie/$IMAGE_BUILD"
 IMAGE_URL="${D2_IMAGE_URL:-$IMAGE_DIR_URL/$IMAGE_FILE}"
 DRY_RUN="${D2_DRY_RUN:-0}"
