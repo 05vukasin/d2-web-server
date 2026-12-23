@@ -87,11 +87,36 @@ fi
 echo "+ taskset --cpu-list $GEN_CPUS $LOADGEN ${args[*]}"
 [[ "${D2_DRY_RUN:-0}" == 1 ]] && { echo "(dry run: nothing was started)"; exit 0; }
 
-echo "load: watch the virtual machine now (deploy/btop.sh laptop)"
+# What the guest's own kernel counted, read before and after: connections it accepted, and
+# connections it had to turn away because the server was not taking them fast enough.
+guest_counters() {
+    "$ROOT/deploy/vm.sh" ssh 'nstat -az TcpPassiveOpens TcpExtListenOverflows TcpExtListenDrops' 2>/dev/null \
+        | awk '/^Tcp/ {printf "%s ", $2}'
+}
+field() { tr ' ' '\n' <<<"$out" | grep "^$1=" | cut -d= -f2 || true; }
+
+echo "load: watch the virtual machine now (deploy/btop.sh guest)"
+read -r opens0 over0 drops0 <<<"$(guest_counters)"
 out="$(taskset --cpu-list "$GEN_CPUS" "$LOADGEN" "${args[@]}" 2>&1 | tail -1)"
-# The generator prints one line of key=value pairs; show the ones a person wants first.
-for key in ok errors rps p50_us p99_us os_limited; do
-    value="$(tr ' ' '\n' <<<"$out" | grep "^$key=" | cut -d= -f2 || true)"
-    [[ -n "$value" ]] && printf '  %-11s %s\n' "$key" "$value"
+read -r opens1 over1 drops1 <<<"$(guest_counters)"
+
+# The generator checks every answer (docs/LOADGEN.md, "Failures"): the status it expects for that
+# request, a complete head, the announced length. "ok" counts the answers that passed all of it.
+sent="$(field requests)"; ok="$(field ok)"
+failed=0
+for key in err_connect err_timeout err_reset err_ports err_malformed err_length err_status err_other; do
+    n="$(field "$key")"; failed=$(( failed + ${n:-0} ))
+    [[ "${n:-0}" != 0 ]] && printf '  %-22s %s\n' "$key" "$n"
 done
+printf '  %-22s %s\n' "requests sent" "$sent" "answered correctly" "$ok" "failed" "$failed" \
+    "requests per second" "$(field rps)" "typical answer (us)" "$(field p50_us)" "slowest 1 % (us)" "$(field p99_us)"
+if [[ -n "${opens0:-}" && -n "${opens1:-}" ]]; then
+    printf '  %-22s %s\n' "guest: accepted" "$(( opens1 - opens0 )) connections (its kernel's count: one per request, the warm-up second included)" \
+        "guest: turned away" "$(( over1 - over0 + drops1 - drops0 )) (listen queue overflows and drops)"
+fi
+if [[ "$sent" == "$ok" && "$failed" == 0 ]]; then
+    echo "load: every request was answered correctly."
+else
+    echo "load: NOT every request was answered correctly (see the err_ lines above)."
+fi
 echo "load: connection table now $(count) of $max"
