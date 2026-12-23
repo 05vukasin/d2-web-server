@@ -44,6 +44,9 @@ than the `304` it gets back.
 
 ## Throughput and latency (loopback, load generator on the same machine)
 
+These are the numbers of the starting point. Where the project stands now, measured with pinned
+cores and repetitions, is in [RESULTS.md](RESULTS.md).
+
 64 client threads, each opening a new connection per request, 5 seconds:
 
 | Request | Requests per second | p50 | p99 |

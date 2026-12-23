@@ -8,7 +8,8 @@ and the storage. It has **no external Rust dependencies**: HTTP parsing, the epo
 dates and the on-disk formats are all in `src/`.
 
 The goal beyond the assignment is to serve as many visitors as possible with as little memory,
-CPU and bandwidth as possible, and to prove each claim with a measurement. See
+CPU and bandwidth as possible, and to prove each claim with a measurement. **The measured results
+are in [docs/RESULTS.md](docs/RESULTS.md).** See
 [docs/BASELINE.md](docs/BASELINE.md) for where it stands, [docs/COST_MODEL.md](docs/COST_MODEL.md) for what one
 visitor costs and which resource runs out first, [docs/STATE-PROTOCOL.md](docs/STATE-PROTOCOL.md#measured-what-one-visitor-costs)
 for that cost measured in a real browser, before and now, and [docs/PLANNING.md](docs/PLANNING.md)

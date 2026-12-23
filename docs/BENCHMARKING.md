@@ -288,5 +288,9 @@ itself is not counted). A dirty tree is allowed and logged. A smoke run never wr
 
 ## Noise floor
 
-Not measured yet. After the first real session the maintainer writes the spread of the A/A test
-here.
+Measured in the session of 2026-12-23 (commit 03be348, the laptop on mains in the `performance`
+profile, the clock held at 2.7 GHz by the firmware, run with `--force` for that reason):
+`bench compare cost-poll --base .bin/server`, the same executable on both sides, ten interleaved
+runs. A: `srv_cpu_us` 30.09 [29.65 .. 30.87]. B: 30.17 [29.65 .. 31.30]. Verdict of the runner: no
+measurable difference. The ranges are about 4 % wide, so a change smaller than that cannot be shown
+by one such comparison. The session's results are in [RESULTS.md](RESULTS.md).
