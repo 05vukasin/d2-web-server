@@ -7,6 +7,20 @@ table inet d2guard {
     iifname "d2tap0" tcp flags & (syn | ack) == syn counter drop comment "the guest may not open TCP connections to the laptop"
     iifname "d2tap0" meta l4proto udp counter drop comment "no UDP from the guest"
   }
+  # Connection tracking is switched on for the whole laptop as soon as anything uses it (Docker's
+  # rules do). Every connection then costs a table entry for up to 120 s, and this server takes one
+  # connection per request: a load test of 30,000 requests a second fills the table of 262,144
+  # entries in about 9 s, after which the laptop drops NEW connections of every program. The rules
+  # of this table look at flags and interfaces only, never at connection state, so traffic to and
+  # from the guest can simply be left untracked. "raw" runs before connection tracking.
+  chain untracked_in {
+    type filter hook prerouting priority raw; policy accept;
+    iifname "d2tap0" notrack
+  }
+  chain untracked_out {
+    type filter hook output priority raw; policy accept;
+    oifname "d2tap0" notrack
+  }
   chain forward {
     type filter hook forward priority -10; policy accept;
     iifname "d2tap0" counter drop comment "guest traffic is never routed onwards"
