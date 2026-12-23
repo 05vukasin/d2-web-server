@@ -23,6 +23,12 @@ ROOT = Path(__file__).resolve().parent.parent
 CITIZENS = ROOT / "data" / "citizens.csv"
 TOKENS = Path(__file__).resolve().parent / "tokens.json"
 SATURDAY = {"21", "10"}  # these two races share a day: one person may enter only one of them
+# People kept free for a live demonstration: the script never registers them, whichever list it
+# reads, so they can be entered by hand afterwards. All are synthetic, from data/citizens.csv.
+RESERVED = {
+    "0101990715557", "1206985714747", "0803993717377", "2311979710405", "3007001715068",
+    "1402998713352", "0509004716655", "1503950712045", "0606010711784",
+}
 
 
 def call(url, data=None):
@@ -59,7 +65,7 @@ def load_tokens():
 
 def fill(base, share, citizens_file):
     with open(citizens_file, encoding="utf-8") as f:
-        citizens = list(csv.DictReader(f))
+        citizens = [c for c in csv.DictReader(f) if c["jmbg"] not in RESERVED]
     random.Random(2027).shuffle(citizens)
     tokens = load_tokens()
     tried = {"sat": set(), "sun": set()}  # who has already been tried for which day
