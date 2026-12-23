@@ -256,8 +256,11 @@ cmd_start() {
         -smp 1
         # 1 GB of guest memory (the guest sees about 960 MB after the kernel's own reservations).
         -m "$MEM_MB"
-        # No default devices (VGA, floppy, ...) and no window.
-        -nodefaults -display none
+        # No default devices (floppy, CD, network card, ...) and no window. The plain VGA card is
+        # put back on purpose: without any video device this image never reaches the kernel (GRUB
+        # prints "Booting" and the machine resets, about twice a second, measured on QEMU 11.1
+        # with SeaBIOS; the same kernel started directly boots fine). Nothing draws on it.
+        -nodefaults -display none -device VGA
         # The guest's serial console goes to a file: boot messages and cloud-init output.
         -serial "file:$VM_DIR/console.log"
         # A control socket; stop sends "system_powerdown" through it.
