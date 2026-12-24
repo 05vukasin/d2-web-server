@@ -46,7 +46,7 @@ fi
 code="$(curl -s -o /dev/null --max-time 3 -w '%{http_code}' "http://$GUEST:$PORT/" || true)"
 [[ "$code" == 200 ]] || die "http://$GUEST:$PORT/ answered '$code' (deploy/vm.sh status, deploy/deploy.sh status)"
 if ! "$ROOT/deploy/vm.sh" ssh 'grep -q "^LIMITS=off" /etc/d2/env' 2>/dev/null; then
-    die "the server's limits are on: add the line LIMITS=off to deploy/guest/env, run deploy/deploy.sh, and remove it again before any public test"
+    die "the server's limits are on: run deploy/mode.sh load first (and deploy/mode.sh default or public afterwards)"
 fi
 
 # 3. Connection tracking. If the laptop tracks connections to the guest, every request leaves a
