@@ -3,15 +3,22 @@
 
   python3 test/fill.py half      fill every race to one half
   python3 test/fill.py all       fill every place
-  python3 test/fill.py empty     cancel everything this script registered
+  python3 test/fill.py empty     remove everything: every registration and every account
   python3 test/fill.py status    only show how full the races are
 
 Another server:               python3 test/fill.py all --url http://127.0.0.1:8080
+A deployed server over SSH:   python3 test/fill.py empty --url https://example.org --ssh host
+
+`empty` cannot go through the API, which on purpose has no way to delete an account or somebody
+else's registration. On a deployed server (the virtual machine of deploy/vm.sh, or `--ssh host`)
+it stops the service, moves the journal to /var/lib/d2/reset-backup/ (one copy) and starts the
+service again with an empty one. On any other server it can only cancel what it registered.
 People from the big database: python3 test/fill.py all --citizens data/sample.csv
 """
 import csv
 import json
 import random
+import subprocess
 import sys
 import time
 import urllib.error
@@ -100,6 +107,37 @@ def fill(base, share, citizens_file):
     print(f"Newly registered: {registered}")
 
 
+# What `empty` runs on a deployed server. The data folder is closed to other users, hence sudo.
+WIPE = (
+    "set -e; sudo systemctl stop d2; sudo mkdir -p /var/lib/d2/reset-backup; "
+    "if sudo test -f /var/lib/d2/registrations.log; then "
+    "sudo mv -f /var/lib/d2/registrations.log /var/lib/d2/reset-backup/registrations.log; fi; "
+    "sudo rm -f /var/lib/d2/registrations.log.new; sudo systemctl start d2"
+)
+VM_HOST = "10.77.0.2"  # the guest of deploy/vm.sh
+
+
+def wipe(base, ssh_host):
+    """Removes every registration and account of a deployed server. False when `base` is not one."""
+    if ssh_host:
+        command = ["ssh", "-o", "BatchMode=yes", ssh_host, WIPE]
+    elif urllib.parse.urlparse(base).hostname == VM_HOST:
+        command = [str(ROOT / "deploy" / "vm.sh"), "ssh", WIPE]
+    else:
+        return False
+    subprocess.run(command, check=True)
+    for _ in range(50):  # the service needs a moment to listen again
+        try:
+            state(base)
+            break
+        except (urllib.error.URLError, ConnectionError):
+            time.sleep(0.2)
+    if TOKENS.exists():
+        TOKENS.unlink()  # the codes belong to registrations that no longer exist
+    print("Removed: every registration and every account")
+    return True
+
+
 def empty(base):
     tokens = load_tokens()
     left = {}
@@ -129,6 +167,7 @@ def main():
     args = sys.argv[1:]
     base = option(args, "--url", "http://127.0.0.1:7878").rstrip("/")
     citizens_file = Path(option(args, "--citizens", CITIZENS))
+    ssh_host = option(args, "--ssh", "")
     mode = args[0] if args else ""
     if mode not in ("half", "all", "empty", "status"):
         sys.exit(__doc__)
@@ -138,7 +177,9 @@ def main():
         elif mode == "all":
             fill(base, 1.0, citizens_file)
         elif mode == "empty":
-            empty(base)
+            if not wipe(base, ssh_host):
+                empty(base)
+                print("  (only what this script registered; a deployed server is emptied fully, see --ssh)")
         show(base)
     except urllib.error.URLError as e:
         sys.exit(f"The server at {base} is not answering ({e.reason}). Start it with: ./scripts/dev.sh run")

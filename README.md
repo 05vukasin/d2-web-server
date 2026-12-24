@@ -93,7 +93,7 @@ JMBG `0101990715557`, any valid e-mail address.
 ```
 python3 test/fill.py half     # fill every race to one half through the real API
 python3 test/fill.py all      # fill every place
-python3 test/fill.py empty    # cancel what the script registered
+python3 test/fill.py empty    # remove everything (a deployed server: every registration and account)
 ```
 
 ## What it does
